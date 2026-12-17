@@ -66,6 +66,30 @@ revision, so clients on the legacy `initialize` session (which negotiates at mos
 receive an explicit error and must pass `toml`/`output` directly. Elicitation is never used to
 approve destructive operations.
 
+## Workspace authorization
+
+Unattended automation can be authorized per workspace with a strict configuration file at
+`<startup-root>/.universal/authorization.toml`:
+
+```toml
+schema_version = 1
+
+[capabilities]
+new_output_conversion = true
+
+[output]
+allowed_roots = ["generated"]
+```
+
+The file is an explicit operator opt-in. It can enable new-output conversion and confine writes
+to the named existing directories under the startup root; every path is canonicalized and must
+stay inside the workspace. The process-level `--allow-new-output` flag cannot widen a configured
+restriction. The configuration cannot authorize destructive replacement, backup restore,
+toolchain installation, or command execution, and the MCP client still cannot approve its own
+destructive operations. Unknown fields, absolute or escaping roots, symlinked files, and
+oversized configurations are rejected; writes are then disabled (fail closed) and the error is
+reported in the capabilities output.
+
 Current tools (34):
 
 - `universal_get_capabilities`

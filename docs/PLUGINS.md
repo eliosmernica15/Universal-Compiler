@@ -26,7 +26,7 @@ universal plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLU
 universal plugins conformance <plugin-id>
 ```
 
-Replacing an installed plugin and removing one require the same explicit destructive flags and typed confirmations as other destructive operations. The MCP server exposes plugin listing and metadata only; it has no install, remove, or conformance execution tool. The universal-plugin-conformance crate remains the fixture runner for in-process plugin authors.
+Replacing an installed plugin and removing one require the same explicit destructive flags and typed confirmations as other destructive operations. An installed backend plugin participates in conversion when a spec target uses `framework = "plugin:<plugin-id>"`: the host sends the validated semantic IR over the protocol and accepts only generated files whose relative paths pass the same output contract as built-in backends. The MCP server exposes plugin listing and metadata only; it has no install, remove, or conformance execution tool. The universal-plugin-conformance crate remains the fixture runner for in-process plugin authors.
 
 Use `universal plugins` to inspect the built-in records and [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md)
 to see which operations are actually implemented.

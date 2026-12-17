@@ -72,12 +72,17 @@ by the shared role; each must match one of the two target combinations above.
 A wider TypeScript subset is converted through the semantic IR to Python or Rust modules:
 
 - `[targets.backend]` with `language = "python"`, `framework = "dataclasses"`, optional
-  `platform = "server"`: Python dataclasses, `Enum` classes, type aliases, and typed functions
-  in `backend/models.py`.
+  `platform = "server"`: a multi-file Python package under `backend/` preserving the source
+  directory structure, with `__init__.py` packages, dataclasses, `Enum` classes, type aliases,
+  classes, and typed functions plus relative cross-file imports.
 - `[targets.backend]` (or `[targets.shared]`) with `language = "rust"`, `framework = "module"`,
-  optional `platform = "library"`: Rust structs, enums, type aliases, and functions in
-  `models.rs`.
+  optional `platform = "library"`: a Rust module tree under the role directory with `lib.rs`,
+  one file per TypeScript source, and `use crate::...` cross-module imports.
 - Both roles may be selected together; each target publishes in one staged operation.
+- A target with `framework = "plugin:<plugin-id>"` dispatches the semantic IR to an installed
+  process-isolated plugin backend (see [`PLUGINS.md`](PLUGINS.md)). Only one external backend can
+  participate in one conversion, and the plugin must be installed and declare the
+  `target_backend` kind.
 
 The semantic frontend accepts exported interfaces, type aliases, enums without explicit values,
 and functions with typed parameters and return types. Supported function bodies contain blocks,

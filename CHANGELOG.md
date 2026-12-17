@@ -63,3 +63,23 @@
   parallel parsing/target generation, and a bounded semantic module IR cache.
 - Documented that general multi-language project conversion, toolchain installation, and
   cross-platform CI verification remain incomplete.
+
+## Second development phase
+
+- Added classes, constructors, methods, fields, visibility, inheritance, async functions,
+  `await`, try/catch/finally, throw, switch, array/object literals, `new`, conditional
+  expressions, lambdas, union/intersection/generic types, unary/index expressions, assignment,
+  C-style and for-each loops, and break/continue to the semantic IR with strict
+  serialization/deserialization, validation, source spans and round-trip tests.
+- Extended the TypeScript semantic frontend with multi-file scope resolution, imported type and
+  function resolution, class lowering with `this` parameters, and explicit file/line diagnostics.
+- Added multi-file project conversion preserving directory structure: Python packages with
+  relative imports and Rust module trees with `lib.rs` and cross-module `use` declarations.
+- Added Python class/inheritance/async/exception/switch emission and Rust struct-plus-impl class
+  emission, with generated Python executed and generated Rust compiled by the test suite.
+- Connected installed dynamic plugins to conversion through the `plugin:<id>` target framework in
+  the process-isolated runtime.
+- Added workspace-scoped MCP authorization (`.universal/authorization.toml`) for confined
+  unattended new-output conversion; destructive approvals remain local-only.
+- Added IR deserialization property tests and fixed a staging-name collision race shared by
+  concurrent conversions.
