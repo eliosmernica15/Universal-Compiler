@@ -1,8 +1,11 @@
 # Toolchains
 
 UNIVERSAL does not install toolchains or project dependencies. `doctor`, `toolchains list`,
-and `toolchains doctor` report versions found on `PATH` for Rust, Node.js, and Python. A
-missing executable is reported as unavailable; these commands do not change the environment.
+and `toolchains doctor` probe the supported local compiler commands. For each probe, the JSON
+report includes the resolved executable path and a SHA-256 fingerprint when the file is readable
+and no larger than 256 MiB. Missing or un-fingerprintable executables are reported explicitly;
+fingerprinting identifies file contents but does not verify a publisher signature or trusted
+vendor identity. These commands do not change the environment.
 
 The confirmed `validate` execution path is intentionally limited:
 

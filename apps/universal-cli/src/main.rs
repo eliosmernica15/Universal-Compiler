@@ -21,6 +21,7 @@ const EXIT_TOOLCHAIN_MISSING: i32 = 5;
 const EXIT_VALIDATION_FAILURE: i32 = 6;
 const EXIT_OUTPUT_CONFLICT: i32 = 7;
 const EXIT_INTERNAL_ERROR: i32 = 10;
+const MAX_TOOLCHAIN_IDENTITY_BYTES: u64 = 256 * 1024 * 1024;
 const PYTHON_AST_VALIDATION: &str = r#"import ast, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 if root.is_symlink():
@@ -1836,16 +1837,22 @@ fn toolchain_report() -> serde_json::Value {
 }
 
 fn probe_version(program: &str, argument: &str) -> serde_json::Value {
+    let executable = resolve_executable(program);
     let output = match std::process::Command::new(program).arg(argument).output() {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return serde_json::json!({"status":"not-detected","version":null})
+            return serde_json::json!({
+                "status":"not-detected",
+                "version":null,
+                "executable_identity":executable_identity(executable.as_deref())
+            })
         }
         Err(error) => {
             return serde_json::json!({
                 "status":"probe-failed",
                 "version":null,
-                "diagnostic":error.to_string()
+                "diagnostic":error.to_string(),
+                "executable_identity":executable_identity(executable.as_deref())
             })
         }
     };
@@ -1860,7 +1867,8 @@ fn probe_version(program: &str, argument: &str) -> serde_json::Value {
             "status":"probe-failed",
             "version":null,
             "exit_code":output.status.code(),
-            "diagnostic":diagnostic
+            "diagnostic":diagnostic,
+            "executable_identity":executable_identity(executable.as_deref())
         });
     }
 
@@ -1875,10 +1883,177 @@ fn probe_version(program: &str, argument: &str) -> serde_json::Value {
     .take(512)
     .collect::<String>();
     if version.is_empty() {
-        serde_json::json!({"status":"version-unavailable","version":null})
+        serde_json::json!({
+            "status":"version-unavailable",
+            "version":null,
+            "executable_identity":executable_identity(executable.as_deref())
+        })
     } else {
-        serde_json::json!({"status":"detected","version":version})
+        serde_json::json!({
+            "status":"detected",
+            "version":version,
+            "executable_identity":executable_identity(executable.as_deref())
+        })
     }
+}
+
+fn resolve_executable(program: &str) -> Option<PathBuf> {
+    let path_ext = std::env::var_os("PATHEXT");
+    resolve_executable_from_path(
+        program,
+        std::env::var_os("PATH").as_deref(),
+        path_ext.as_deref(),
+    )
+}
+
+fn resolve_executable_from_path(
+    program: &str,
+    search_path: Option<&std::ffi::OsStr>,
+    path_ext: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let requested = Path::new(program);
+    if requested.components().count() > 1 || requested.is_absolute() {
+        return requested.canonicalize().ok().filter(|path| path.is_file());
+    }
+
+    for directory in std::env::split_paths(search_path?) {
+        for candidate in executable_candidates(program, &directory, path_ext) {
+            if candidate.is_file() {
+                if let Ok(path) = candidate.canonicalize() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn executable_candidates(
+    program: &str,
+    directory: &Path,
+    path_ext: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let requested = Path::new(program);
+    let base = directory.join(requested);
+    if requested.extension().is_some() {
+        return vec![base];
+    }
+
+    #[cfg(windows)]
+    {
+        let extensions = path_ext
+            .map(|extensions| extensions.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        std::iter::once(base.clone())
+            .chain(
+                extensions
+                    .split(';')
+                    .filter(|extension| !extension.is_empty())
+                    .map(|extension| base.with_extension(extension.trim_start_matches('.'))),
+            )
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path_ext;
+        vec![base]
+    }
+}
+
+fn executable_identity(executable: Option<&Path>) -> serde_json::Value {
+    let Some(executable) = executable else {
+        return serde_json::json!({
+            "status":"unavailable",
+            "path":null,
+            "sha256":null,
+            "size_bytes":null,
+            "diagnostic":"executable path could not be resolved from PATH"
+        });
+    };
+
+    let path = executable.to_string_lossy();
+    let metadata = match std::fs::metadata(executable) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => {
+            return serde_json::json!({
+                "status":"unavailable",
+                "path":path,
+                "sha256":null,
+                "size_bytes":null,
+                "diagnostic":"resolved executable is not a regular file"
+            })
+        }
+        Err(error) => {
+            return serde_json::json!({
+                "status":"unavailable",
+                "path":path,
+                "sha256":null,
+                "size_bytes":null,
+                "diagnostic":error.to_string()
+            })
+        }
+    };
+    let size_bytes = metadata.len();
+    if size_bytes > MAX_TOOLCHAIN_IDENTITY_BYTES {
+        return serde_json::json!({
+            "status":"unavailable",
+            "path":path,
+            "sha256":null,
+            "size_bytes":size_bytes,
+            "diagnostic":"executable exceeds the 256 MiB fingerprint limit"
+        });
+    }
+
+    let mut file = match std::fs::File::open(executable) {
+        Ok(file) => file,
+        Err(error) => {
+            return serde_json::json!({
+                "status":"unavailable",
+                "path":path,
+                "sha256":null,
+                "size_bytes":size_bytes,
+                "diagnostic":error.to_string()
+            })
+        }
+    };
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 8192];
+    let mut bytes_read = 0u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) => {
+                return serde_json::json!({
+                    "status":"unavailable",
+                    "path":path,
+                    "sha256":null,
+                    "size_bytes":size_bytes,
+                    "diagnostic":error.to_string()
+                })
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        bytes_read += count as u64;
+        if bytes_read > MAX_TOOLCHAIN_IDENTITY_BYTES {
+            return serde_json::json!({
+                "status":"unavailable",
+                "path":path,
+                "sha256":null,
+                "size_bytes":bytes_read,
+                "diagnostic":"executable exceeds the 256 MiB fingerprint limit"
+            });
+        }
+        hasher.update(&buffer[..count]);
+    }
+
+    serde_json::json!({
+        "status":"fingerprinted",
+        "path":path,
+        "sha256":format!("{:x}", hasher.finalize()),
+        "size_bytes":bytes_read
+    })
 }
 
 fn version_of(program: &str, argument: &str) -> Option<String> {
@@ -5076,6 +5251,37 @@ mod tests {
         if state.exists() {
             std::fs::remove_dir_all(state).unwrap();
         }
+    }
+
+    #[test]
+    fn toolchain_doctor_fingerprints_the_resolved_executable() {
+        let root = temporary_root();
+        let executable = root.join("compiler");
+        let contents = b"sample compiler binary";
+        std::fs::write(&executable, contents).unwrap();
+
+        let resolved = resolve_executable_from_path(
+            "compiler",
+            Some(root.as_os_str()),
+            Some(std::ffi::OsStr::new(".EXE;.CMD")),
+        )
+        .unwrap();
+        assert_eq!(resolved, executable.canonicalize().unwrap());
+
+        let identity = executable_identity(Some(&resolved));
+        assert_eq!(identity["status"], "fingerprinted");
+        assert_eq!(identity["path"], resolved.to_string_lossy().as_ref());
+        assert_eq!(
+            identity["sha256"],
+            format!("{:x}", Sha256::digest(contents))
+        );
+        assert_eq!(identity["size_bytes"], contents.len() as u64);
+
+        let missing = executable_identity(None);
+        assert_eq!(missing["status"], "unavailable");
+        assert_eq!(missing["sha256"], serde_json::Value::Null);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

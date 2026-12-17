@@ -506,6 +506,20 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         toolchain_report["toolchains"]["rust"]["commands"]["rustc"]["status"],
         "detected"
     );
+    let rustc_identity =
+        &toolchain_report["toolchains"]["rust"]["commands"]["rustc"]["executable_identity"];
+    assert_eq!(rustc_identity["status"], "fingerprinted");
+    assert!(
+        rustc_identity["path"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty()),
+        "detected rustc should report its resolved executable path"
+    );
+    assert_eq!(
+        rustc_identity["sha256"].as_str().map(str::len),
+        Some(64),
+        "detected rustc should report a SHA-256 fingerprint"
+    );
     assert_eq!(responses[30]["id"], 200);
     assert_eq!(
         responses[30]["result"]["structuredContent"]["code"],
