@@ -73,6 +73,8 @@ fn validate_detects_generated_dtos_and_compiles_shared_rust_after_confirmation()
     assert_eq!(result["test_status"], "not-run");
     assert_eq!(result["commands"][0]["name"], "rustc");
     assert_eq!(result["commands"][0]["target"], "shared/models.rs");
+    assert_eq!(result["toolchains"]["node"], "not-required");
+    assert_eq!(result["toolchains"]["python"], "not-required");
 
     std::fs::remove_dir_all(root).unwrap();
 }

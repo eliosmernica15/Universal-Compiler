@@ -3511,10 +3511,26 @@ impl McpServer {
                     "rust_backend_present": rust_backend_present,
                     "backend_present": targets.python_backend_present || rust_backend_present,
                     "toolchains": {
-                        "rust": version_of("rustc", "--version"),
-                        "node": version_of("node", "--version"),
-                        "npm": version_of("npm", "--version"),
-                        "python": version_of("python", "--version")
+                        "rust": if rust_backend_present {
+                            version_of("rustc", "--version")
+                        } else {
+                            Some("not-required".to_string())
+                        },
+                        "node": if frontend_present {
+                            version_of("node", "--version")
+                        } else {
+                            Some("not-required".to_string())
+                        },
+                        "npm": if frontend_present {
+                            version_of("npm", "--version")
+                        } else {
+                            Some("not-required".to_string())
+                        },
+                        "python": if targets.python_backend_present {
+                            version_of("python", "--version")
+                        } else {
+                            Some("not-required".to_string())
+                        }
                     },
                     "message": "No build or test command was selected or approved."
                 })

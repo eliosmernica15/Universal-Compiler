@@ -435,6 +435,14 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         true
     );
     assert_eq!(
+        responses[33]["result"]["structuredContent"]["toolchains"]["node"],
+        "not-required"
+    );
+    assert_eq!(
+        responses[33]["result"]["structuredContent"]["toolchains"]["npm"],
+        "not-required"
+    );
+    assert_eq!(
         responses[31]["result"]["resourceTemplates"][0]["uriTemplate"],
         "universal://jobs/{job_id}"
     );
