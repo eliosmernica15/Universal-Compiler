@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const SEMANTIC_IR_SCHEMA_VERSION: u32 = 1;

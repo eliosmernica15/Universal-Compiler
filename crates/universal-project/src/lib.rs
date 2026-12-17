@@ -12,6 +12,9 @@ use universal_core::{
 };
 use walkdir::WalkDir;
 
+mod typescript_semantic;
+pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
+
 const MAX_DIRECTORY_ENTRIES: usize = 500_000;
 const MAX_PACKAGE_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SYNTAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
@@ -32,6 +35,7 @@ pub enum ProjectError {
     MissingPath(String),
     UnsafePath,
     Scan(String),
+    Unsupported(String),
     Io(std::io::Error),
 }
 
@@ -41,6 +45,7 @@ impl std::fmt::Display for ProjectError {
             Self::MissingPath(path) => write!(formatter, "path does not exist: {path}"),
             Self::UnsafePath => formatter.write_str("path is outside the allowed root"),
             Self::Scan(message) => write!(formatter, "directory traversal failed: {message}"),
+            Self::Unsupported(message) => write!(formatter, "unsupported construct: {message}"),
             Self::Io(error) => write!(formatter, "I/O error: {error}"),
         }
     }
@@ -61,7 +66,7 @@ pub fn canonicalize_root(path: &Path) -> Result<PathBuf, ProjectError> {
     path.canonicalize().map_err(ProjectError::Io)
 }
 
-fn is_ignored_component(name: &str) -> bool {
+pub(crate) fn is_ignored_component(name: &str) -> bool {
     name.starts_with(".universal-staging-")
         || name.starts_with(".universal-dto-staging-")
         || matches!(

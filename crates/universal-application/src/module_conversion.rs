@@ -1,0 +1,1241 @@
+//! Project-module conversion from TypeScript semantic IR to Python and Rust.
+//!
+//! Unlike the bounded DTO slices, this path lowers interfaces, type aliases,
+//! enums, and functions through the shared semantic IR. Each backend refuses
+//! declarations it cannot represent faithfully instead of emitting
+//! approximations, and output is staged and published atomically.
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use universal_core::{
+    ArchitectureSpec, BinaryOperator, Declaration, DeclarationKind, Envelope, Expression,
+    ExpressionKind, LiteralValue, PrimitiveType, SemanticIr, Statement, StatementKind, TargetSpec,
+    TypeDefinition, TypeRef, TypeRefKind, SCHEMA_VERSION,
+};
+use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
+use universal_project::{extract_typescript_semantic_ir, read_typescript_sources};
+
+use crate::{write_file, ApplicationError, StagingDirectory, UniversalApplication};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleTarget {
+    PythonDataclasses,
+    RustModule,
+}
+
+impl ModuleTarget {
+    pub fn from_spec(spec: &ArchitectureSpec) -> Option<Self> {
+        if spec.mode != "convert" || spec.targets.len() != 1 {
+            return None;
+        }
+        Self::from_target(spec.targets.get("backend")?)
+    }
+
+    fn from_target(target: &TargetSpec) -> Option<Self> {
+        if target.language.eq_ignore_ascii_case("python")
+            && target
+                .framework
+                .as_deref()
+                .is_some_and(|framework| framework.eq_ignore_ascii_case("dataclasses"))
+            && target
+                .platform
+                .as_deref()
+                .is_none_or(|platform| platform.eq_ignore_ascii_case("server"))
+        {
+            return Some(Self::PythonDataclasses);
+        }
+        if target.language.eq_ignore_ascii_case("rust")
+            && target
+                .framework
+                .as_deref()
+                .is_some_and(|framework| framework.eq_ignore_ascii_case("module"))
+            && target
+                .platform
+                .as_deref()
+                .is_none_or(|platform| platform.eq_ignore_ascii_case("library"))
+        {
+            return Some(Self::RustModule);
+        }
+        None
+    }
+
+    fn targets_from_spec(spec: &ArchitectureSpec) -> Option<Vec<(String, Self)>> {
+        if spec.mode != "convert"
+            || !(1..=2).contains(&spec.targets.len())
+            || !spec.targets.contains_key("backend")
+            || spec
+                .targets
+                .keys()
+                .any(|role| !matches!(role.as_str(), "backend" | "shared"))
+        {
+            return None;
+        }
+        let targets = spec
+            .targets
+            .iter()
+            .map(|(role, target)| Some((role.clone(), Self::from_target(target)?)))
+            .collect::<Option<Vec<_>>>()?;
+        if targets.len() == 2 && targets[0].0 != "backend" {
+            return None;
+        }
+        Some(targets)
+    }
+
+    fn target_id(self) -> &'static str {
+        match self {
+            Self::PythonDataclasses => "python-dataclasses",
+            Self::RustModule => "rust-module",
+        }
+    }
+}
+
+fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    for module in &ir.modules {
+        for declaration in &module.declarations {
+            names.insert(declaration.id.clone(), declaration.name.clone());
+            match &declaration.kind {
+                DeclarationKind::Function(function) => {
+                    for parameter in &function.parameters {
+                        names.insert(parameter.id.clone(), parameter.name.clone());
+                    }
+                    if let Some(body) = &function.body {
+                        collect_statement_names(body, &mut names);
+                    }
+                }
+                DeclarationKind::Type(ty) => match &ty.definition {
+                    TypeDefinition::Struct { fields } => {
+                        for field in fields {
+                            names.insert(field.id.clone(), field.name.clone());
+                        }
+                    }
+                    TypeDefinition::Enum { variants } => {
+                        for variant in variants {
+                            for field in &variant.fields {
+                                names.insert(field.id.clone(), field.name.clone());
+                            }
+                        }
+                    }
+                    TypeDefinition::Alias { .. } => {}
+                },
+                DeclarationKind::Variable(_) => {}
+            }
+        }
+    }
+    names
+}
+
+fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, String>) {
+    match &statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                collect_statement_names(statement, names);
+            }
+        }
+        StatementKind::Let { binding, .. } => {
+            names.insert(binding.id.clone(), binding.name.clone());
+        }
+        StatementKind::Expression { .. } | StatementKind::Return { .. } => {}
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_statement_names(then_branch, names);
+            if let Some(branch) = else_branch {
+                collect_statement_names(branch, names);
+            }
+        }
+        StatementKind::While { body, .. } => collect_statement_names(body, names),
+    }
+}
+
+fn python_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
+    Some(match &ty.kind {
+        TypeRefKind::Primitive(PrimitiveType::String) => "str".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Float) => "float".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Integer) => "int".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Boolean) => "bool".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Unit) => "None".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Bytes) => "bytes".to_string(),
+        TypeRefKind::Named(id) => names.get(id)?.clone(),
+        TypeRefKind::Array(inner) => format!("list[{}]", python_type(inner, names)?),
+        TypeRefKind::Optional(inner) => format!("{} | None", python_type(inner, names)?),
+        TypeRefKind::Tuple(_) | TypeRefKind::Function { .. } => return None,
+    })
+}
+
+fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
+    Some(match &ty.kind {
+        TypeRefKind::Primitive(PrimitiveType::String) => "String".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Float) => "f64".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Integer) => "i64".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Boolean) => "bool".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Unit) => "()".to_string(),
+        TypeRefKind::Primitive(PrimitiveType::Bytes) => "Vec<u8>".to_string(),
+        TypeRefKind::Named(id) => names.get(id)?.clone(),
+        TypeRefKind::Array(inner) => format!("Vec<{}>", rust_type(inner, names)?),
+        TypeRefKind::Optional(inner) => format!("Option<{}>", rust_type(inner, names)?),
+        TypeRefKind::Tuple(items) => format!(
+            "({})",
+            items
+                .iter()
+                .map(|item| rust_type(item, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        TypeRefKind::Function { .. } => return None,
+    })
+}
+
+fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+    Some(match &expression.kind {
+        ExpressionKind::Literal { value } => match value {
+            LiteralValue::Unit => "None".to_string(),
+            LiteralValue::Boolean(value) => if *value { "True" } else { "False" }.to_string(),
+            LiteralValue::Integer(value) | LiteralValue::Float(value) => value.clone(),
+            LiteralValue::String(value) => serde_json::to_string(value).ok()?,
+        },
+        ExpressionKind::Identifier { declaration_id } => names.get(declaration_id)?.clone(),
+        ExpressionKind::Call { callee, arguments } => format!(
+            "{}({})",
+            python_expression(callee, names)?,
+            arguments
+                .iter()
+                .map(|argument| python_expression(argument, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => format!(
+            "({} {} {})",
+            python_expression(left, names)?,
+            match operator {
+                BinaryOperator::Add => "+",
+                BinaryOperator::Subtract => "-",
+                BinaryOperator::Multiply => "*",
+                BinaryOperator::Divide => "/",
+                BinaryOperator::Equal => "==",
+                BinaryOperator::NotEqual => "!=",
+                BinaryOperator::LessThan => "<",
+                BinaryOperator::LessThanOrEqual => "<=",
+                BinaryOperator::GreaterThan => ">",
+                BinaryOperator::GreaterThanOrEqual => ">=",
+                BinaryOperator::And => "and",
+                BinaryOperator::Or => "or",
+            },
+            python_expression(right, names)?
+        ),
+        ExpressionKind::Member { target, member } => {
+            format!("{}.{}", python_expression(target, names)?, member)
+        }
+    })
+}
+
+fn rust_float_literal(value: &str) -> String {
+    if value.contains(['.', 'e', 'E']) {
+        value.to_string()
+    } else {
+        format!("{value}.0")
+    }
+}
+
+fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+    Some(match &expression.kind {
+        ExpressionKind::Literal { value } => match value {
+            LiteralValue::Unit => "()".to_string(),
+            LiteralValue::Boolean(value) => value.to_string(),
+            LiteralValue::Integer(value) => value.clone(),
+            LiteralValue::Float(value) => rust_float_literal(value),
+            LiteralValue::String(value) => {
+                format!("String::from({})", serde_json::to_string(value).ok()?)
+            }
+        },
+        ExpressionKind::Identifier { declaration_id } => names.get(declaration_id)?.clone(),
+        ExpressionKind::Call { callee, arguments } => format!(
+            "{}({})",
+            rust_expression(callee, names)?,
+            arguments
+                .iter()
+                .map(|argument| rust_expression(argument, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => format!(
+            "({} {} {})",
+            rust_expression(left, names)?,
+            match operator {
+                BinaryOperator::Add => "+",
+                BinaryOperator::Subtract => "-",
+                BinaryOperator::Multiply => "*",
+                BinaryOperator::Divide => "/",
+                BinaryOperator::Equal => "==",
+                BinaryOperator::NotEqual => "!=",
+                BinaryOperator::LessThan => "<",
+                BinaryOperator::LessThanOrEqual => "<=",
+                BinaryOperator::GreaterThan => ">",
+                BinaryOperator::GreaterThanOrEqual => ">=",
+                BinaryOperator::And => "&&",
+                BinaryOperator::Or => "||",
+            },
+            rust_expression(right, names)?
+        ),
+        ExpressionKind::Member { target, member } => {
+            format!("{}.{}", rust_expression(target, names)?, member)
+        }
+    })
+}
+
+fn python_block(
+    statement: &Statement,
+    indent: usize,
+    lines: &mut Vec<String>,
+    names: &BTreeMap<String, String>,
+) -> Option<()> {
+    fn push_lines(
+        statement: &Statement,
+        indent: usize,
+        lines: &mut Vec<String>,
+        names: &BTreeMap<String, String>,
+    ) -> Option<()> {
+        let prefix = "    ".repeat(indent);
+        match &statement.kind {
+            StatementKind::Block { statements } => {
+                for statement in statements {
+                    push_lines(statement, indent, lines, names)?;
+                }
+            }
+            StatementKind::Let {
+                binding,
+                initializer,
+            } => {
+                let ty = python_type(binding.ty.as_ref()?, names)?;
+                match initializer {
+                    Some(initializer) => lines.push(format!(
+                        "{prefix}{}: {} = {}",
+                        binding.name,
+                        ty,
+                        python_expression(initializer, names)?
+                    )),
+                    None => lines.push(format!("{prefix}{}: {ty}", binding.name)),
+                }
+            }
+            StatementKind::Expression { expression } => {
+                lines.push(format!("{prefix}{}", python_expression(expression, names)?))
+            }
+            StatementKind::Return { value } => match value {
+                Some(value) => lines.push(format!(
+                    "{prefix}return {}",
+                    python_expression(value, names)?
+                )),
+                None => lines.push(format!("{prefix}return")),
+            },
+            StatementKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                lines.push(format!(
+                    "{prefix}if {}:",
+                    python_expression(condition, names)?
+                ));
+                push_lines(then_branch, indent + 1, lines, names)?;
+                if let Some(branch) = else_branch {
+                    lines.push(format!("{prefix}else:"));
+                    push_lines(branch, indent + 1, lines, names)?;
+                }
+            }
+            StatementKind::While { condition, body } => {
+                lines.push(format!(
+                    "{prefix}while {}:",
+                    python_expression(condition, names)?
+                ));
+                push_lines(body, indent + 1, lines, names)?;
+            }
+        }
+        Some(())
+    }
+    push_lines(statement, indent, lines, names)?;
+    Some(())
+}
+
+fn rust_block(
+    statement: &Statement,
+    indent: usize,
+    lines: &mut Vec<String>,
+    names: &BTreeMap<String, String>,
+) -> Option<()> {
+    fn push_lines(
+        statement: &Statement,
+        indent: usize,
+        lines: &mut Vec<String>,
+        names: &BTreeMap<String, String>,
+    ) -> Option<()> {
+        let prefix = "    ".repeat(indent);
+        match &statement.kind {
+            StatementKind::Block { statements } => {
+                for statement in statements {
+                    push_lines(statement, indent, lines, names)?;
+                }
+            }
+            StatementKind::Let {
+                binding,
+                initializer,
+            } => {
+                let ty = rust_type(binding.ty.as_ref()?, names)?;
+                match initializer {
+                    Some(initializer) => lines.push(format!(
+                        "{prefix}let {}: {} = {};",
+                        binding.name,
+                        ty,
+                        rust_expression(initializer, names)?
+                    )),
+                    None => lines.push(format!("{prefix}let {}: {};", binding.name, ty)),
+                }
+            }
+            StatementKind::Expression { expression } => {
+                lines.push(format!("{prefix}{};", rust_expression(expression, names)?))
+            }
+            StatementKind::Return { value } => match value {
+                Some(value) => lines.push(format!(
+                    "{prefix}return {};",
+                    rust_expression(value, names)?
+                )),
+                None => lines.push(format!("{prefix}return;")),
+            },
+            StatementKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                lines.push(format!(
+                    "{prefix}if {} {{",
+                    rust_expression(condition, names)?
+                ));
+                push_lines(then_branch, indent + 1, lines, names)?;
+                lines.push(format!("{prefix}}}"));
+                if let Some(branch) = else_branch {
+                    lines.push(format!("{prefix}else {{"));
+                    push_lines(branch, indent + 1, lines, names)?;
+                    lines.push(format!("{prefix}}}"));
+                }
+            }
+            StatementKind::While { condition, body } => {
+                lines.push(format!(
+                    "{prefix}while {} {{",
+                    rust_expression(condition, names)?
+                ));
+                push_lines(body, indent + 1, lines, names)?;
+                lines.push(format!("{prefix}}}"));
+            }
+        }
+        Some(())
+    }
+    push_lines(statement, indent, lines, names)?;
+    Some(())
+}
+
+fn python_function(
+    declaration: &Declaration,
+    function: &universal_core::FunctionDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<String, PluginError> {
+    let parameters = function
+        .parameters
+        .iter()
+        .map(|parameter| {
+            python_type(&parameter.ty, names)
+                .map(|ty| format!("{}: {}", parameter.name, ty))
+                .ok_or_else(|| {
+                    PluginError::Unsupported(format!(
+                        "no Python type mapping for parameter `{}` of `{}`",
+                        parameter.name, declaration.name
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let return_type = python_type(&function.return_type, names).ok_or_else(|| {
+        PluginError::Unsupported(format!(
+            "no Python return type mapping for `{}`",
+            declaration.name
+        ))
+    })?;
+    let mut lines = vec![format!(
+        "def {}({parameters}) -> {return_type}:",
+        declaration.name
+    )];
+    let body = function.body.as_ref().ok_or_else(|| {
+        PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
+    })?;
+    let before = lines.len();
+    python_block(body, 1, &mut lines, names).ok_or_else(|| {
+        PluginError::Unsupported(format!(
+            "no Python statement mapping for the body of `{}`",
+            declaration.name
+        ))
+    })?;
+    if lines.len() == before {
+        lines.push("    pass".to_string());
+    }
+    Ok(lines.join("\n"))
+}
+
+fn rust_function(
+    declaration: &Declaration,
+    function: &universal_core::FunctionDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<String, PluginError> {
+    let parameters = function
+        .parameters
+        .iter()
+        .map(|parameter| {
+            rust_type(&parameter.ty, names)
+                .map(|ty| format!("{}: {}", parameter.name, ty))
+                .ok_or_else(|| {
+                    PluginError::Unsupported(format!(
+                        "no Rust type mapping for parameter `{}` of `{}`",
+                        parameter.name, declaration.name
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let return_type = rust_type(&function.return_type, names).ok_or_else(|| {
+        PluginError::Unsupported(format!(
+            "no Rust return type mapping for `{}`",
+            declaration.name
+        ))
+    })?;
+    let signature = if return_type == "()" {
+        format!("pub fn {}({parameters}) {{", declaration.name)
+    } else {
+        format!(
+            "pub fn {}({parameters}) -> {return_type} {{",
+            declaration.name
+        )
+    };
+    let mut lines = vec![signature];
+    let body = function.body.as_ref().ok_or_else(|| {
+        PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
+    })?;
+    rust_block(body, 1, &mut lines, names).ok_or_else(|| {
+        PluginError::Unsupported(format!(
+            "no Rust statement mapping for the body of `{}`",
+            declaration.name
+        ))
+    })?;
+    lines.push("}".to_string());
+    Ok(lines.join("\n"))
+}
+
+fn generate_python_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let names = declaration_names(ir);
+    let mut lines = vec![
+        "from __future__ import annotations".to_string(),
+        String::new(),
+        "from dataclasses import dataclass".to_string(),
+        "from enum import Enum, auto".to_string(),
+    ];
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut declarations = ir
+        .modules
+        .iter()
+        .flat_map(|module| module.declarations.iter())
+        .collect::<Vec<_>>();
+    declarations.sort_by(|left, right| left.name.cmp(&right.name));
+    for declaration in declarations {
+        if !emitted.insert(declaration.name.clone()) {
+            return Err(PluginError::Unsupported(format!(
+                "duplicate declaration name `{}` cannot be emitted into one Python module",
+                declaration.name
+            )));
+        }
+        lines.push(String::new());
+        match &declaration.kind {
+            DeclarationKind::Type(ty) => match &ty.definition {
+                TypeDefinition::Struct { fields } => {
+                    lines.push("@dataclass".to_string());
+                    lines.push(format!("class {}:", declaration.name));
+                    if fields.is_empty() {
+                        lines.push("    pass".to_string());
+                    }
+                    for field in fields {
+                        let ty = python_type(&field.ty, &names).ok_or_else(|| {
+                            PluginError::Unsupported(format!(
+                                "no Python type mapping for {}.{}",
+                                declaration.name, field.name
+                            ))
+                        })?;
+                        if field.optional {
+                            lines.push(format!("    {}: {} | None = None", field.name, ty));
+                        } else {
+                            lines.push(format!("    {}: {}", field.name, ty));
+                        }
+                    }
+                }
+                TypeDefinition::Alias { target } => {
+                    let ty = python_type(target, &names).ok_or_else(|| {
+                        PluginError::Unsupported(format!(
+                            "no Python type mapping for alias `{}`",
+                            declaration.name
+                        ))
+                    })?;
+                    lines.push(format!("{} = {}", declaration.name, ty));
+                }
+                TypeDefinition::Enum { variants } => {
+                    lines.push(format!("class {}(Enum):", declaration.name));
+                    if variants.is_empty() {
+                        lines.push("    pass".to_string());
+                    }
+                    for variant in variants {
+                        if !variant.fields.is_empty() {
+                            return Err(PluginError::Unsupported(format!(
+                                "enum variant `{}::{}` carries fields that the Python backend cannot emit",
+                                declaration.name, variant.name
+                            )));
+                        }
+                        lines.push(format!("    {} = auto()", variant.name));
+                    }
+                }
+            },
+            DeclarationKind::Function(function) => {
+                lines.push(python_function(declaration, function, &names)?);
+            }
+            DeclarationKind::Variable(_) => {
+                return Err(PluginError::Unsupported(format!(
+                    "Python module backend cannot emit top-level variable `{}`",
+                    declaration.name
+                )))
+            }
+        }
+    }
+    let files = vec![GeneratedFile {
+        relative_path: "backend/models.py".to_string(),
+        contents: format!("{}\n", lines.join("\n")),
+    }];
+    validate_generated_files(&files)?;
+    Ok(files)
+}
+
+fn generate_rust_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let names = declaration_names(ir);
+    let mut lines = Vec::new();
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut declarations = ir
+        .modules
+        .iter()
+        .flat_map(|module| module.declarations.iter())
+        .collect::<Vec<_>>();
+    declarations.sort_by(|left, right| left.name.cmp(&right.name));
+    for declaration in declarations {
+        if !emitted.insert(declaration.name.clone()) {
+            return Err(PluginError::Unsupported(format!(
+                "duplicate declaration name `{}` cannot be emitted into one Rust module",
+                declaration.name
+            )));
+        }
+        match &declaration.kind {
+            DeclarationKind::Type(ty) => match &ty.definition {
+                TypeDefinition::Struct { fields } => {
+                    lines.push("#[derive(Debug, Clone, PartialEq)]".to_string());
+                    lines.push(format!("pub struct {} {{", declaration.name));
+                    for field in fields {
+                        let ty = rust_type(&field.ty, &names).ok_or_else(|| {
+                            PluginError::Unsupported(format!(
+                                "no Rust type mapping for {}.{}",
+                                declaration.name, field.name
+                            ))
+                        })?;
+                        if field.optional {
+                            lines.push(format!("    pub {}: Option<{}>,", field.name, ty));
+                        } else {
+                            lines.push(format!("    pub {}: {},", field.name, ty));
+                        }
+                    }
+                    lines.push("}".to_string());
+                }
+                TypeDefinition::Alias { target } => {
+                    let ty = rust_type(target, &names).ok_or_else(|| {
+                        PluginError::Unsupported(format!(
+                            "no Rust type mapping for alias `{}`",
+                            declaration.name
+                        ))
+                    })?;
+                    lines.push(format!("pub type {} = {};", declaration.name, ty));
+                }
+                TypeDefinition::Enum { variants } => {
+                    lines.push("#[derive(Debug, Clone, Copy, PartialEq, Eq)]".to_string());
+                    lines.push(format!("pub enum {} {{", declaration.name));
+                    for variant in variants {
+                        if !variant.fields.is_empty() {
+                            return Err(PluginError::Unsupported(format!(
+                                "enum variant `{}::{}` carries fields that the Rust backend cannot emit",
+                                declaration.name, variant.name
+                            )));
+                        }
+                        lines.push(format!("    {},", variant.name));
+                    }
+                    lines.push("}".to_string());
+                }
+            },
+            DeclarationKind::Function(function) => {
+                lines.push(rust_function(declaration, function, &names)?);
+            }
+            DeclarationKind::Variable(_) => {
+                return Err(PluginError::Unsupported(format!(
+                    "Rust module backend cannot emit top-level variable `{}`",
+                    declaration.name
+                )))
+            }
+        }
+        lines.push(String::new());
+    }
+    let files = vec![GeneratedFile {
+        relative_path: "backend/models.rs".to_string(),
+        contents: lines.join("\n"),
+    }];
+    validate_generated_files(&files)?;
+    Ok(files)
+}
+
+fn generate_module_files(
+    target: ModuleTarget,
+    ir: &SemanticIr,
+) -> Result<Vec<GeneratedFile>, PluginError> {
+    let validation = ir.validate();
+    if !validation.is_valid() {
+        return Err(PluginError::InvalidInput(
+            "backend received structurally invalid semantic IR".to_string(),
+        ));
+    }
+    match target {
+        ModuleTarget::PythonDataclasses => generate_python_module(ir),
+        ModuleTarget::RustModule => generate_rust_module(ir),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleConversionResult {
+    pub schema_version: u32,
+    pub destination: String,
+    pub source_fingerprint: String,
+    pub config_fingerprint: String,
+    pub output_fingerprint: String,
+    pub target: String,
+    pub files: Vec<String>,
+    pub declaration_count: usize,
+    pub build_status: String,
+    pub test_status: String,
+}
+
+impl Serialize for ModuleConversionResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ModuleConversionResult", 11)?;
+        state.serialize_field("schema_version", &self.schema_version)?;
+        state.serialize_field("destination", &self.destination)?;
+        state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
+        state.serialize_field("config_fingerprint", &self.config_fingerprint)?;
+        state.serialize_field("output_fingerprint", &self.output_fingerprint)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("files", &self.files)?;
+        state.serialize_field("declaration_count", &self.declaration_count)?;
+        state.serialize_field("build_status", &self.build_status)?;
+        state.serialize_field("test_status", &self.test_status)?;
+        state.end()
+    }
+}
+
+pub fn module_targets(spec: &ArchitectureSpec) -> Option<Vec<(String, ModuleTarget)>> {
+    ModuleTarget::targets_from_spec(spec)
+}
+
+pub fn is_module_spec(spec: &ArchitectureSpec) -> bool {
+    ModuleTarget::targets_from_spec(spec).is_some()
+}
+
+impl UniversalApplication {
+    pub fn validate_module_spec(&self, spec: &ArchitectureSpec) -> Result<(), ApplicationError> {
+        if ModuleTarget::targets_from_spec(spec).is_none() {
+            return Err(ApplicationError::Unsupported(
+                "supported module conversion specs use a backend target and optionally one shared target, each using python + dataclasses or rust + module".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn convert_typescript_module_for_spec(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        self.convert_typescript_module_for_spec_cancellable(
+            source,
+            spec,
+            destination,
+            || false,
+            || {},
+        )
+    }
+
+    pub fn convert_typescript_module_for_spec_cancellable<C, P>(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        is_cancelled: C,
+        before_publish: P,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError>
+    where
+        C: Fn() -> bool,
+        P: Fn(),
+    {
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            spec,
+            destination,
+            None,
+            &is_cancelled,
+            &before_publish,
+        )
+    }
+
+    pub fn convert_typescript_module_for_spec_cancellable_with_fingerprint<C, P>(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        expected_source_fingerprint: &str,
+        is_cancelled: C,
+        before_publish: P,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError>
+    where
+        C: Fn() -> bool,
+        P: Fn(),
+    {
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            spec,
+            destination,
+            Some(expected_source_fingerprint),
+            &is_cancelled,
+            &before_publish,
+        )
+    }
+
+    fn convert_typescript_module_for_spec_inner<C, P>(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        expected_source_fingerprint: Option<&str>,
+        is_cancelled: &C,
+        before_publish: &P,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError>
+    where
+        C: Fn() -> bool,
+        P: Fn(),
+    {
+        self.validate_module_spec(spec)?;
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
+        let targets = ModuleTarget::targets_from_spec(spec).ok_or_else(|| {
+            ApplicationError::Unsupported(
+                "no module conversion backend is available for this specification".to_string(),
+            )
+        })?;
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+        let source_fingerprint = universal_project::file_fingerprint(source)?;
+        if expected_source_fingerprint
+            .is_some_and(|expected| expected != source_fingerprint.as_str())
+        {
+            return Err(ApplicationError::SourceChanged);
+        }
+        let sources = read_typescript_sources(source)?;
+        let ir = extract_typescript_semantic_ir(&sources).map_err(|error| match error {
+            universal_project::ProjectError::Unsupported(message) => {
+                ApplicationError::Unsupported(message)
+            }
+            other => ApplicationError::Project(other),
+        })?;
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
+        let validation = ir.validate();
+        if !validation.is_valid() {
+            let messages = validation
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ApplicationError::Unsupported(format!(
+                "semantic IR validation failed: {messages}"
+            )));
+        }
+        let declaration_count = ir
+            .modules
+            .iter()
+            .map(|module| module.declarations.len())
+            .sum();
+
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let name = destination.file_name().ok_or_else(|| {
+            ApplicationError::UnsafeOutput("destination must name a new directory".to_string())
+        })?;
+        let destination = parent.join(name);
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+            .as_nanos();
+        let staging = parent.join(format!(
+            ".universal-module-staging-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&staging)?;
+        let mut staging_guard = StagingDirectory::new(staging);
+
+        let mut files = Vec::new();
+        let mut report_targets = Vec::new();
+        for (role, target) in &targets {
+            if is_cancelled() {
+                return Err(ApplicationError::Cancelled);
+            }
+            let generated = generate_module_files(*target, &ir)
+                .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+            let target_root = staging_guard.path().join(role);
+            fs::create_dir_all(&target_root)?;
+            for file in generated {
+                let relative_path = Path::new(&file.relative_path)
+                    .strip_prefix("backend")
+                    .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+                let relative_path = Path::new(role).join(relative_path);
+                write_file(&staging_guard.path().join(&relative_path), &file.contents)?;
+                files.push(relative_path.to_string_lossy().replace('\\', "/"));
+            }
+            if *target == ModuleTarget::PythonDataclasses {
+                write_file(
+                    &target_root.join("pyproject.toml"),
+                    "[project]\nname = \"universal-module\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\n",
+                )?;
+                files.push(
+                    Path::new(role)
+                        .join("pyproject.toml")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+            report_targets.push(serde_json::json!({
+                "role": role,
+                "target": target.target_id()
+            }));
+        }
+
+        let config_fingerprint = hex::encode(Sha256::digest(
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "project_name": spec.project_name,
+                "source": "typescript-semantic-ir",
+                "targets": &report_targets
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        ));
+        let target_ids = targets
+            .iter()
+            .map(|(_, target)| target.target_id())
+            .collect::<Vec<_>>();
+        let operation_id = if targets.len() == 1 {
+            match targets[0].1 {
+                ModuleTarget::PythonDataclasses => "typescript-to-python-module",
+                ModuleTarget::RustModule => "typescript-to-rust-module",
+            }
+        } else {
+            "typescript-to-multi-target-module"
+        };
+        files.extend(
+            [
+                "universal.manifest.json",
+                "diagnostics.json",
+                "provenance.json",
+                "universal-report.md",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        let manifest = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "status": "converted",
+            "operation": operation_id,
+            "target": target_ids.join(","),
+            "targets": &report_targets,
+            "source_fingerprint": source_fingerprint,
+            "config_fingerprint": config_fingerprint,
+            "declaration_count": declaration_count,
+            "semantic_ir_schema_version": ir.metadata.schema_version,
+            "build_status": "not-run",
+            "test_status": "not-run",
+            "unsupported_features": ["TypeScript constructs outside the supported frontend subset"]
+        });
+        write_file(
+            &staging_guard.path().join("universal.manifest.json"),
+            &serde_json::to_string_pretty(&manifest)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("diagnostics.json"),
+            &serde_json::to_string_pretty(&serde_json::json!([{
+                "code":"partial-module-conversion",
+                "severity":"warning",
+                "stage":"lowering",
+                "message":"Only declarations representable in the selected target were converted.",
+                "remediation":"Review the frontend support boundary before integration."
+            }]))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("provenance.json"),
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "operation": operation_id,
+                "source": "typescript-semantic-ir",
+                "targets": &report_targets,
+                "source_fingerprint": source_fingerprint,
+                "config_fingerprint": config_fingerprint,
+                "ir_version": ir.metadata.ir_version,
+                "declaration_count": declaration_count
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("universal-report.md"),
+            &format!(
+                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
+                target_ids.join(", ")
+            ),
+        )?;
+
+        before_publish();
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
+        if universal_project::file_fingerprint(source)? != source_fingerprint {
+            return Err(ApplicationError::SourceChanged);
+        }
+        fs::rename(staging_guard.path(), &destination)?;
+        staging_guard.mark_published();
+        let output_fingerprint = universal_project::file_fingerprint(&destination)?;
+        let result = ModuleConversionResult {
+            schema_version: SCHEMA_VERSION,
+            destination: destination.to_string_lossy().to_string(),
+            source_fingerprint,
+            config_fingerprint,
+            output_fingerprint,
+            target: target_ids.join(","),
+            files,
+            declaration_count,
+            build_status: "not-run".to_string(),
+            test_status: "not-run".to_string(),
+        };
+        Ok(Envelope {
+            ok: true,
+            status: "converted".to_string(),
+            request_id: None,
+            data: result,
+            diagnostics: vec![universal_core::Diagnostic {
+                code: "partial-module-conversion".to_string(),
+                severity: universal_core::Severity::Warning,
+                stage: "lowering".to_string(),
+                message: "Only the supported TypeScript declaration subset was converted."
+                    .to_string(),
+                remediation: Some(
+                    "Review unsupported constructs before integrating generated code.".to_string(),
+                ),
+            }],
+            next_actions: vec!["run explicit local validation before integration".to_string()],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn temp_dir() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "universal-module-test-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn spec() -> ArchitectureSpec {
+        ArchitectureSpec {
+            schema_version: 1,
+            project_name: "module-app".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([
+                (
+                    "backend".to_string(),
+                    TargetSpec {
+                        language: "python".to_string(),
+                        framework: Some("dataclasses".to_string()),
+                        platform: Some("server".to_string()),
+                    },
+                ),
+                (
+                    "shared".to_string(),
+                    TargetSpec {
+                        language: "rust".to_string(),
+                        framework: Some("module".to_string()),
+                        platform: Some("library".to_string()),
+                    },
+                ),
+            ]),
+            output_strategy: "new-directory".to_string(),
+        }
+    }
+
+    const SOURCE: &str = r#"export interface User { id: number; name: string; active?: boolean; }
+export enum Direction { Up, Down }
+export type Score = number;
+export function add(a: number, b: number): number {
+  const total: number = a + b;
+  return total;
+}
+export function classify(value: number): string {
+  if (value > 0) {
+    return "positive";
+  }
+  return "other";
+}
+"#;
+
+    #[test]
+    fn converts_a_typescript_module_to_python_and_rust() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("models.ts"), SOURCE).unwrap();
+        let output = root.join("generated");
+
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &output)
+            .unwrap();
+
+        assert_eq!(result.data.target, "python-dataclasses,rust-module");
+        assert_eq!(result.data.declaration_count, 5);
+        for path in [
+            "backend/models.py",
+            "backend/pyproject.toml",
+            "shared/models.rs",
+            "universal.manifest.json",
+            "diagnostics.json",
+            "provenance.json",
+            "universal-report.md",
+        ] {
+            assert!(output.join(path).is_file(), "missing {path}");
+        }
+
+        let python = fs::read_to_string(output.join("backend/models.py")).unwrap();
+        assert!(python.contains("class User:"));
+        assert!(python.contains("class Direction(Enum):"));
+        assert!(python.contains("Score = float"));
+        assert!(python.contains("def add(a: float, b: float) -> float:"));
+
+        let python_run = std::process::Command::new("python")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, 'backend'); import models; assert models.add(1, 2) == 3; assert models.classify(1) == 'positive'; assert models.classify(-1) == 'other'; assert models.Direction.Up != models.Direction.Down; assert models.User(1, 'x').active is None",
+            ])
+            .current_dir(&output)
+            .output()
+            .unwrap();
+        assert!(
+            python_run.status.success(),
+            "generated Python failed: {}",
+            String::from_utf8_lossy(&python_run.stderr)
+        );
+
+        let compile = std::process::Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--crate-name=universal_module_validation",
+                "--out-dir",
+            ])
+            .arg(&root)
+            .arg(output.join("shared/models.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_unsupported_constructs_before_publishing_output() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export function loop(value: string): string {\n  for (;;) {}\n  return value;\n}\n",
+        )
+        .unwrap();
+        let output = root.join("generated");
+
+        let error = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &output)
+            .unwrap_err();
+
+        assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
+        assert!(!output.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

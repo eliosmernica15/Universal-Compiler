@@ -14,10 +14,10 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `frameworks` | List only current scaffold framework combinations. |
 | `plugins` / `plugins info <plugin-id>` | List built-in plugin manifests or retrieve one registered plugin record. |
 | `compare <path-a> <path-b> [--json]` | Compare manifest, language, framework, dependency, and file-level changes; reports exact counts and at most 100 sample paths per change category, excluding ignored build outputs. |
-| `compatibility <source> <target>` | Reports TypeScript-interface → Pydantic and → Rust DTO pairs as partial; other pairs are unsupported. |
+| `compatibility <source> <target>` | Reports the four partial TypeScript pairs (Pydantic DTO, Rust DTO, Python dataclasses module, Rust module) and marks other pairs unsupported. |
 | `spec validate <file> [--json]` | Validate schema version 1 TOML and supported fields. |
 | `plan [path] --spec <file> [--output <new-path>] [--json]` | Read-only planning for supported scaffolds and the partial TypeScript DTO pair. |
-| `convert [path] --spec <file> [--output <path>] [--json]` | Generate a supported scaffold or convert exported primitive TypeScript interfaces into Pydantic DTOs or standalone Rust structs. A conversion spec may select a backend target and an optional shared target; all outputs publish together. Destination must not exist. |
+| `convert [path] --spec <file> [--output <path>] [--json]` | Generate a supported scaffold or convert TypeScript sources. DTO specs emit Pydantic models or standalone Rust structs; module specs (`python` + `dataclasses`, `rust` + `module`) emit Python dataclasses or a Rust module for interfaces, aliases, enums, and typed functions. A conversion spec may select a backend target and an optional shared target; all outputs publish together. Destination must not exist. |
 | `validate <output-path> [--json]` | Confirm the output exists. Build and test statuses remain `not-run`. |
 | `validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED` | Run fixed local TypeScript, Python syntax, or standalone Rust compile checks only after explicit confirmation; no shell or installs. Application test status remains `not-run`. |
 | `replace <output-path> --spec <file> --allow-destructive --confirm UNIVERSAL-REPLACE-CONFIRMED` | Replace an existing output with a staged scaffold and retain a sibling backup. |

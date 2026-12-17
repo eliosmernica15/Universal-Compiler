@@ -20,8 +20,12 @@ use universal_plugin_api::{
 };
 use universal_project::{
     analyze_project, extract_typescript_dtos, extract_typescript_dtos_from_sources,
-    file_fingerprint, parse_typescript_syntax,
+    extract_typescript_semantic_ir, file_fingerprint, parse_typescript_syntax,
+    read_typescript_sources,
 };
+
+mod module_conversion;
+pub use module_conversion::{is_module_spec, module_targets, ModuleConversionResult, ModuleTarget};
 
 const MAX_HISTORY_SCAN_ENTRIES: usize = 100_000;
 const MAX_HISTORY_DEPTH: usize = 64;
@@ -1843,9 +1847,9 @@ impl UniversalApplication {
         &self,
         spec: &ArchitectureSpec,
     ) -> Result<(), ApplicationError> {
-        if DtoTarget::targets_from_spec(spec).is_none() {
+        if DtoTarget::targets_from_spec(spec).is_none() && !is_module_spec(spec) {
             return Err(ApplicationError::Unsupported(
-                "supported conversion specs use a backend target and optionally one shared target, each using python + pydantic + server or rust + library"
+                "supported conversion specs use a backend target and optionally one shared target, each using python + pydantic + server, rust + library, python + dataclasses + server, or rust + module + library"
                     .to_string(),
             ));
         }
@@ -1870,12 +1874,19 @@ impl UniversalApplication {
         let spec_json = serde_json::to_vec(spec)
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
         let spec_fingerprint = hex::encode(Sha256::digest(&spec_json));
+        let module_conversion = spec.mode == "convert" && is_module_spec(spec);
 
         let mut nodes = Vec::new();
         let mut unsupported_features = Vec::new();
         for (role, target) in &spec.targets {
             let kind = match role.as_str() {
                 "frontend" => "frontend-scaffold",
+                "backend" if spec.mode == "convert" && module_conversion => {
+                    "typescript-module-lowering"
+                }
+                "shared" if spec.mode == "convert" && module_conversion => {
+                    "typescript-module-lowering"
+                }
                 "backend" if spec.mode == "convert" => "typescript-dto-lowering",
                 "shared" if spec.mode == "convert" => "typescript-dto-lowering",
                 "backend" => "backend-scaffold",
@@ -1895,10 +1906,13 @@ impl UniversalApplication {
             });
         }
         if spec.mode == "convert" {
-            unsupported_features.push(
+            unsupported_features.push(if module_conversion {
+                "TypeScript features outside the semantic module frontend subset are unsupported"
+                    .to_string()
+            } else {
                 "TypeScript features outside exported primitive DTO interfaces are unsupported"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         } else {
             unsupported_features
                 .push("existing-source semantic conversion is not implemented".to_string());
@@ -1908,12 +1922,22 @@ impl UniversalApplication {
         }
 
         let (semantic_ir, semantic_ir_gap) = if spec.mode == "convert" {
-            match extract_typescript_dtos(source) {
-                Ok(dtos) => match semantic_ir_from_typescript_dtos(&dtos) {
-                    Ok(ir) => (Some(ir), None),
+            if module_conversion {
+                match read_typescript_sources(source) {
+                    Ok(sources) => match extract_typescript_semantic_ir(&sources) {
+                        Ok(ir) => (Some(ir), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    },
                     Err(error) => (None, Some(error.to_string())),
-                },
-                Err(error) => (None, Some(error.to_string())),
+                }
+            } else {
+                match extract_typescript_dtos(source) {
+                    Ok(dtos) => match semantic_ir_from_typescript_dtos(&dtos) {
+                        Ok(ir) => (Some(ir), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    },
+                    Err(error) => (None, Some(error.to_string())),
+                }
             }
         } else {
             (None, None)
@@ -1952,12 +1976,21 @@ impl UniversalApplication {
             severity: Severity::Warning,
             stage: "planning".to_string(),
             message: if spec.mode == "convert" {
-                "Only exported primitive TypeScript DTO interfaces are supported.".to_string()
+                if module_conversion {
+                    "Only the supported TypeScript module subset is converted.".to_string()
+                } else {
+                    "Only exported primitive TypeScript DTO interfaces are supported.".to_string()
+                }
             } else {
                 "Existing source logic is not translated by scaffold mode.".to_string()
             },
             remediation: Some(if spec.mode == "convert" {
-                "Review the supported TypeScript DTO subset and any reported gaps.".to_string()
+                if module_conversion {
+                    "Review the semantic frontend support boundary and any reported gaps."
+                        .to_string()
+                } else {
+                    "Review the supported TypeScript DTO subset and any reported gaps.".to_string()
+                }
             } else {
                 "Use a documented semantic conversion plugin before migration mode.".to_string()
             }),

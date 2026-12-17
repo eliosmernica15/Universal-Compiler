@@ -66,3 +66,23 @@ target under `[targets.backend]` and add the Rust target under `[targets.shared]
 its own output directory (`backend/` and `shared/`), and the combined manifest and report list
 both selected targets. Conversion currently accepts only the backend role, optionally accompanied
 by the shared role; each must match one of the two target combinations above.
+
+## Semantic module conversion
+
+A wider TypeScript subset is converted through the semantic IR to Python or Rust modules:
+
+- `[targets.backend]` with `language = "python"`, `framework = "dataclasses"`, optional
+  `platform = "server"`: Python dataclasses, `Enum` classes, type aliases, and typed functions
+  in `backend/models.py`.
+- `[targets.backend]` (or `[targets.shared]`) with `language = "rust"`, `framework = "module"`,
+  optional `platform = "library"`: Rust structs, enums, type aliases, and functions in
+  `models.rs`.
+- Both roles may be selected together; each target publishes in one staged operation.
+
+The semantic frontend accepts exported interfaces, type aliases, enums without explicit values,
+and functions with typed parameters and return types. Supported function bodies contain blocks,
+typed `let`/`const` bindings, `return`, `if`, `while`, call expression statements, and
+expressions built from literals, identifiers, parentheses, binary operators, member access, and
+calls to known declarations. Named types resolve within the file or through named relative
+imports. Unsupported TypeScript statements, expressions, and types block conversion with a
+file, line, and reason; nothing is silently dropped.

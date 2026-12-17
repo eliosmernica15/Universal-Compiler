@@ -1,0 +1,1348 @@
+//! Bounded TypeScript-to-semantic-IR frontend.
+//!
+//! This pass extracts exported interfaces, type aliases, enums, and functions
+//! from TypeScript/TSX sources and lowers them into the language-independent
+//! semantic IR. It performs real scope resolution for parameters and local
+//! bindings, resolves named types through same-file declarations and named
+//! relative imports, and refuses constructs it cannot represent instead of
+//! approximating them.
+//!
+//! Supported function bodies: blocks, `let`/`const` with an explicit type,
+//! `return`, `if`, `while`, expression statements containing a call, and
+//! expressions built from literals, identifiers, parentheses, binary
+//! operators, member access, and calls to known declarations. Everything else
+//! is reported as unsupported with a file, line, and reason.
+
+use std::collections::{BTreeMap, BTreeSet};
+use universal_core::{
+    BinaryOperator, Declaration, DeclarationKind, Expression, ExpressionKind, Field,
+    FunctionDeclaration, LiteralValue, LocalBinding, Parameter, PrimitiveType, SemanticIr,
+    SemanticIrMetadata, SemanticModule, SourceSpan, Statement, StatementKind, TypeDeclaration,
+    TypeDefinition, TypeRef, TypeRefKind, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
+};
+
+use crate::ProjectError;
+
+const MAX_FILES: usize = 500_000;
+
+struct ParsedFile {
+    path: String,
+    source: Vec<u8>,
+    tree: tree_sitter::Tree,
+}
+
+#[derive(Clone)]
+struct TypeSymbol {
+    declaration_id: String,
+}
+
+#[derive(Clone)]
+struct FunctionSymbol {
+    declaration_id: String,
+}
+
+#[derive(Default)]
+struct FileSymbols {
+    imports: BTreeMap<String, ImportSymbol>,
+}
+
+#[derive(Clone)]
+struct ImportSymbol {
+    imported_name: String,
+    resolved_source_id: Option<String>,
+}
+
+enum DeclarationPlan<'a> {
+    Interface(tree_sitter::Node<'a>),
+    Alias(tree_sitter::Node<'a>),
+    Enum(tree_sitter::Node<'a>),
+    Function(tree_sitter::Node<'a>),
+}
+
+fn source_span(source_id: &str, node: tree_sitter::Node<'_>) -> SourceSpan {
+    SourceSpan {
+        source_id: source_id.to_string(),
+        start_byte: node.start_byte() as u64,
+        end_byte: node.end_byte() as u64,
+    }
+}
+
+fn location(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    message: impl AsRef<str>,
+) -> ProjectError {
+    let position = node.start_position();
+    ProjectError::Unsupported(format!(
+        "unsupported TypeScript construct in {}:{}:{}: {}",
+        file.path,
+        position.row + 1,
+        position.column + 1,
+        message.as_ref()
+    ))
+}
+
+fn text<'a>(file: &'a ParsedFile, node: tree_sitter::Node<'_>) -> &'a str {
+    node.utf8_text(&file.source).unwrap_or("")
+}
+
+fn declaration_id(module_id: &str, kind: &str, name: &str) -> String {
+    format!("{module_id}::{kind}::{name}")
+}
+
+fn module_id(source_id: &str) -> String {
+    format!("module::{source_id}")
+}
+
+fn exports<'a>(root: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
+    let mut declarations = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() != "export_statement" {
+            continue;
+        }
+        let mut inner = child.walk();
+        for candidate in child.children(&mut inner) {
+            if matches!(
+                candidate.kind(),
+                "interface_declaration"
+                    | "type_alias_declaration"
+                    | "enum_declaration"
+                    | "function_declaration"
+            ) {
+                declarations.push(candidate);
+            }
+        }
+    }
+    declarations
+}
+
+fn imports_for_file(
+    file: &ParsedFile,
+    source_paths: &BTreeSet<String>,
+) -> BTreeMap<String, ImportSymbol> {
+    fn resolve_relative(
+        source_id: &str,
+        module_specifier: &str,
+        source_paths: &BTreeSet<String>,
+    ) -> Option<String> {
+        if !(module_specifier.starts_with("./") || module_specifier.starts_with("../"))
+            || module_specifier.contains('\\')
+        {
+            return None;
+        }
+        let parent = std::path::Path::new(source_id)
+            .parent()
+            .unwrap_or(std::path::Path::new(""));
+        let joined = parent.join(module_specifier);
+        let mut components = Vec::new();
+        for component in joined.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => components.push(part.to_str()?.to_string()),
+                std::path::Component::ParentDir => {
+                    components.pop()?;
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => return None,
+            }
+        }
+        let base = components.join("/");
+        if base.is_empty() {
+            return None;
+        }
+        let candidates = match std::path::Path::new(&base)
+            .extension()
+            .and_then(|value| value.to_str())
+        {
+            Some("ts" | "tsx") => vec![base],
+            Some(_) => return None,
+            None => vec![
+                format!("{base}.ts"),
+                format!("{base}.tsx"),
+                format!("{base}/index.ts"),
+                format!("{base}/index.tsx"),
+            ],
+        };
+        let mut matches = candidates
+            .into_iter()
+            .filter(|candidate| source_paths.contains(candidate));
+        let resolved = matches.next()?;
+        matches.next().is_none().then_some(resolved)
+    }
+
+    let mut imports = BTreeMap::new();
+    let mut cursor = file.tree.root_node().walk();
+    for statement in file.tree.root_node().children(&mut cursor) {
+        if statement.kind() != "import_statement" {
+            continue;
+        }
+        let Some(source_node) = statement.child_by_field_name("source") else {
+            continue;
+        };
+        let raw = text(file, source_node).trim();
+        let Some(quote) = raw.chars().next() else {
+            continue;
+        };
+        if !matches!(quote, '\'' | '"') || !raw.ends_with(quote) {
+            continue;
+        }
+        let module_specifier = &raw[1..raw.len() - 1];
+        let resolved_source_id = resolve_relative(&file.path, module_specifier, source_paths);
+        let mut statement_cursor = statement.walk();
+        for clause in statement.children(&mut statement_cursor) {
+            if clause.kind() != "import_clause" {
+                continue;
+            }
+            let mut clause_cursor = clause.walk();
+            for named in clause.children(&mut clause_cursor) {
+                if named.kind() != "named_imports" {
+                    continue;
+                }
+                let mut named_cursor = named.walk();
+                for specifier in named.children(&mut named_cursor) {
+                    if specifier.kind() != "import_specifier" {
+                        continue;
+                    }
+                    let Some(name) = specifier.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let imported_name = text(file, name).trim().to_string();
+                    let local_name = specifier
+                        .child_by_field_name("alias")
+                        .map(|alias| text(file, alias).trim().to_string())
+                        .unwrap_or_else(|| imported_name.clone());
+                    imports.insert(
+                        local_name,
+                        ImportSymbol {
+                            imported_name,
+                            resolved_source_id: resolved_source_id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    imports
+}
+
+fn parse_sources(sources: &[(String, Vec<u8>)]) -> Result<Vec<ParsedFile>, ProjectError> {
+    if sources.len() > MAX_FILES {
+        return Err(ProjectError::Scan(format!(
+            "TypeScript input exceeds the {MAX_FILES} file limit"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::new();
+    for (path, source) in sources {
+        if !seen.insert(path.to_lowercase()) {
+            return Err(ProjectError::Scan(format!(
+                "duplicate case-insensitive TypeScript path: {path}"
+            )));
+        }
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|value| value.to_str());
+        let grammar = match extension {
+            Some("ts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX,
+            _ => continue,
+        };
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&grammar.into())
+            .map_err(|error| ProjectError::Scan(error.to_string()))?;
+        let tree = parser
+            .parse(source, None)
+            .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
+        if tree.root_node().has_error() {
+            return Err(ProjectError::Scan(format!(
+                "TypeScript syntax errors block semantic extraction: {path}"
+            )));
+        }
+        files.push(ParsedFile {
+            path: path.clone(),
+            source: source.clone(),
+            tree,
+        });
+    }
+    Ok(files)
+}
+
+fn plan_declarations<'a>(
+    files: &'a [ParsedFile],
+) -> BTreeMap<String, BTreeMap<String, DeclarationPlan<'a>>> {
+    let mut planned = BTreeMap::new();
+    for file in files {
+        let mut entries = BTreeMap::new();
+        for declaration in exports(file.tree.root_node()) {
+            let Some(name_node) = declaration.child_by_field_name("name") else {
+                continue;
+            };
+            let name = text(file, name_node).trim().to_string();
+            let plan = match declaration.kind() {
+                "interface_declaration" => DeclarationPlan::Interface(declaration),
+                "type_alias_declaration" => DeclarationPlan::Alias(declaration),
+                "enum_declaration" => DeclarationPlan::Enum(declaration),
+                "function_declaration" => DeclarationPlan::Function(declaration),
+                _ => continue,
+            };
+            entries.insert(name, plan);
+        }
+        planned.insert(file.path.clone(), entries);
+    }
+    planned
+}
+
+fn lower_type(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    types: &BTreeMap<String, TypeSymbol>,
+    imports: &BTreeMap<String, ImportSymbol>,
+    global_types: &BTreeMap<(String, String), TypeSymbol>,
+) -> Result<TypeRef, ProjectError> {
+    let span = source_span(&file.path, node);
+    let kind = match node.kind() {
+        "type_annotation" => {
+            let child = node
+                .named_child(0)
+                .ok_or_else(|| location(file, node, "empty type annotation"))?;
+            return lower_type(file, child, types, imports, global_types);
+        }
+        "predefined_type" => match text(file, node).trim() {
+            "string" => TypeRefKind::Primitive(PrimitiveType::String),
+            "number" => TypeRefKind::Primitive(PrimitiveType::Float),
+            "boolean" => TypeRefKind::Primitive(PrimitiveType::Boolean),
+            "void" => TypeRefKind::Primitive(PrimitiveType::Unit),
+            other => {
+                return Err(location(
+                    file,
+                    node,
+                    format!("unsupported predefined type `{other}`"),
+                ))
+            }
+        },
+        "array_type" => {
+            let element = node
+                .named_child(0)
+                .ok_or_else(|| location(file, node, "array type has no element"))?;
+            TypeRefKind::Array(Box::new(lower_type(
+                file,
+                element,
+                types,
+                imports,
+                global_types,
+            )?))
+        }
+        "generic_type" => {
+            let name = node
+                .child_by_field_name("name")
+                .ok_or_else(|| location(file, node, "generic type has no name"))?;
+            let arguments = node
+                .child_by_field_name("type_arguments")
+                .ok_or_else(|| location(file, node, "generic type has no arguments"))?;
+            if text(file, name).trim() != "Array" {
+                return Err(location(
+                    file,
+                    node,
+                    format!("unsupported generic type `{}`", text(file, name).trim()),
+                ));
+            }
+            let mut cursor = arguments.walk();
+            let mut lowered = Vec::new();
+            for argument in arguments.named_children(&mut cursor) {
+                lowered.push(lower_type(file, argument, types, imports, global_types)?);
+            }
+            if lowered.len() != 1 {
+                return Err(location(
+                    file,
+                    node,
+                    "Array<> requires exactly one type argument",
+                ));
+            }
+            TypeRefKind::Array(Box::new(lowered.remove(0)))
+        }
+        "union_type" => {
+            let mut members = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if text(file, child).trim() == "null" || text(file, child).trim() == "undefined" {
+                    members.push(None);
+                } else {
+                    members.push(Some(lower_type(file, child, types, imports, global_types)?));
+                }
+            }
+            let mut supported = members.into_iter().flatten();
+            let first = supported
+                .next()
+                .ok_or_else(|| location(file, node, "union has no supported member"))?;
+            if supported.next().is_some() {
+                return Err(location(
+                    file,
+                    node,
+                    "unions with more than one non-null member are unsupported",
+                ));
+            }
+            TypeRefKind::Optional(Box::new(first))
+        }
+        "type_identifier" => {
+            let name = text(file, node).trim();
+            let symbol =
+                resolve_type_symbol(name, types, imports, global_types).ok_or_else(|| {
+                    location(file, node, format!("unresolved TypeScript type `{name}`"))
+                })?;
+            TypeRefKind::Named(symbol.declaration_id)
+        }
+        other => {
+            return Err(location(
+                file,
+                node,
+                format!("unsupported TypeScript type syntax `{other}`"),
+            ))
+        }
+    };
+    Ok(TypeRef { span, kind })
+}
+
+fn resolve_type_symbol(
+    name: &str,
+    types: &BTreeMap<String, TypeSymbol>,
+    imports: &BTreeMap<String, ImportSymbol>,
+    global_types: &BTreeMap<(String, String), TypeSymbol>,
+) -> Option<TypeSymbol> {
+    if let Some(import) = imports.get(name) {
+        let resolved_source = import.resolved_source_id.as_ref()?;
+        return global_types
+            .get(&(resolved_source.clone(), import.imported_name.clone()))
+            .cloned();
+    }
+    types.get(name).cloned()
+}
+
+struct FunctionLowering<'a> {
+    file: &'a ParsedFile,
+    function_id: &'a str,
+    types: &'a BTreeMap<String, TypeSymbol>,
+    imports: &'a BTreeMap<String, ImportSymbol>,
+    global_types: &'a BTreeMap<(String, String), TypeSymbol>,
+    functions: &'a BTreeMap<String, FunctionSymbol>,
+    scopes: Vec<BTreeMap<String, (String, TypeRef)>>,
+    next_local: usize,
+}
+
+impl<'a> FunctionLowering<'a> {
+    fn resolve_value(&self, name: &str) -> Option<(String, TypeRef)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(value) = scope.get(name) {
+                return Some(value.clone());
+            }
+        }
+        if let Some(function) = self.functions.get(name) {
+            return Some((
+                function.declaration_id.clone(),
+                TypeRef {
+                    span: SourceSpan {
+                        source_id: self.file.path.clone(),
+                        start_byte: 0,
+                        end_byte: 0,
+                    },
+                    kind: TypeRefKind::Primitive(PrimitiveType::Unit),
+                },
+            ));
+        }
+        None
+    }
+
+    fn lower_expression(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+    ) -> Result<Expression, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let id = format!("{span:?}");
+        let kind = match node.kind() {
+            "parenthesized_expression" => {
+                let child = node
+                    .named_child(0)
+                    .ok_or_else(|| location(self.file, node, "empty parenthesized expression"))?;
+                return self.lower_expression(child);
+            }
+            "number" => {
+                let value = text(self.file, node).trim().to_string();
+                ExpressionKind::Literal {
+                    value: LiteralValue::Float(value),
+                }
+            }
+            "string" => {
+                let value = serde_json::from_str::<String>(text(self.file, node).trim())
+                    .map_err(|error| location(self.file, node, error.to_string()))?;
+                ExpressionKind::Literal {
+                    value: LiteralValue::String(value),
+                }
+            }
+            "true" | "false" => ExpressionKind::Literal {
+                value: LiteralValue::Boolean(node.kind() == "true"),
+            },
+            "identifier" => {
+                let name = text(self.file, node).trim();
+                let (declaration_id, _) = self.resolve_value(name).ok_or_else(|| {
+                    location(self.file, node, format!("unresolved identifier `{name}`"))
+                })?;
+                ExpressionKind::Identifier { declaration_id }
+            }
+            "unary_expression" => {
+                let operator = node
+                    .child_by_field_name("operator")
+                    .map(|operator| operator.kind().to_string());
+                let argument = node
+                    .child_by_field_name("argument")
+                    .ok_or_else(|| location(self.file, node, "unary expression has no argument"))?;
+                if operator.as_deref() == Some("-") && argument.kind() == "number" {
+                    let value = format!("-{}", text(self.file, argument).trim());
+                    ExpressionKind::Literal {
+                        value: LiteralValue::Float(value),
+                    }
+                } else {
+                    return Err(location(
+                        self.file,
+                        node,
+                        "only negative numeric unary expressions are supported",
+                    ));
+                }
+            }
+            "binary_expression" => {
+                let left = node.child_by_field_name("left").ok_or_else(|| {
+                    location(self.file, node, "binary expression has no left operand")
+                })?;
+                let right = node.child_by_field_name("right").ok_or_else(|| {
+                    location(self.file, node, "binary expression has no right operand")
+                })?;
+                let operator_node = node.child_by_field_name("operator").ok_or_else(|| {
+                    location(self.file, node, "binary expression has no operator")
+                })?;
+                let operator = match operator_node.kind() {
+                    "+" => BinaryOperator::Add,
+                    "-" => BinaryOperator::Subtract,
+                    "*" => BinaryOperator::Multiply,
+                    "/" => BinaryOperator::Divide,
+                    "===" | "==" => BinaryOperator::Equal,
+                    "!==" | "!=" => BinaryOperator::NotEqual,
+                    "<" => BinaryOperator::LessThan,
+                    "<=" => BinaryOperator::LessThanOrEqual,
+                    ">" => BinaryOperator::GreaterThan,
+                    ">=" => BinaryOperator::GreaterThanOrEqual,
+                    "&&" => BinaryOperator::And,
+                    "||" => BinaryOperator::Or,
+                    other => {
+                        return Err(location(
+                            self.file,
+                            operator_node,
+                            format!("unsupported binary operator `{other}`"),
+                        ))
+                    }
+                };
+                ExpressionKind::Binary {
+                    operator,
+                    left: Box::new(self.lower_expression(left)?),
+                    right: Box::new(self.lower_expression(right)?),
+                }
+            }
+            "member_expression" => {
+                let target = node
+                    .child_by_field_name("object")
+                    .ok_or_else(|| location(self.file, node, "member expression has no object"))?;
+                let member = node.child_by_field_name("property").ok_or_else(|| {
+                    location(self.file, node, "member expression has no property")
+                })?;
+                ExpressionKind::Member {
+                    target: Box::new(self.lower_expression(target)?),
+                    member: text(self.file, member).trim().to_string(),
+                }
+            }
+            "call_expression" => {
+                let callee = node
+                    .child_by_field_name("function")
+                    .ok_or_else(|| location(self.file, node, "call expression has no callee"))?;
+                if callee.kind() != "identifier" {
+                    return Err(location(
+                        self.file,
+                        callee,
+                        "only calls to known named declarations are supported",
+                    ));
+                }
+                let name = text(self.file, callee).trim();
+                let (declaration_id, _) = self.resolve_value(name).ok_or_else(|| {
+                    location(self.file, callee, format!("unresolved function `{name}`"))
+                })?;
+                let arguments = node
+                    .child_by_field_name("arguments")
+                    .ok_or_else(|| location(self.file, node, "call expression has no arguments"))?;
+                let mut cursor = arguments.walk();
+                let mut lowered = Vec::new();
+                for argument in arguments.named_children(&mut cursor) {
+                    lowered.push(self.lower_expression(argument)?);
+                }
+                ExpressionKind::Call {
+                    callee: Box::new(Expression {
+                        id: format!("{span:?}::callee"),
+                        span: span.clone(),
+                        kind: ExpressionKind::Identifier { declaration_id },
+                    }),
+                    arguments: lowered,
+                }
+            }
+            other => {
+                return Err(location(
+                    self.file,
+                    node,
+                    format!("unsupported TypeScript expression `{other}`"),
+                ))
+            }
+        };
+        Ok(Expression { id, span, kind })
+    }
+
+    fn lower_statement(&mut self, node: tree_sitter::Node<'_>) -> Result<Statement, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let id = format!("{span:?}::stmt");
+        let kind = match node.kind() {
+            "statement_block" => {
+                let mut statements = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    statements.push(self.lower_statement(child)?);
+                }
+                StatementKind::Block { statements }
+            }
+            "return_statement" => {
+                let value = node
+                    .named_child(0)
+                    .map(|child| self.lower_expression(child))
+                    .transpose()?;
+                StatementKind::Return { value }
+            }
+            "lexical_declaration" | "variable_declaration" => {
+                let mut statements = Vec::new();
+                let mut cursor = node.walk();
+                for declarator in node.named_children(&mut cursor) {
+                    if declarator.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let name = declarator
+                        .child_by_field_name("name")
+                        .ok_or_else(|| location(self.file, declarator, "declarator has no name"))?;
+                    if name.kind() != "identifier" {
+                        return Err(location(
+                            self.file,
+                            name,
+                            "only simple identifier bindings are supported",
+                        ));
+                    }
+                    let name_text = text(self.file, name).trim().to_string();
+                    let ty = declarator.child_by_field_name("type").ok_or_else(|| {
+                        location(
+                            self.file,
+                            declarator,
+                            format!("local `{name_text}` requires an explicit type annotation"),
+                        )
+                    })?;
+                    let ty =
+                        lower_type(self.file, ty, self.types, self.imports, self.global_types)?;
+                    let initializer = declarator
+                        .child_by_field_name("value")
+                        .map(|value| self.lower_expression(value))
+                        .transpose()?;
+                    let binding_id = format!(
+                        "{}::local::{}::{name_text}",
+                        self.function_id, self.next_local
+                    );
+                    self.next_local += 1;
+                    self.scopes
+                        .last_mut()
+                        .expect("function scope exists")
+                        .insert(name_text.clone(), (binding_id.clone(), ty.clone()));
+                    let binding = LocalBinding {
+                        id: binding_id.clone(),
+                        name: name_text,
+                        span: source_span(&self.file.path, name),
+                        ty: Some(ty),
+                    };
+                    statements.push(Statement {
+                        id: format!("{binding_id}::stmt"),
+                        span: source_span(&self.file.path, declarator),
+                        kind: StatementKind::Let {
+                            binding,
+                            initializer,
+                        },
+                    });
+                }
+                StatementKind::Block { statements }
+            }
+            "if_statement" => {
+                let condition = node
+                    .child_by_field_name("condition")
+                    .ok_or_else(|| location(self.file, node, "if statement has no condition"))?;
+                let consequence = node
+                    .child_by_field_name("consequence")
+                    .ok_or_else(|| location(self.file, node, "if statement has no consequence"))?;
+                let alternative = node.child_by_field_name("alternative");
+                self.scopes.push(BTreeMap::new());
+                let then_branch = self.lower_statement(consequence)?;
+                self.scopes.pop();
+                let else_branch = match alternative {
+                    Some(alternative) => {
+                        self.scopes.push(BTreeMap::new());
+                        let branch = if alternative.kind() == "else_clause" {
+                            let inner = alternative.named_child(0).ok_or_else(|| {
+                                location(self.file, alternative, "else clause is empty")
+                            })?;
+                            self.lower_statement(inner)?
+                        } else {
+                            self.lower_statement(alternative)?
+                        };
+                        self.scopes.pop();
+                        Some(Box::new(branch))
+                    }
+                    None => None,
+                };
+                StatementKind::If {
+                    condition: self.lower_expression(condition)?,
+                    then_branch: Box::new(then_branch),
+                    else_branch,
+                }
+            }
+            "while_statement" => {
+                let condition = node
+                    .child_by_field_name("condition")
+                    .ok_or_else(|| location(self.file, node, "while statement has no condition"))?;
+                let body = node
+                    .child_by_field_name("body")
+                    .ok_or_else(|| location(self.file, node, "while statement has no body"))?;
+                self.scopes.push(BTreeMap::new());
+                let body = self.lower_statement(body)?;
+                self.scopes.pop();
+                StatementKind::While {
+                    condition: self.lower_expression(condition)?,
+                    body: Box::new(body),
+                }
+            }
+            "expression_statement" => {
+                let child = node
+                    .named_child(0)
+                    .ok_or_else(|| location(self.file, node, "empty expression statement"))?;
+                if child.kind() != "call_expression" {
+                    return Err(location(
+                        self.file,
+                        child,
+                        "only call expression statements are supported",
+                    ));
+                }
+                StatementKind::Expression {
+                    expression: self.lower_expression(child)?,
+                }
+            }
+            other => {
+                return Err(location(
+                    self.file,
+                    node,
+                    format!("unsupported TypeScript statement `{other}`"),
+                ))
+            }
+        };
+        Ok(Statement { id, span, kind })
+    }
+}
+
+fn lower_function(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    types: &BTreeMap<String, TypeSymbol>,
+    imports: &BTreeMap<String, ImportSymbol>,
+    global_types: &BTreeMap<(String, String), TypeSymbol>,
+    functions: &BTreeMap<String, FunctionSymbol>,
+) -> Result<FunctionDeclaration, ProjectError> {
+    let parameters_node = node
+        .child_by_field_name("parameters")
+        .ok_or_else(|| location(file, node, "function has no parameters"))?;
+    let return_type = match node.child_by_field_name("return_type") {
+        Some(node) => lower_type(file, node, types, imports, global_types)?,
+        None => TypeRef {
+            span: source_span(&file.path, node),
+            kind: TypeRefKind::Primitive(PrimitiveType::Unit),
+        },
+    };
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| location(file, node, "function has no body"))?;
+
+    let mut lowering = FunctionLowering {
+        file,
+        function_id: declaration_id,
+        types,
+        imports,
+        global_types,
+        functions,
+        scopes: vec![BTreeMap::new()],
+        next_local: 0,
+    };
+    let mut parameters = Vec::new();
+    let mut cursor = parameters_node.walk();
+    for (index, parameter) in parameters_node.named_children(&mut cursor).enumerate() {
+        if !matches!(
+            parameter.kind(),
+            "required_parameter" | "optional_parameter"
+        ) {
+            return Err(location(
+                file,
+                parameter,
+                "only simple typed parameters are supported",
+            ));
+        }
+        if parameter.kind() == "optional_parameter" {
+            return Err(location(
+                file,
+                parameter,
+                "optional parameters are unsupported",
+            ));
+        }
+        let pattern = parameter
+            .child_by_field_name("pattern")
+            .ok_or_else(|| location(file, parameter, "parameter has no name"))?;
+        if pattern.kind() != "identifier" {
+            return Err(location(
+                file,
+                pattern,
+                "only simple identifier parameters are supported",
+            ));
+        }
+        let name = text(file, pattern).trim().to_string();
+        let ty = parameter.child_by_field_name("type").ok_or_else(|| {
+            location(
+                file,
+                parameter,
+                format!("parameter `{name}` requires an explicit type annotation"),
+            )
+        })?;
+        let ty = lower_type(file, ty, types, imports, global_types)?;
+        let id = format!("{declaration_id}::param::{index}::{name}");
+        lowering
+            .scopes
+            .last_mut()
+            .expect("function scope exists")
+            .insert(name.clone(), (id.clone(), ty.clone()));
+        parameters.push(Parameter {
+            id,
+            name,
+            span: source_span(&file.path, pattern),
+            ty,
+        });
+    }
+    let body = lowering.lower_statement(body)?;
+    Ok(FunctionDeclaration {
+        parameters,
+        return_type,
+        body: Some(body),
+    })
+}
+
+/// Read TypeScript/TSX sources under `path` for the semantic frontend.
+pub fn read_typescript_sources(
+    path: &std::path::Path,
+) -> Result<Vec<(String, Vec<u8>)>, ProjectError> {
+    let root = crate::canonicalize_root(path)?;
+    let walker = walkdir::WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::is_ignored_component)
+        });
+    let mut sources = Vec::new();
+    for (entries, entry) in walker.enumerate() {
+        if entries >= MAX_FILES {
+            return Err(ProjectError::Scan(format!(
+                "TypeScript scan exceeds the {MAX_FILES} directory-entry limit"
+            )));
+        }
+        let entry = entry.map_err(|error| ProjectError::Scan(error.to_string()))?;
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let extension = entry.path().extension().and_then(|value| value.to_str());
+        if !matches!(extension, Some("ts" | "tsx")) {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        sources.push((relative, std::fs::read(entry.path())?));
+    }
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(sources)
+}
+
+/// Extract a bounded semantic IR from TypeScript/TSX sources.
+pub fn extract_typescript_semantic_ir(
+    sources: &[(String, Vec<u8>)],
+) -> Result<SemanticIr, ProjectError> {
+    let files = parse_sources(sources)?;
+    if files.is_empty() {
+        return Err(ProjectError::Scan(
+            "no TypeScript or TSX source files were provided".to_string(),
+        ));
+    }
+    let source_paths = files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<BTreeSet<_>>();
+    let planned = plan_declarations(&files);
+
+    // Register every exported declaration before lowering references.
+    let mut symbols = BTreeMap::<String, BTreeMap<String, TypeSymbol>>::new();
+    let mut function_symbols = BTreeMap::<String, BTreeMap<String, FunctionSymbol>>::new();
+    let mut file_symbols = BTreeMap::<String, FileSymbols>::new();
+    for file in &files {
+        let imports = imports_for_file(file, &source_paths);
+        let module = module_id(&file.path);
+        let mut types = BTreeMap::new();
+        let mut functions = BTreeMap::new();
+        if let Some(entries) = planned.get(&file.path) {
+            for (name, plan) in entries {
+                match plan {
+                    DeclarationPlan::Interface(_)
+                    | DeclarationPlan::Alias(_)
+                    | DeclarationPlan::Enum(_) => {
+                        types.insert(
+                            name.clone(),
+                            TypeSymbol {
+                                declaration_id: declaration_id(&module, "type", name),
+                            },
+                        );
+                    }
+                    DeclarationPlan::Function(_) => {
+                        functions.insert(
+                            name.clone(),
+                            FunctionSymbol {
+                                declaration_id: declaration_id(&module, "function", name),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        symbols.insert(file.path.clone(), types);
+        function_symbols.insert(file.path.clone(), functions);
+        file_symbols.insert(file.path.clone(), FileSymbols { imports });
+    }
+    let global_types = symbols
+        .iter()
+        .flat_map(|(source, types)| {
+            types
+                .iter()
+                .map(move |(name, symbol)| ((source.clone(), name.clone()), symbol.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let mut modules = Vec::new();
+    for file in &files {
+        let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
+        let file_functions = function_symbols
+            .get(&file.path)
+            .cloned()
+            .unwrap_or_default();
+        let imports = file_symbols
+            .get(&file.path)
+            .map(|symbols| &symbols.imports)
+            .cloned()
+            .unwrap_or_default();
+        let mut declarations = Vec::new();
+        if let Some(entries) = planned.get(&file.path) {
+            for (name, plan) in entries {
+                match plan {
+                    DeclarationPlan::Interface(node) => {
+                        let id = declaration_id(&module_id(&file.path), "type", name);
+                        let fields = lower_interface_fields(
+                            file,
+                            *node,
+                            &id,
+                            &file_types,
+                            &imports,
+                            &global_types,
+                        )?;
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Type(TypeDeclaration {
+                                definition: TypeDefinition::Struct { fields },
+                            }),
+                        });
+                    }
+                    DeclarationPlan::Alias(node) => {
+                        let value = node
+                            .child_by_field_name("value")
+                            .ok_or_else(|| location(file, *node, "type alias has no value"))?;
+                        let target = lower_type(file, value, &file_types, &imports, &global_types)?;
+                        let id = declaration_id(&module_id(&file.path), "type", name);
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Type(TypeDeclaration {
+                                definition: TypeDefinition::Alias { target },
+                            }),
+                        });
+                    }
+                    DeclarationPlan::Enum(node) => {
+                        let id = declaration_id(&module_id(&file.path), "type", name);
+                        let variants = lower_enum_variants(file, *node, &id)?;
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Type(TypeDeclaration {
+                                definition: TypeDefinition::Enum { variants },
+                            }),
+                        });
+                    }
+                    DeclarationPlan::Function(node) => {
+                        let id = declaration_id(&module_id(&file.path), "function", name);
+                        let function = lower_function(
+                            file,
+                            *node,
+                            &id,
+                            &file_types,
+                            &imports,
+                            &global_types,
+                            &file_functions,
+                        )?;
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Function(Box::new(function)),
+                        });
+                    }
+                }
+            }
+        }
+        if declarations.is_empty() {
+            continue;
+        }
+        let span = SourceSpan {
+            source_id: file.path.clone(),
+            start_byte: declarations
+                .iter()
+                .map(|declaration| declaration.span.start_byte)
+                .min()
+                .unwrap_or(0),
+            end_byte: declarations
+                .iter()
+                .map(|declaration| declaration.span.end_byte)
+                .max()
+                .unwrap_or(0),
+        };
+        declarations.sort_by(|left, right| left.name.cmp(&right.name));
+        modules.push(SemanticModule {
+            id: module_id(&file.path),
+            name: file.path.clone(),
+            span,
+            declarations,
+        });
+    }
+
+    let ir = SemanticIr {
+        metadata: SemanticIrMetadata {
+            schema_version: SEMANTIC_IR_SCHEMA_VERSION,
+            ir_version: SEMANTIC_IR_VERSION.to_string(),
+            source_language: "typescript".to_string(),
+            required_features: vec![
+                "modules".to_string(),
+                "declarations".to_string(),
+                "types".to_string(),
+                "expressions".to_string(),
+                "statements".to_string(),
+                "source-spans".to_string(),
+            ],
+        },
+        modules,
+    };
+    let validation = ir.validate();
+    if !validation.is_valid() {
+        let messages = validation
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ProjectError::Scan(format!(
+            "TypeScript frontend produced invalid semantic IR: {messages}"
+        )));
+    }
+    Ok(ir)
+}
+
+fn lower_interface_fields(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    types: &BTreeMap<String, TypeSymbol>,
+    imports: &BTreeMap<String, ImportSymbol>,
+    global_types: &BTreeMap<(String, String), TypeSymbol>,
+) -> Result<Vec<Field>, ProjectError> {
+    let mut declaration_cursor = node.walk();
+    for child in node.children(&mut declaration_cursor) {
+        if matches!(child.kind(), "extends_type_clause" | "type_parameters") {
+            return Err(location(
+                file,
+                child,
+                format!("interface feature `{}` is unsupported", child.kind()),
+            ));
+        }
+    }
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| location(file, node, "interface has no body"))?;
+    let mut fields = Vec::new();
+    let mut cursor = body.walk();
+    for (index, member) in body.children(&mut cursor).enumerate() {
+        if member.kind() == "comment"
+            || member.kind() == "{"
+            || member.kind() == "}"
+            || member.kind() == ";"
+        {
+            continue;
+        }
+        if member.kind() != "property_signature" {
+            return Err(location(
+                file,
+                member,
+                format!("interface member `{}` is unsupported", member.kind()),
+            ));
+        }
+        let name_node = member
+            .child_by_field_name("name")
+            .ok_or_else(|| location(file, member, "property has no name"))?;
+        if name_node.kind() != "property_identifier" {
+            return Err(location(
+                file,
+                name_node,
+                "only plain property names are supported",
+            ));
+        }
+        let name = text(file, name_node).trim().to_string();
+        let optional = member
+            .children(&mut member.walk())
+            .any(|child| child.kind() == "?");
+        if member
+            .children(&mut member.walk())
+            .any(|child| child.kind() == "readonly")
+        {
+            return Err(location(
+                file,
+                member,
+                "readonly properties are unsupported",
+            ));
+        }
+        let ty = member
+            .child_by_field_name("type")
+            .ok_or_else(|| location(file, member, "property has no type annotation"))?;
+        let ty = lower_type(file, ty, types, imports, global_types)?;
+        fields.push(Field {
+            id: format!("{declaration_id}::field::{index}::{name}"),
+            name,
+            span: source_span(&file.path, member),
+            ty,
+            optional,
+        });
+    }
+    Ok(fields)
+}
+
+fn lower_enum_variants(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+) -> Result<Vec<universal_core::EnumVariant>, ProjectError> {
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| location(file, node, "enum has no body"))?;
+    let mut variants = Vec::new();
+    let mut cursor = body.walk();
+    for (index, member) in body.named_children(&mut cursor).enumerate() {
+        if member.kind() != "property_identifier" && member.kind() != "enum_assignment" {
+            return Err(location(
+                file,
+                member,
+                format!("enum member `{}` is unsupported", member.kind()),
+            ));
+        }
+        if member.kind() == "enum_assignment" {
+            return Err(location(
+                file,
+                member,
+                "explicit enum values are unsupported",
+            ));
+        }
+        let name = text(file, member).trim().to_string();
+        variants.push(universal_core::EnumVariant {
+            id: format!("{declaration_id}::variant::{index}::{name}"),
+            name,
+            span: source_span(&file.path, member),
+            fields: Vec::new(),
+        });
+    }
+    Ok(variants)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sources(files: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+        files
+            .iter()
+            .map(|(path, contents)| ((*path).to_string(), contents.as_bytes().to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn extracts_interfaces_aliases_enums_and_functions_into_valid_ir() {
+        let ir = extract_typescript_semantic_ir(&sources(&[(
+            "models.ts",
+            r#"export interface User { id: number; name: string; active?: boolean; }
+export type Names = string[];
+export enum Direction { Up, Down }
+export function greet(user: User, times: number): string {
+  const message: string = "hello";
+  if (times > 0) {
+    return message;
+  }
+  return message;
+}
+"#,
+        )]))
+        .unwrap();
+
+        assert!(ir.validate().is_valid());
+        let declarations = &ir.modules[0].declarations;
+        assert_eq!(declarations.len(), 4);
+        let user = declarations
+            .iter()
+            .find(|item| item.name == "User")
+            .unwrap();
+        match &user.kind {
+            DeclarationKind::Type(TypeDeclaration {
+                definition: TypeDefinition::Struct { fields },
+            }) => assert_eq!(fields.len(), 3),
+            other => panic!("unexpected User declaration: {other:?}"),
+        }
+        let names = declarations
+            .iter()
+            .find(|item| item.name == "Names")
+            .unwrap();
+        match &names.kind {
+            DeclarationKind::Type(TypeDeclaration {
+                definition: TypeDefinition::Alias { target },
+            }) => assert!(matches!(target.kind, TypeRefKind::Array(_))),
+            other => panic!("unexpected Names declaration: {other:?}"),
+        }
+        let direction = declarations
+            .iter()
+            .find(|item| item.name == "Direction")
+            .unwrap();
+        match &direction.kind {
+            DeclarationKind::Type(TypeDeclaration {
+                definition: TypeDefinition::Enum { variants },
+            }) => assert_eq!(variants.len(), 2),
+            other => panic!("unexpected Direction declaration: {other:?}"),
+        }
+        let greet = declarations
+            .iter()
+            .find(|item| item.name == "greet")
+            .unwrap();
+        let DeclarationKind::Function(function) = &greet.kind else {
+            panic!("greet should be a function");
+        };
+        assert_eq!(function.parameters.len(), 2);
+        assert!(function.body.is_some());
+
+        let json = serde_json::to_value(&ir).unwrap();
+        assert_eq!(SemanticIr::from_json_value(&json).unwrap(), ir);
+    }
+
+    #[test]
+    fn resolves_imported_types_and_reports_unresolved_ones() {
+        let ir = extract_typescript_semantic_ir(&sources(&[
+            (
+                "models.ts",
+                "import type { Profile } from \"./profile\";\nexport function describe(profile: Profile): string {\n  return \"ok\";\n}\n",
+            ),
+            ("profile.ts", "export interface Profile { name: string; }\n"),
+        ]))
+        .unwrap();
+
+        assert!(ir.validate().is_valid());
+        let models = ir
+            .modules
+            .iter()
+            .find(|module| module.name == "models.ts")
+            .unwrap();
+        let DeclarationKind::Function(function) = &models
+            .declarations
+            .iter()
+            .find(|item| item.name == "describe")
+            .unwrap()
+            .kind
+        else {
+            panic!("describe should be a function");
+        };
+        assert!(matches!(
+            &function.parameters[0].ty.kind,
+            TypeRefKind::Named(id) if id == "module::profile.ts::type::Profile"
+        ));
+
+        let error = extract_typescript_semantic_ir(&sources(&[(
+            "broken.ts",
+            "export function f(value: Missing): string {\n  return \"x\";\n}\n",
+        )]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unresolved TypeScript type `Missing`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_untyped_parameters_and_unsupported_statements_explicitly() {
+        let error = extract_typescript_semantic_ir(&sources(&[(
+            "untyped.ts",
+            "export function f(value): string {\n  return \"x\";\n}\n",
+        )]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("requires an explicit type annotation"),
+            "{error}"
+        );
+
+        let error = extract_typescript_semantic_ir(&sources(&[(
+            "loop.ts",
+            "export function f(value: string): string {\n  for (;;) {}\n  return value;\n}\n",
+        )]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unsupported TypeScript statement"),
+            "{error}"
+        );
+        assert!(error.contains("loop.ts:"), "{error}");
+    }
+}

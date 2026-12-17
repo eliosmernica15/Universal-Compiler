@@ -419,6 +419,39 @@ fn project_file_changes_json(changes: ProjectFileChanges) -> serde_json::Value {
     })
 }
 
+fn compatibility_report(source: &str, target: &str) -> (&'static str, &'static str) {
+    if source.eq_ignore_ascii_case("typescript") {
+        if target.eq_ignore_ascii_case("python-pydantic") {
+            return (
+                "partial",
+                "Supported only for exported interface declarations with string, number, boolean, primitive arrays, and optional properties. Unsupported properties block conversion.",
+            );
+        }
+        if target.eq_ignore_ascii_case("rust-struct") {
+            return (
+                "partial",
+                "Supported only for exported interfaces with string, number, boolean, primitive arrays, and optional properties. Unsupported types or Rust-unrepresentable identifiers block conversion.",
+            );
+        }
+        if target.eq_ignore_ascii_case("python-dataclasses") {
+            return (
+                "partial",
+                "Exported interfaces, type aliases, enums, and typed functions within the documented semantic subset convert to Python dataclasses; unsupported constructs block conversion.",
+            );
+        }
+        if target.eq_ignore_ascii_case("rust-module") {
+            return (
+                "partial",
+                "Exported interfaces, type aliases, enums, and typed functions within the documented semantic subset convert to a Rust module; unsupported constructs block conversion.",
+            );
+        }
+    }
+    (
+        "unsupported",
+        "No semantics-preserving source-to-target plugin is implemented for this pair.",
+    )
+}
+
 #[derive(Debug)]
 struct LockedPackage {
     name: String,
@@ -733,7 +766,9 @@ async fn run() -> Result<(), (i32, String)> {
                 ],
                 "partial_structural_conversion_pairs": [
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"}
+                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
+                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
                 ]
             }));
             Ok(())
@@ -813,41 +848,21 @@ async fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         Some(Commands::Compatibility(source, target)) => {
-            if source.eq_ignore_ascii_case("typescript")
-                && target.eq_ignore_ascii_case("python-pydantic")
-            {
-                print_json(&serde_json::json!({
-                    "ok": true,
-                    "status": "partial",
-                    "source": source,
-                    "target": target,
-                    "diagnostic": "Supported only for exported interface declarations with string, number, boolean, primitive arrays, and optional properties. Unsupported properties block conversion."
-                }));
-                return Ok(());
-            }
-            if source.eq_ignore_ascii_case("typescript")
-                && target.eq_ignore_ascii_case("rust-struct")
-            {
-                print_json(&serde_json::json!({
-                    "ok": true,
-                    "status": "partial",
-                    "source": source,
-                    "target": target,
-                    "diagnostic": "Supported only for exported interfaces with string, number, boolean, primitive arrays, and optional properties. Unsupported types or Rust-unrepresentable identifiers block conversion."
-                }));
-                return Ok(());
-            }
+            let (status, diagnostic) = compatibility_report(&source, &target);
             print_json(&serde_json::json!({
-                "ok": false,
-                "status": "unsupported",
+                "ok": status != "unsupported",
+                "status": status,
                 "source": source,
                 "target": target,
-                "diagnostic": "No semantics-preserving source-to-target plugin is implemented for this pair."
+                "diagnostic": diagnostic
             }));
-            Err((
-                EXIT_UNSUPPORTED,
-                "unsupported source/target conversion pair".to_string(),
-            ))
+            if status == "unsupported" {
+                return Err((
+                    EXIT_UNSUPPORTED,
+                    "unsupported source/target conversion pair".to_string(),
+                ));
+            }
+            Ok(())
         }
         Some(Commands::SpecValidate(file, json)) => match read_spec(&file) {
             Ok(spec) => {
@@ -1394,6 +1409,31 @@ fn run_convert(
     }
     let destination = output.unwrap_or_else(|| default_scaffold_output(&base));
     if spec.mode == "convert" {
+        if universal_application::is_module_spec(&spec) {
+            let result = app
+                .convert_typescript_module_for_spec(&base, &spec, &destination)
+                .map_err(|error| match error {
+                    universal_application::ApplicationError::UnsafeOutput(_) => {
+                        (EXIT_OUTPUT_CONFLICT, error.to_string())
+                    }
+                    universal_application::ApplicationError::Unsupported(_) => {
+                        (EXIT_UNSUPPORTED, error.to_string())
+                    }
+                    _ => (EXIT_INTERNAL_ERROR, error.to_string()),
+                })?;
+            if json {
+                print_json(&result);
+            } else {
+                println!(
+                    "TypeScript module conversion to {} generated: {}",
+                    result.data.target, result.data.destination
+                );
+                for file in &result.data.files {
+                    println!("  - {file}");
+                }
+            }
+            return Ok(());
+        }
         let result = app
             .convert_typescript_dtos_for_spec(&base, &spec, &destination)
             .map_err(|error| match error {
@@ -2936,46 +2976,89 @@ fn run_conversion_job(
     let publish_registry = registry.clone();
     let publish_id = id.clone();
     let publish_progress = progress.clone();
-    let conversion = UniversalApplication
-        .convert_typescript_dtos_for_spec_cancellable_with_fingerprint(
-            &source,
-            &spec,
-            &destination,
-            &plan.data.source_fingerprint,
-            || {
-                cancel_requested.load(Ordering::Acquire)
-                    || mcp_job_cache_cancelled(&workspace, &publish_id)
-            },
-            || {
-                update_mcp_job(&publish_registry, &publish_id, |job| {
-                    job.phase = "publishing".to_string();
-                    job.progress = 90;
-                });
-                send_job_progress(&publish_progress, 90.0, "publishing staged output");
-            },
-        );
+    let conversion: Result<serde_json::Value, universal_application::ApplicationError> =
+        if universal_application::is_module_spec(&spec) {
+            UniversalApplication
+                .convert_typescript_module_for_spec_cancellable_with_fingerprint(
+                    &source,
+                    &spec,
+                    &destination,
+                    &plan.data.source_fingerprint,
+                    || {
+                        cancel_requested.load(Ordering::Acquire)
+                            || mcp_job_cache_cancelled(&workspace, &publish_id)
+                    },
+                    || {
+                        update_mcp_job(&publish_registry, &publish_id, |job| {
+                            job.phase = "publishing".to_string();
+                            job.progress = 90;
+                        });
+                        send_job_progress(&publish_progress, 90.0, "publishing staged output");
+                    },
+                )
+                .map(|result| {
+                    let data = result.data;
+                    serde_json::json!({
+                        "ok": result.ok,
+                        "status": result.status,
+                        "schema_version": data.schema_version,
+                        "destination": data.destination,
+                        "source_fingerprint": data.source_fingerprint,
+                        "config_fingerprint": data.config_fingerprint,
+                        "output_fingerprint": data.output_fingerprint,
+                        "target": data.target,
+                        "dto_count": data.declaration_count,
+                        "files": data.files,
+                        "build_status": data.build_status,
+                        "test_status": data.test_status,
+                        "diagnostics": result.diagnostics,
+                        "next_actions": result.next_actions
+                    })
+                })
+        } else {
+            UniversalApplication
+                .convert_typescript_dtos_for_spec_cancellable_with_fingerprint(
+                    &source,
+                    &spec,
+                    &destination,
+                    &plan.data.source_fingerprint,
+                    || {
+                        cancel_requested.load(Ordering::Acquire)
+                            || mcp_job_cache_cancelled(&workspace, &publish_id)
+                    },
+                    || {
+                        update_mcp_job(&publish_registry, &publish_id, |job| {
+                            job.phase = "publishing".to_string();
+                            job.progress = 90;
+                        });
+                        send_job_progress(&publish_progress, 90.0, "publishing staged output");
+                    },
+                )
+                .map(|result| {
+                    let data = result.data;
+                    serde_json::json!({
+                        "ok": result.ok,
+                        "status": result.status,
+                        "schema_version": data.schema_version,
+                        "destination": data.destination,
+                        "source_fingerprint": data.source_fingerprint,
+                        "config_fingerprint": data.config_fingerprint,
+                        "output_fingerprint": data.output_fingerprint,
+                        "target": data.target,
+                        "dto_count": data.dtos.len(),
+                        "files": data.files,
+                        "parse_cache_status": data.parse_cache_status,
+                        "generation_cache_status": data.generation_cache_status,
+                        "build_status": data.build_status,
+                        "test_status": data.test_status,
+                        "diagnostics": result.diagnostics,
+                        "next_actions": result.next_actions
+                    })
+                })
+        };
     match conversion {
-        Ok(result) => {
+        Ok(summary) => {
             send_job_progress(&progress, 100.0, "conversion complete");
-            let data = result.data;
-            let summary = serde_json::json!({
-                "ok": result.ok,
-                "status": result.status,
-                "schema_version": data.schema_version,
-                "destination": data.destination,
-                "source_fingerprint": data.source_fingerprint,
-                "config_fingerprint": data.config_fingerprint,
-                "output_fingerprint": data.output_fingerprint,
-                "target": data.target,
-                "dto_count": data.dtos.len(),
-                "files": data.files,
-                "parse_cache_status": data.parse_cache_status,
-                "generation_cache_status": data.generation_cache_status,
-                "build_status": data.build_status,
-                "test_status": data.test_status,
-                "diagnostics": result.diagnostics,
-                "next_actions": result.next_actions
-            });
             complete_mcp_job(&registry, &id, "succeeded", Some(summary), None);
         }
         Err(universal_application::ApplicationError::Cancelled) => complete_mcp_job(
@@ -4086,7 +4169,9 @@ impl McpServer {
                 "mcp_elicitation_requires_protocol": "2026-07-28",
                 "partial_structural_conversion_pairs": [
                     "typescript->python-pydantic",
-                    "typescript->rust-struct"
+                    "typescript->rust-struct",
+                    "typescript->python-dataclasses",
+                    "typescript->rust-module"
                 ],
                 "mcp_write_operations": self.allow_new_output
             }),
@@ -4098,7 +4183,9 @@ impl McpServer {
                 ],
                 "partial_structural_conversion_pairs": [
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"}
+                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
+                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
                 ]
             }),
             "universal_list_plugins" => serde_json::json!({
@@ -4130,27 +4217,16 @@ impl McpServer {
                 let source = arguments.get("source").and_then(|value| value.as_str());
                 let target = arguments.get("target").and_then(|value| value.as_str());
                 match (source, target) {
-                    (Some(source), Some(target)) => serde_json::json!({
-                        "schema_version": 1,
-                        "status": if source.eq_ignore_ascii_case("typescript")
-                            && (target.eq_ignore_ascii_case("python-pydantic")
-                                || target.eq_ignore_ascii_case("rust-struct")) {
-                            "partial"
-                        } else {
-                            "unsupported"
-                        },
-                        "source": source,
-                        "target": target,
-                        "diagnostic": if source.eq_ignore_ascii_case("typescript")
-                            && target.eq_ignore_ascii_case("python-pydantic") {
-                            "Supported only for exported interfaces with primitive string, number, boolean, and primitive array properties."
-                        } else if source.eq_ignore_ascii_case("typescript")
-                            && target.eq_ignore_ascii_case("rust-struct") {
-                            "Supported only for exported interfaces with primitive string, number, boolean, primitive arrays, and optional properties. Unsupported types or Rust-unrepresentable identifiers block conversion."
-                        } else {
-                            "No semantics-preserving source-to-target conversion plugin is implemented."
-                        }
-                    }),
+                    (Some(source), Some(target)) => {
+                        let (status, diagnostic) = compatibility_report(source, target);
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "status": status,
+                            "source": source,
+                            "target": target,
+                            "diagnostic": diagnostic
+                        })
+                    }
                     _ => error_value(
                         "invalid_arguments",
                         "source and target are required strings",
@@ -4886,7 +4962,7 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_start_conversion",
-            "description":"Start a bounded background conversion into a new directory under the MCP startup root. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
+            "description":"Start a bounded background conversion into a new directory under the MCP startup root. DTO and semantic module conversion specs are supported. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
             "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576}},"additionalProperties":false}
         },
         {
@@ -5190,7 +5266,9 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                 "scaffold_targets": ["react-typescript","python-fastapi"],
                 "partial_structural_conversion_pairs": [
                     "typescript-interfaces->python-pydantic",
-                    "typescript-interfaces->rust-struct"
+                    "typescript-interfaces->rust-struct",
+                    "typescript-modules->python-dataclasses",
+                    "typescript-modules->rust-module"
                 ],
                 "mcp_write_operations": server.allow_new_output,
                 "mcp_jobs": true,
@@ -5207,7 +5285,7 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
             serde_json::json!({
                 "schema_version": 1,
                 "languages": [
-                    {"id":"typescript","extensions":[".ts",".tsx"],"syntax_parser":true,"semantic_frontend":false},
+                    {"id":"typescript","extensions":[".ts",".tsx"],"syntax_parser":true,"semantic_frontend":"partial"},
                     {"id":"javascript","extensions":[".js",".jsx",".mjs",".cjs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"rust","extensions":[".rs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"python","extensions":[".py"],"syntax_parser":false,"semantic_frontend":false},
@@ -5244,7 +5322,9 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                 ],
                 "partial_structural_conversion_pairs": [
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"}
+                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
+                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
                 ]
             })
             .to_string(),
@@ -5255,7 +5335,9 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                 "schema_version": 1,
                 "pairs": [
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"}
+                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
+                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
                 ],
                 "all_other_pairs": "unsupported"
             })
