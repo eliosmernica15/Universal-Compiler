@@ -1,0 +1,78 @@
+use std::process::Command;
+
+#[test]
+fn validate_detects_generated_dtos_and_compiles_shared_rust_after_confirmation() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        ".universal-validate-test-{}-{nonce}",
+        std::process::id()
+    ));
+    let backend = root.join("backend");
+    let shared = root.join("shared");
+    std::fs::create_dir_all(&backend).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(backend.join("models.py"), "class Model:\n    id: str\n").unwrap();
+    std::fs::write(
+        shared.join("models.rs"),
+        "pub struct Model { pub id: String }\n",
+    )
+    .unwrap();
+
+    let inspected = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args(["validate", root.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        inspected.status.success(),
+        "output inspection failed: {}",
+        String::from_utf8_lossy(&inspected.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(result["python_backend_present"], true);
+    assert_eq!(result["rust_backend_present"], true);
+    assert_eq!(result["backend_present"], true);
+    assert_eq!(result["build_status"], "not-run");
+
+    std::fs::remove_file(backend.join("models.py")).unwrap();
+    let unconfirmed = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "validate",
+            root.to_str().unwrap(),
+            "--run",
+            "--allow-execution",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!unconfirmed.status.success());
+    assert!(String::from_utf8_lossy(&unconfirmed.stderr)
+        .contains("--confirm UNIVERSAL-VALIDATE-CONFIRMED is required"));
+
+    let validated = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "validate",
+            root.to_str().unwrap(),
+            "--run",
+            "--allow-execution",
+            "--confirm",
+            "UNIVERSAL-VALIDATE-CONFIRMED",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        validated.status.success(),
+        "confirmed output validation failed: {}",
+        String::from_utf8_lossy(&validated.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&validated.stdout).unwrap();
+    assert_eq!(result["build_status"], "passed");
+    assert_eq!(result["test_status"], "not-run");
+    assert_eq!(result["commands"][0]["name"], "rustc");
+    assert_eq!(result["commands"][0]["target"], "shared/models.rs");
+
+    std::fs::remove_dir_all(root).unwrap();
+}

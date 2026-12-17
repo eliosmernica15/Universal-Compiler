@@ -1446,10 +1446,10 @@ fn run_validate(
         ));
     }
     let frontend = path.join("frontend");
-    let backend = path.join("backend");
+    let targets = output_validation_targets(path);
     let frontend_present = frontend.join("package.json").is_file();
-    let python_backend_present = backend.join("pyproject.toml").is_file();
-    let rust_backend_present = backend.join("models.rs").is_file();
+    let python_backend_present = targets.python_backend_present;
+    let rust_backend_present = !targets.rust_models.is_empty();
     let backend_present = python_backend_present || rust_backend_present;
     let node = if frontend_present {
         version_of("node", "--version")
@@ -1512,7 +1512,31 @@ fn run_validate(
                 }
             }
         }
-        if rust_backend_present {
+        for rust_model in &targets.rust_models {
+            let rust_model_name = rust_model.file_name().ok_or_else(|| {
+                (
+                    EXIT_INTERNAL_ERROR,
+                    format!(
+                        "Rust validation target has no file name: {}",
+                        rust_model.display()
+                    ),
+                )
+            })?;
+            let rust_model_name_display = rust_model_name.to_string_lossy().into_owned();
+            let rust_model_target = rust_model
+                .strip_prefix(path)
+                .unwrap_or(rust_model)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rust_model_directory = rust_model.parent().ok_or_else(|| {
+                (
+                    EXIT_INTERNAL_ERROR,
+                    format!(
+                        "Rust validation target has no parent directory: {}",
+                        rust_model.display()
+                    ),
+                )
+            })?;
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
@@ -1532,8 +1556,8 @@ fn run_validate(
                     "--out-dir",
                 ])
                 .arg(&temporary_output)
-                .arg("models.rs")
-                .current_dir(&backend)
+                .arg(rust_model_name)
+                .current_dir(rust_model_directory)
                 .output();
             let cleanup = std::fs::remove_dir_all(&temporary_output);
             if let Err(error) = cleanup {
@@ -1557,7 +1581,8 @@ fn run_validate(
                     );
                     commands.push(serde_json::json!({
                         "name":"rustc",
-                        "args":["--edition=2021","--crate-type=lib","--emit=metadata","--crate-name=universal_validation","--out-dir","<temporary-directory>","models.rs"],
+                        "target":rust_model_target,
+                        "args":["--edition=2021","--crate-type=lib","--emit=metadata","--crate-name=universal_validation","--out-dir","<temporary-directory>",rust_model_name_display],
                         "exit_code":output.status.code(),
                         "stdout":String::from_utf8_lossy(&output.stdout).trim(),
                         "stderr":String::from_utf8_lossy(&output.stderr).trim()
@@ -1567,7 +1592,8 @@ fn run_validate(
                     build_status = merge_build_status(&build_status, "toolchain-missing");
                     commands.push(serde_json::json!({
                         "name":"rustc",
-                        "args":["--edition=2021","--crate-type=lib","--emit=metadata","--crate-name=universal_validation","--out-dir","<temporary-directory>","models.rs"],
+                        "target":rust_model_target,
+                        "args":["--edition=2021","--crate-type=lib","--emit=metadata","--crate-name=universal_validation","--out-dir","<temporary-directory>",rust_model_name_display],
                         "error":error.to_string()
                     }));
                 }
@@ -1647,6 +1673,28 @@ fn run_validate(
         );
     }
     Ok(())
+}
+
+struct OutputValidationTargets {
+    python_backend_present: bool,
+    rust_models: Vec<std::path::PathBuf>,
+}
+
+fn output_validation_targets(path: &Path) -> OutputValidationTargets {
+    let backend = path.join("backend");
+    let python_backend_present =
+        backend.join("pyproject.toml").is_file() || backend.join("models.py").is_file();
+    let rust_models = [
+        backend.join("models.rs"),
+        path.join("shared").join("models.rs"),
+    ]
+    .into_iter()
+    .filter(|model| model.is_file())
+    .collect();
+    OutputValidationTargets {
+        python_backend_present,
+        rust_models,
+    }
 }
 
 fn merge_build_status(current: &str, next: impl AsRef<str>) -> String {
@@ -3449,17 +3497,19 @@ impl McpServer {
                 if !path.is_dir() {
                     return error_value("output_not_found", "output path does not exist");
                 }
+                let targets = output_validation_targets(&path);
+                let frontend_present = path.join("frontend").join("package.json").is_file();
+                let rust_backend_present = !targets.rust_models.is_empty();
                 serde_json::json!({
                     "ok": true,
                     "status": "inspected",
                     "schema_version": 1,
                     "build_status": "not-run",
                     "test_status": "not-run",
-                    "frontend_present": path.join("frontend").join("package.json").is_file(),
-                    "python_backend_present": path.join("backend").join("pyproject.toml").is_file(),
-                    "rust_backend_present": path.join("backend").join("models.rs").is_file(),
-                    "backend_present": path.join("backend").join("pyproject.toml").is_file()
-                        || path.join("backend").join("models.rs").is_file(),
+                    "frontend_present": frontend_present,
+                    "python_backend_present": targets.python_backend_present,
+                    "rust_backend_present": rust_backend_present,
+                    "backend_present": targets.python_backend_present || rust_backend_present,
                     "toolchains": {
                         "rust": version_of("rustc", "--version"),
                         "node": version_of("node", "--version"),

@@ -38,6 +38,18 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
     .unwrap();
     let report_root = root.join("output");
     std::fs::create_dir(&report_root).unwrap();
+    std::fs::create_dir_all(report_root.join("backend")).unwrap();
+    std::fs::create_dir_all(report_root.join("shared")).unwrap();
+    std::fs::write(
+        report_root.join("backend/models.py"),
+        "class Model:\n    id: str\n",
+    )
+    .unwrap();
+    std::fs::write(
+        report_root.join("shared/models.rs"),
+        "pub struct Model { pub id: String }\n",
+    )
+    .unwrap();
     std::fs::write(
         report_root.join("universal.manifest.json"),
         r#"{"schema_version":1}"#,
@@ -226,6 +238,15 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
                 "arguments":{}
             }
         }));
+        requests.push(serde_json::json!({
+            "jsonrpc":"2.0",
+            "id":302,
+            "method":"tools/call",
+            "params":{
+                "name":"universal_validate_output",
+                "arguments":{"path":"output"}
+            }
+        }));
         for request in requests {
             writeln!(stdin, "{}", serde_json::to_string(&request).unwrap()).unwrap();
         }
@@ -247,7 +268,7 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(responses.len(), 33);
+    assert_eq!(responses.len(), 34);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "universal");
@@ -403,6 +424,15 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
             "target_manifest": "common/Cargo.toml",
             "dependency": "common"
         }])
+    );
+    assert_eq!(responses[33]["id"], 302);
+    assert_eq!(
+        responses[33]["result"]["structuredContent"]["python_backend_present"],
+        true
+    );
+    assert_eq!(
+        responses[33]["result"]["structuredContent"]["rust_backend_present"],
+        true
     );
     assert_eq!(
         responses[31]["result"]["resourceTemplates"][0]["uriTemplate"],

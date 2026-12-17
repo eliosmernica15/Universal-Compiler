@@ -10,14 +10,15 @@ The confirmed `validate` execution path is intentionally limited:
 |---|---|---|
 | Frontend scaffold | `tsc --noEmit -p tsconfig.json` | Local `tsc` on `PATH`. |
 | Python backend scaffold or DTO output | `python -m compileall -q backend` | Local `python` on `PATH`. |
-| Standalone Rust DTO output | `rustc --edition=2021 --crate-type=lib --emit=metadata --crate-name=universal_validation --out-dir <temporary-directory> models.rs` | Local `rustc` on `PATH`; compiler output is written to a unique temporary directory and removed. |
+| Rust DTO output (`backend/models.rs` or `shared/models.rs`) | `rustc --edition=2021 --crate-type=lib --emit=metadata --crate-name=universal_validation --out-dir <temporary-directory> models.rs` | Local `rustc` on `PATH`; each generated Rust DTO target is compiled and compiler output is written to a unique temporary directory and removed. |
 
 Validation requires both `--run` and `--allow-execution`, plus the exact confirmation
-`UNIVERSAL-VALIDATE-CONFIRMED`. It invokes fixed executables with fixed arguments and a
-generated output directory as the working directory. It does not use a shell, invoke package
-scripts, install packages, run tests, or execute arbitrary project commands. Results distinguish
-compiler status from test status. `test_status` remains `not-run`; compile checks are not a
-substitute for application tests.
+`UNIVERSAL-VALIDATE-CONFIRMED`. It invokes fixed executables with fixed arguments and the
+appropriate generated target directory as the working directory. CLI and MCP inspection recognize
+generated Python DTO modules and Rust DTOs under both supported output locations. It does not use
+a shell, invoke package scripts, install packages, run tests, or execute arbitrary project commands.
+Results distinguish compiler status from test status. `test_status` remains `not-run`; compile
+checks are not a substitute for application tests.
 
 The full toolchain manager, dependency installation approval flow, arbitrary test configuration,
 and cross-platform verification matrix remain planned.
