@@ -1,5 +1,6 @@
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub mod semantic_ir;
 pub use semantic_ir::*;
@@ -434,7 +435,7 @@ impl Serialize for TypeScriptDtoProperty {
 pub struct TypeScriptDto {
     pub name: String,
     pub properties: Vec<TypeScriptDtoProperty>,
-    pub imports: Vec<TypeScriptDtoImport>,
+    pub imports: Arc<[TypeScriptDtoImport]>,
     pub unsupported: Option<String>,
     pub source_span: Option<SourceSpan>,
 }

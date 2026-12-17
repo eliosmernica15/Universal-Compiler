@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use universal_core::{
     Evidence, ProjectAnalysis, ProjectDependencyEdge, SourceSpan, SyntaxParseFile,
     SyntaxParseReport, Technology, TypeScriptDto, TypeScriptDtoImport, TypeScriptDtoProperty,
@@ -1432,7 +1433,7 @@ pub fn extract_typescript_dtos_from_sources(
         node: tree_sitter::Node<'_>,
         source: &[u8],
         source_id: &str,
-        imports: &[TypeScriptDtoImport],
+        imports: &Arc<[TypeScriptDtoImport]>,
         dtos: &mut Vec<TypeScriptDto>,
     ) {
         if node.kind() == "interface_declaration"
@@ -1522,7 +1523,7 @@ pub fn extract_typescript_dtos_from_sources(
                     dtos.push(TypeScriptDto {
                         name,
                         properties,
-                        imports: imports.to_vec(),
+                        imports: Arc::clone(imports),
                         unsupported: unsupported_declaration,
                         source_span: Some(source_span(source_id, node)),
                     });
@@ -1579,7 +1580,12 @@ pub fn extract_typescript_dtos_from_sources(
                 path
             )));
         }
-        let imports = imports_for_file(tree.root_node(), source, path, &source_paths);
+        let imports = Arc::<[TypeScriptDtoImport]>::from(imports_for_file(
+            tree.root_node(),
+            source,
+            path,
+            &source_paths,
+        ));
         walk_interface(tree.root_node(), source, path, &imports, &mut dtos);
     }
     dtos.sort_by(|left, right| left.name.cmp(&right.name));
@@ -2267,10 +2273,10 @@ export interface User {
         let sources = vec![
             (
                 "models.ts".to_string(),
-                b"import type { Profile as UserProfile } from \"./types/profile\"; export interface User { profile: UserProfile; friends: Array<UserProfile>; }".to_vec(),
+                b"import type { Profile as UserProfile } from \"./types\"; export interface User { profile: UserProfile; friends: Array<UserProfile>; }".to_vec(),
             ),
             (
-                "types/profile.ts".to_string(),
+                "types/index.ts".to_string(),
                 b"export interface Profile { name: string; }".to_vec(),
             ),
         ];
@@ -2290,7 +2296,7 @@ export interface User {
         assert_eq!(user.imports[0].imported_name, "Profile");
         assert_eq!(
             user.imports[0].resolved_source_id.as_deref(),
-            Some("types/profile.ts")
+            Some("types/index.ts")
         );
         assert!(serde_json::to_value(user).unwrap().get("imports").is_none());
     }

@@ -76,6 +76,23 @@ fn extract_typescript_dtos_cached(
     }
 
     let dtos = extract_typescript_dtos(source)?;
+    let mut import_sources = BTreeSet::new();
+    let imported_size = dtos
+        .iter()
+        .filter(|dto| {
+            dto.source_span
+                .as_ref()
+                .is_some_and(|span| import_sources.insert(span.source_id.clone()))
+        })
+        .flat_map(|dto| dto.imports.iter())
+        .map(|import| {
+            std::mem::size_of::<universal_core::TypeScriptDtoImport>()
+                + import.local_name.len()
+                + import.imported_name.len()
+                + import.module_specifier.len()
+                + import.resolved_source_id.as_ref().map_or(0, String::len)
+        })
+        .sum::<usize>();
     let serialized_size = serde_json::to_vec(&dtos)
         .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
         .len()
@@ -91,18 +108,7 @@ fn extract_typescript_dtos_cached(
                 .map(|span| std::mem::size_of::<SourceSpan>() + span.source_id.len())
                 .sum::<usize>(),
         )
-        .saturating_add(
-            dtos.iter()
-                .flat_map(|dto| dto.imports.iter())
-                .map(|import| {
-                    std::mem::size_of::<universal_core::TypeScriptDtoImport>()
-                        + import.local_name.len()
-                        + import.imported_name.len()
-                        + import.module_specifier.len()
-                        + import.resolved_source_id.as_ref().map_or(0, String::len)
-                })
-                .sum::<usize>(),
-        );
+        .saturating_add(imported_size);
     if serialized_size > MAX_DTO_CACHE_BYTES {
         return Ok((dtos, "bypass-oversized"));
     }
@@ -527,7 +533,7 @@ fn semantic_ir_from_typescript_dtos(dtos: &[TypeScriptDto]) -> Result<SemanticIr
             let ty = semantic_type_for_property(
                 property,
                 &declaration_span.source_id,
-                &dto.imports,
+                dto.imports.as_ref(),
                 &type_ids,
                 &type_sources,
             )
