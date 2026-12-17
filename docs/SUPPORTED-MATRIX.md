@@ -11,8 +11,8 @@
 | React + TypeScript project scaffold | Implemented | Emits a small deterministic source/config scaffold; build not run. |
 | Python + FastAPI project scaffold | Implemented | Emits a small deterministic source/config scaffold; dependencies are not installed. |
 | General semantic source parsing / conversion | Not implemented | One bounded DTO conversion pair is supported; arbitrary source-to-target translation is not. |
-| Structured semantic IR foundation | Partial | Versioned typed nodes cover modules, declarations, types, expressions, statements, features, and source spans with structural validation; no frontend produces it and no backend consumes it yet. |
-| Versioned planning IR | Partial | Stable plan IDs and target nodes exist for scaffolds and the narrow DTO path; this is not general source semantic IR. |
+| Structured semantic IR foundation | Partial | Versioned typed nodes cover modules, declarations, types, expressions, statements, features, and source spans with JSON serialization and structural validation. The bounded TypeScript DTO frontend emits typed struct IR with source spans, and the Pydantic/Rust DTO backends consume it; general source-language analysis remains unavailable. |
+| Versioned planning IR | Partial | Stable plan IDs and target nodes exist for scaffolds and the narrow DTO path. Supported DTO plans include semantic IR; unsupported syntax/types are reported as explicit gaps. General source planning remains unavailable. |
 | Replacement, in-place writes, backup/restore | Partial | Scaffold replacement is explicit and retains sibling backups; source replacement, atomic journal recovery, and Git worktrees remain unavailable. |
 | Toolchain installation / project scripts | Not implemented | No installs or project scripts are run. |
 | Operation reports/provenance | Implemented for scaffold and DTO operations | Manifest, diagnostics, provenance, and Markdown report are emitted; arbitrary source semantic provenance remains unavailable. |

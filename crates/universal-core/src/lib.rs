@@ -310,6 +310,7 @@ pub struct CompilerPlan {
     pub status: String,
     pub mode: String,
     pub ir: LayeredIr,
+    pub semantic_ir: Option<SemanticIr>,
     pub operations: Vec<PlanOperation>,
     pub compatibility: String,
     pub diagnostics: Vec<Diagnostic>,
@@ -321,7 +322,7 @@ impl Serialize for CompilerPlan {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("CompilerPlan", 11)?;
+        let mut state = serializer.serialize_struct("CompilerPlan", 12)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("plan_id", &self.plan_id)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -329,6 +330,7 @@ impl Serialize for CompilerPlan {
         state.serialize_field("status", &self.status)?;
         state.serialize_field("mode", &self.mode)?;
         state.serialize_field("ir", &self.ir)?;
+        state.serialize_field("semantic_ir", &self.semantic_ir)?;
         state.serialize_field("operations", &self.operations)?;
         state.serialize_field("compatibility", &self.compatibility)?;
         state.serialize_field("diagnostics", &self.diagnostics)?;
@@ -402,6 +404,8 @@ pub struct TypeScriptDtoProperty {
     pub source_type: String,
     pub optional: bool,
     pub unsupported: Option<String>,
+    pub source_span: Option<SourceSpan>,
+    pub type_span: Option<SourceSpan>,
 }
 
 impl Serialize for TypeScriptDtoProperty {
@@ -423,6 +427,7 @@ pub struct TypeScriptDto {
     pub name: String,
     pub properties: Vec<TypeScriptDtoProperty>,
     pub unsupported: Option<String>,
+    pub source_span: Option<SourceSpan>,
 }
 
 impl Serialize for TypeScriptDto {

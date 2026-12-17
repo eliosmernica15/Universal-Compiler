@@ -1,3 +1,4 @@
+use serde::{Serialize, Serializer};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const SEMANTIC_IR_SCHEMA_VERSION: u32 = 1;
@@ -19,6 +20,270 @@ pub const SEMANTIC_IR_SUPPORTED_FEATURES: &[&str] = &[
 pub struct SemanticIr {
     pub metadata: SemanticIrMetadata,
     pub modules: Vec<SemanticModule>,
+}
+
+impl Serialize for SemanticIr {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        semantic_ir_json(self).serialize(serializer)
+    }
+}
+
+fn semantic_ir_json(ir: &SemanticIr) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "schema_version": ir.metadata.schema_version,
+            "ir_version": ir.metadata.ir_version,
+            "source_language": ir.metadata.source_language,
+            "required_features": ir.metadata.required_features,
+        },
+        "modules": ir.modules.iter().map(module_json).collect::<Vec<_>>(),
+    })
+}
+
+fn module_json(module: &SemanticModule) -> serde_json::Value {
+    serde_json::json!({
+        "id": module.id,
+        "name": module.name,
+        "span": span_json(&module.span),
+        "declarations": module.declarations.iter().map(declaration_json).collect::<Vec<_>>(),
+    })
+}
+
+fn declaration_json(declaration: &Declaration) -> serde_json::Value {
+    let kind = match &declaration.kind {
+        DeclarationKind::Function(function) => serde_json::json!({
+            "kind": "function",
+            "parameters": function.parameters.iter().map(parameter_json).collect::<Vec<_>>(),
+            "return_type": type_json(&function.return_type),
+            "body": function.body.as_ref().map(statement_json),
+        }),
+        DeclarationKind::Variable(variable) => serde_json::json!({
+            "kind": "variable",
+            "type": type_json(&variable.ty),
+            "mutable": variable.mutable,
+            "initializer": variable.initializer.as_ref().map(expression_json),
+        }),
+        DeclarationKind::Type(ty) => serde_json::json!({
+            "kind": "type",
+            "definition": type_definition_json(&ty.definition),
+        }),
+    };
+    serde_json::json!({
+        "id": declaration.id,
+        "name": declaration.name,
+        "span": span_json(&declaration.span),
+        "kind": kind,
+    })
+}
+
+fn type_definition_json(definition: &TypeDefinition) -> serde_json::Value {
+    match definition {
+        TypeDefinition::Alias { target } => serde_json::json!({
+            "kind": "alias",
+            "target": type_json(target),
+        }),
+        TypeDefinition::Struct { fields } => serde_json::json!({
+            "kind": "struct",
+            "fields": fields.iter().map(field_json).collect::<Vec<_>>(),
+        }),
+        TypeDefinition::Enum { variants } => serde_json::json!({
+            "kind": "enum",
+            "variants": variants.iter().map(variant_json).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn parameter_json(parameter: &Parameter) -> serde_json::Value {
+    serde_json::json!({
+        "id": parameter.id,
+        "name": parameter.name,
+        "span": span_json(&parameter.span),
+        "type": type_json(&parameter.ty),
+    })
+}
+
+fn field_json(field: &Field) -> serde_json::Value {
+    serde_json::json!({
+        "id": field.id,
+        "name": field.name,
+        "span": span_json(&field.span),
+        "type": type_json(&field.ty),
+        "optional": field.optional,
+    })
+}
+
+fn variant_json(variant: &EnumVariant) -> serde_json::Value {
+    serde_json::json!({
+        "id": variant.id,
+        "name": variant.name,
+        "span": span_json(&variant.span),
+        "fields": variant.fields.iter().map(field_json).collect::<Vec<_>>(),
+    })
+}
+
+fn type_json(ty: &TypeRef) -> serde_json::Value {
+    let kind = match &ty.kind {
+        TypeRefKind::Primitive(primitive) => serde_json::json!({
+            "kind": "primitive",
+            "value": match primitive {
+                PrimitiveType::Unit => "unit",
+                PrimitiveType::Boolean => "boolean",
+                PrimitiveType::Integer => "integer",
+                PrimitiveType::Float => "float",
+                PrimitiveType::String => "string",
+                PrimitiveType::Bytes => "bytes",
+            },
+        }),
+        TypeRefKind::Named(id) => serde_json::json!({
+            "kind": "named",
+            "id": id,
+        }),
+        TypeRefKind::Array(element) => serde_json::json!({
+            "kind": "array",
+            "element": type_json(element),
+        }),
+        TypeRefKind::Optional(inner) => serde_json::json!({
+            "kind": "optional",
+            "inner": type_json(inner),
+        }),
+        TypeRefKind::Tuple(items) => serde_json::json!({
+            "kind": "tuple",
+            "items": items.iter().map(type_json).collect::<Vec<_>>(),
+        }),
+        TypeRefKind::Function { parameters, result } => serde_json::json!({
+            "kind": "function",
+            "parameters": parameters.iter().map(type_json).collect::<Vec<_>>(),
+            "result": type_json(result),
+        }),
+    };
+    serde_json::json!({
+        "span": span_json(&ty.span),
+        "kind": kind,
+    })
+}
+
+fn expression_json(expression: &Expression) -> serde_json::Value {
+    let kind = match &expression.kind {
+        ExpressionKind::Literal { value } => {
+            let value = match value {
+                LiteralValue::Unit => serde_json::json!({"kind": "unit"}),
+                LiteralValue::Boolean(value) => {
+                    serde_json::json!({"kind": "boolean", "value": value})
+                }
+                LiteralValue::Integer(value) => {
+                    serde_json::json!({"kind": "integer", "value": value})
+                }
+                LiteralValue::Float(value) => serde_json::json!({"kind": "float", "value": value}),
+                LiteralValue::String(value) => {
+                    serde_json::json!({"kind": "string", "value": value})
+                }
+            };
+            serde_json::json!({"kind": "literal", "value": value})
+        }
+        ExpressionKind::Identifier { declaration_id } => serde_json::json!({
+            "kind": "identifier",
+            "declaration_id": declaration_id,
+        }),
+        ExpressionKind::Call { callee, arguments } => serde_json::json!({
+            "kind": "call",
+            "callee": expression_json(callee),
+            "arguments": arguments.iter().map(expression_json).collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => serde_json::json!({
+            "kind": "binary",
+            "operator": match operator {
+                BinaryOperator::Add => "add",
+                BinaryOperator::Subtract => "subtract",
+                BinaryOperator::Multiply => "multiply",
+                BinaryOperator::Divide => "divide",
+                BinaryOperator::Equal => "equal",
+                BinaryOperator::NotEqual => "not-equal",
+                BinaryOperator::LessThan => "less-than",
+                BinaryOperator::LessThanOrEqual => "less-than-or-equal",
+                BinaryOperator::GreaterThan => "greater-than",
+                BinaryOperator::GreaterThanOrEqual => "greater-than-or-equal",
+                BinaryOperator::And => "and",
+                BinaryOperator::Or => "or",
+            },
+            "left": expression_json(left),
+            "right": expression_json(right),
+        }),
+        ExpressionKind::Member { target, member } => serde_json::json!({
+            "kind": "member",
+            "target": expression_json(target),
+            "member": member,
+        }),
+    };
+    serde_json::json!({
+        "id": expression.id,
+        "span": span_json(&expression.span),
+        "kind": kind,
+    })
+}
+
+fn statement_json(statement: &Statement) -> serde_json::Value {
+    let kind = match &statement.kind {
+        StatementKind::Block { statements } => serde_json::json!({
+            "kind": "block",
+            "statements": statements.iter().map(statement_json).collect::<Vec<_>>(),
+        }),
+        StatementKind::Let {
+            binding,
+            initializer,
+        } => serde_json::json!({
+            "kind": "let",
+            "binding": {
+                "id": binding.id,
+                "name": binding.name,
+                "span": span_json(&binding.span),
+                "type": binding.ty.as_ref().map(type_json),
+            },
+            "initializer": initializer.as_ref().map(expression_json),
+        }),
+        StatementKind::Expression { expression } => serde_json::json!({
+            "kind": "expression",
+            "expression": expression_json(expression),
+        }),
+        StatementKind::Return { value } => serde_json::json!({
+            "kind": "return",
+            "value": value.as_ref().map(expression_json),
+        }),
+        StatementKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => serde_json::json!({
+            "kind": "if",
+            "condition": expression_json(condition),
+            "then_branch": statement_json(then_branch),
+            "else_branch": else_branch.as_ref().map(|branch| statement_json(branch)),
+        }),
+        StatementKind::While { condition, body } => serde_json::json!({
+            "kind": "while",
+            "condition": expression_json(condition),
+            "body": statement_json(body),
+        }),
+    };
+    serde_json::json!({
+        "id": statement.id,
+        "span": span_json(&statement.span),
+        "kind": kind,
+    })
+}
+
+fn span_json(span: &SourceSpan) -> serde_json::Value {
+    serde_json::json!({
+        "source_id": span.source_id,
+        "start_byte": span.start_byte,
+        "end_byte": span.end_byte,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +364,7 @@ pub struct Field {
     pub name: String,
     pub span: SourceSpan,
     pub ty: TypeRef,
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -624,6 +890,7 @@ mod tests {
                                     name: "value".to_owned(),
                                     span: span(1, 2),
                                     ty: primitive(PrimitiveType::Integer),
+                                    optional: false,
                                 }],
                             },
                         }),
@@ -667,6 +934,35 @@ mod tests {
     fn validates_structured_ir_without_source_compilation() {
         let validation = valid_ir().validate();
         assert!(validation.is_valid(), "{:?}", validation.diagnostics);
+    }
+
+    #[test]
+    fn serializes_typed_nodes_with_stable_discriminators_and_source_spans() {
+        let value = serde_json::to_value(valid_ir()).unwrap();
+
+        assert_eq!(value["metadata"]["ir_version"], SEMANTIC_IR_VERSION);
+        assert_eq!(value["modules"][0]["span"]["start_byte"], 0);
+        assert_eq!(
+            value["modules"][0]["declarations"][0]["kind"]["kind"],
+            "type"
+        );
+        assert_eq!(
+            value["modules"][0]["declarations"][0]["kind"]["definition"]["kind"],
+            "struct"
+        );
+        assert_eq!(
+            value["modules"][0]["declarations"][0]["kind"]["definition"]["fields"][0]["type"]
+                ["kind"]["value"],
+            "integer"
+        );
+        assert_eq!(
+            value["modules"][0]["declarations"][0]["kind"]["definition"]["fields"][0]["optional"],
+            false
+        );
+        assert_eq!(
+            value["modules"][0]["declarations"][1]["kind"]["body"]["kind"]["kind"],
+            "return"
+        );
     }
 
     #[test]

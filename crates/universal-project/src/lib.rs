@@ -5,8 +5,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use universal_core::{
-    Evidence, ProjectAnalysis, ProjectDependencyEdge, SyntaxParseFile, SyntaxParseReport,
-    Technology, TypeScriptDto, TypeScriptDtoProperty, SCHEMA_VERSION,
+    Evidence, ProjectAnalysis, ProjectDependencyEdge, SourceSpan, SyntaxParseFile,
+    SyntaxParseReport, Technology, TypeScriptDto, TypeScriptDtoProperty, SCHEMA_VERSION,
 };
 use walkdir::WalkDir;
 
@@ -1303,7 +1303,20 @@ pub fn extract_typescript_dtos_from_sources(
             .is_some_and(is_primitive_type)
     }
 
-    fn walk_interface(node: tree_sitter::Node<'_>, source: &[u8], dtos: &mut Vec<TypeScriptDto>) {
+    fn source_span(source_id: &str, node: tree_sitter::Node<'_>) -> SourceSpan {
+        SourceSpan {
+            source_id: source_id.to_string(),
+            start_byte: node.start_byte() as u64,
+            end_byte: node.end_byte() as u64,
+        }
+    }
+
+    fn walk_interface(
+        node: tree_sitter::Node<'_>,
+        source: &[u8],
+        source_id: &str,
+        dtos: &mut Vec<TypeScriptDto>,
+    ) {
         if node.kind() == "interface_declaration"
             && node
                 .parent()
@@ -1342,8 +1355,8 @@ pub fn extract_typescript_dtos_from_sources(
                                 let readonly = child
                                     .children(&mut child.walk())
                                     .any(|item| item.kind() == "readonly");
-                                let raw_source_type = child
-                                    .child_by_field_name("type")
+                                let type_node = child.child_by_field_name("type");
+                                let raw_source_type = type_node
                                     .and_then(|type_node| type_node.utf8_text(source).ok())
                                     .unwrap_or("unsupported")
                                     .trim();
@@ -1368,6 +1381,8 @@ pub fn extract_typescript_dtos_from_sources(
                                     source_type,
                                     optional,
                                     unsupported,
+                                    source_span: Some(source_span(source_id, child)),
+                                    type_span: type_node.map(|node| source_span(source_id, node)),
                                 });
                             }
                         } else if child.is_named() && child.kind() != "comment" {
@@ -1379,6 +1394,8 @@ pub fn extract_typescript_dtos_from_sources(
                                     "interface member `{}` is not a supported property",
                                     child.kind()
                                 )),
+                                source_span: Some(source_span(source_id, child)),
+                                type_span: None,
                             });
                         }
                     }
@@ -1388,13 +1405,14 @@ pub fn extract_typescript_dtos_from_sources(
                         name,
                         properties,
                         unsupported: unsupported_declaration,
+                        source_span: Some(source_span(source_id, node)),
                     });
                 }
             }
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            walk_interface(child, source, dtos);
+            walk_interface(child, source, source_id, dtos);
         }
     }
 
@@ -1432,7 +1450,7 @@ pub fn extract_typescript_dtos_from_sources(
                 path
             )));
         }
-        walk_interface(tree.root_node(), source, &mut dtos);
+        walk_interface(tree.root_node(), source, path, &mut dtos);
     }
     dtos.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(dtos)
@@ -2041,6 +2059,16 @@ mod tests {
         assert!(dtos[0].properties[2].optional);
         assert!(dtos[0].properties[4].unsupported.is_some());
         assert!(dtos[0].properties[5].unsupported.is_some());
+        let declaration_span = dtos[0].source_span.as_ref().unwrap();
+        assert_eq!(declaration_span.source_id, "models.ts");
+        assert!(declaration_span.end_byte > declaration_span.start_byte);
+        let property_span = dtos[0].properties[0].source_span.as_ref().unwrap();
+        let type_span = dtos[0].properties[0].type_span.as_ref().unwrap();
+        assert_eq!(property_span.source_id, type_span.source_id);
+        assert!(type_span.end_byte > type_span.start_byte);
+        let serialized = serde_json::to_value(&dtos[0]).unwrap();
+        assert!(serialized.get("source_span").is_none());
+        assert!(serialized["properties"][0].get("source_span").is_none());
 
         fs::remove_dir_all(root).unwrap();
     }
