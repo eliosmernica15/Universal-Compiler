@@ -1,4 +1,4 @@
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const SEMANTIC_IR_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +28,16 @@ impl Serialize for SemanticIr {
         S: Serializer,
     {
         semantic_ir_json(self).serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SemanticIr {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        SemanticIr::from_json_value(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -847,6 +857,629 @@ impl<'a> Validator<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Strict deserialization
+// ---------------------------------------------------------------------------
+//
+// The IR is serialized with a stable hand-written wire format, so it is
+// deserialized from that same JSON shape rather than from a derived struct
+// representation. Unknown fields, missing fields, and wrong value kinds are
+// rejected with a path-qualified message instead of being silently defaulted.
+
+fn ir_object<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("{path} must be an object"))
+}
+
+fn ir_reject_unknown(
+    map: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    path: &str,
+) -> Result<(), String> {
+    if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("unknown field `{path}.{key}`"));
+    }
+    Ok(())
+}
+
+fn ir_required<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<&'a serde_json::Value, String> {
+    map.get(key)
+        .ok_or_else(|| format!("missing required field `{path}.{key}`"))
+}
+
+fn ir_string(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<String, String> {
+    ir_required(map, key, path)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{path}.{key} must be a string"))
+}
+
+fn ir_u64(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<u64, String> {
+    ir_required(map, key, path)?
+        .as_u64()
+        .ok_or_else(|| format!("{path}.{key} must be a non-negative integer"))
+}
+
+fn ir_bool(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<bool, String> {
+    ir_required(map, key, path)?
+        .as_bool()
+        .ok_or_else(|| format!("{path}.{key} must be a boolean"))
+}
+
+fn ir_array<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<&'a Vec<serde_json::Value>, String> {
+    ir_required(map, key, path)?
+        .as_array()
+        .ok_or_else(|| format!("{path}.{key} must be an array"))
+}
+
+fn ir_string_array(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<Vec<String>, String> {
+    ir_array(map, key, path)?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("{path}.{key}[{index}] must be a string"))
+        })
+        .collect()
+}
+
+fn ir_kind<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Result<&'a str, String> {
+    ir_required(map, "kind", path)?
+        .as_str()
+        .ok_or_else(|| format!("{path}.kind must be a string"))
+}
+
+fn ir_span(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Result<SourceSpan, String> {
+    let span_path = format!("{path}.span");
+    let object = ir_object(ir_required(map, "span", path)?, &span_path)?;
+    ir_reject_unknown(object, &["source_id", "start_byte", "end_byte"], &span_path)?;
+    Ok(SourceSpan {
+        source_id: ir_string(object, "source_id", &span_path)?,
+        start_byte: ir_u64(object, "start_byte", &span_path)?,
+        end_byte: ir_u64(object, "end_byte", &span_path)?,
+    })
+}
+
+impl SemanticIr {
+    pub fn from_json_value(value: &serde_json::Value) -> Result<Self, String> {
+        let path = "$";
+        let object = ir_object(value, path)?;
+        ir_reject_unknown(object, &["metadata", "modules"], path)?;
+
+        let metadata_path = "$.metadata";
+        let metadata = ir_object(ir_required(object, "metadata", path)?, metadata_path)?;
+        ir_reject_unknown(
+            metadata,
+            &[
+                "schema_version",
+                "ir_version",
+                "source_language",
+                "required_features",
+            ],
+            metadata_path,
+        )?;
+        let metadata = SemanticIrMetadata {
+            schema_version: u32::try_from(ir_u64(metadata, "schema_version", metadata_path)?)
+                .map_err(|_| format!("{metadata_path}.schema_version is out of range"))?,
+            ir_version: ir_string(metadata, "ir_version", metadata_path)?,
+            source_language: ir_string(metadata, "source_language", metadata_path)?,
+            required_features: ir_string_array(metadata, "required_features", metadata_path)?,
+        };
+
+        let modules = ir_array(object, "modules", path)?
+            .iter()
+            .enumerate()
+            .map(|(index, module)| {
+                let path = format!("$.modules[{index}]");
+                let module = ir_object(module, &path)?;
+                ir_reject_unknown(module, &["id", "name", "span", "declarations"], &path)?;
+                let declarations = ir_array(module, "declarations", &path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, declaration)| {
+                        ir_declaration(declaration, &format!("{path}.declarations[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(SemanticModule {
+                    id: ir_string(module, "id", &path)?,
+                    name: ir_string(module, "name", &path)?,
+                    span: ir_span(module, &path)?,
+                    declarations,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        Ok(SemanticIr { metadata, modules })
+    }
+}
+
+fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, String> {
+    let declaration = ir_object(value, path)?;
+    ir_reject_unknown(declaration, &["id", "name", "span", "kind"], path)?;
+    let kind_path = format!("{path}.kind");
+    let kind_object = ir_object(ir_required(declaration, "kind", path)?, &kind_path)?;
+    let kind_name = ir_kind(kind_object, &kind_path)?;
+    let kind = match kind_name {
+        "function" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "parameters", "return_type", "body"],
+                &kind_path,
+            )?;
+            let parameters = ir_array(kind_object, "parameters", &kind_path)?
+                .iter()
+                .enumerate()
+                .map(|(index, parameter)| {
+                    let path = format!("{kind_path}.parameters[{index}]");
+                    let parameter = ir_object(parameter, &path)?;
+                    ir_reject_unknown(parameter, &["id", "name", "span", "type"], &path)?;
+                    Ok(Parameter {
+                        id: ir_string(parameter, "id", &path)?,
+                        name: ir_string(parameter, "name", &path)?,
+                        span: ir_span(parameter, &path)?,
+                        ty: ir_type_ref(
+                            ir_required(parameter, "type", &path)?,
+                            &format!("{path}.type"),
+                        )?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let return_type = ir_type_ref(
+                ir_required(kind_object, "return_type", &kind_path)?,
+                &format!("{kind_path}.return_type"),
+            )?;
+            let body = match kind_object.get("body") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(body) => Some(ir_statement(body, &format!("{kind_path}.body"))?),
+            };
+            DeclarationKind::Function(Box::new(FunctionDeclaration {
+                parameters,
+                return_type,
+                body,
+            }))
+        }
+        "variable" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "type", "mutable", "initializer"],
+                &kind_path,
+            )?;
+            let initializer = match kind_object.get("initializer") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(initializer) => Some(ir_expression(
+                    initializer,
+                    &format!("{kind_path}.initializer"),
+                )?),
+            };
+            DeclarationKind::Variable(VariableDeclaration {
+                ty: ir_type_ref(
+                    ir_required(kind_object, "type", &kind_path)?,
+                    &format!("{kind_path}.type"),
+                )?,
+                mutable: ir_bool(kind_object, "mutable", &kind_path)?,
+                initializer,
+            })
+        }
+        "type" => {
+            ir_reject_unknown(kind_object, &["kind", "definition"], &kind_path)?;
+            DeclarationKind::Type(TypeDeclaration {
+                definition: ir_type_definition(
+                    ir_required(kind_object, "definition", &kind_path)?,
+                    &format!("{kind_path}.definition"),
+                )?,
+            })
+        }
+        other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
+    };
+    Ok(Declaration {
+        id: ir_string(declaration, "id", path)?,
+        name: ir_string(declaration, "name", path)?,
+        span: ir_span(declaration, path)?,
+        kind,
+    })
+}
+
+fn ir_type_definition(value: &serde_json::Value, path: &str) -> Result<TypeDefinition, String> {
+    let definition = ir_object(value, path)?;
+    let kind = ir_kind(definition, path)?;
+    match kind {
+        "alias" => {
+            ir_reject_unknown(definition, &["kind", "target"], path)?;
+            Ok(TypeDefinition::Alias {
+                target: ir_type_ref(
+                    ir_required(definition, "target", path)?,
+                    &format!("{path}.target"),
+                )?,
+            })
+        }
+        "struct" => {
+            ir_reject_unknown(definition, &["kind", "fields"], path)?;
+            Ok(TypeDefinition::Struct {
+                fields: ir_array(definition, "fields", path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, field)| ir_field(field, &format!("{path}.fields[{index}]")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            })
+        }
+        "enum" => {
+            ir_reject_unknown(definition, &["kind", "variants"], path)?;
+            Ok(TypeDefinition::Enum {
+                variants: ir_array(definition, "variants", path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, variant)| {
+                        let path = format!("{path}.variants[{index}]");
+                        let variant = ir_object(variant, &path)?;
+                        ir_reject_unknown(variant, &["id", "name", "span", "fields"], &path)?;
+                        Ok::<EnumVariant, String>(EnumVariant {
+                            id: ir_string(variant, "id", &path)?,
+                            name: ir_string(variant, "name", &path)?,
+                            span: ir_span(variant, &path)?,
+                            fields: ir_array(variant, "fields", &path)?
+                                .iter()
+                                .enumerate()
+                                .map(|(index, field)| {
+                                    ir_field(field, &format!("{path}.fields[{index}]"))
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            })
+        }
+        other => Err(format!("{path}.kind has unsupported value `{other}`")),
+    }
+}
+
+fn ir_field(value: &serde_json::Value, path: &str) -> Result<Field, String> {
+    let field = ir_object(value, path)?;
+    ir_reject_unknown(field, &["id", "name", "span", "type", "optional"], path)?;
+    Ok(Field {
+        id: ir_string(field, "id", path)?,
+        name: ir_string(field, "name", path)?,
+        span: ir_span(field, path)?,
+        ty: ir_type_ref(ir_required(field, "type", path)?, &format!("{path}.type"))?,
+        optional: ir_bool(field, "optional", path)?,
+    })
+}
+
+fn ir_type_ref(value: &serde_json::Value, path: &str) -> Result<TypeRef, String> {
+    let ty = ir_object(value, path)?;
+    ir_reject_unknown(ty, &["span", "kind"], path)?;
+    let kind_path = format!("{path}.kind");
+    let kind_object = ir_object(ir_required(ty, "kind", path)?, &kind_path)?;
+    let kind_name = ir_kind(kind_object, &kind_path)?;
+    let kind = match kind_name {
+        "primitive" => {
+            ir_reject_unknown(kind_object, &["kind", "value"], &kind_path)?;
+            let value = ir_string(kind_object, "value", &kind_path)?;
+            let primitive = match value.as_str() {
+                "unit" => PrimitiveType::Unit,
+                "boolean" => PrimitiveType::Boolean,
+                "integer" => PrimitiveType::Integer,
+                "float" => PrimitiveType::Float,
+                "string" => PrimitiveType::String,
+                "bytes" => PrimitiveType::Bytes,
+                other => return Err(format!("{kind_path}.value has unsupported value `{other}`")),
+            };
+            TypeRefKind::Primitive(primitive)
+        }
+        "named" => {
+            ir_reject_unknown(kind_object, &["kind", "id"], &kind_path)?;
+            TypeRefKind::Named(ir_string(kind_object, "id", &kind_path)?)
+        }
+        "array" => {
+            ir_reject_unknown(kind_object, &["kind", "element"], &kind_path)?;
+            TypeRefKind::Array(Box::new(ir_type_ref(
+                ir_required(kind_object, "element", &kind_path)?,
+                &format!("{kind_path}.element"),
+            )?))
+        }
+        "optional" => {
+            ir_reject_unknown(kind_object, &["kind", "inner"], &kind_path)?;
+            TypeRefKind::Optional(Box::new(ir_type_ref(
+                ir_required(kind_object, "inner", &kind_path)?,
+                &format!("{kind_path}.inner"),
+            )?))
+        }
+        "tuple" => {
+            ir_reject_unknown(kind_object, &["kind", "items"], &kind_path)?;
+            TypeRefKind::Tuple(
+                ir_array(kind_object, "items", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| ir_type_ref(item, &format!("{kind_path}.items[{index}]")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        }
+        "function" => {
+            ir_reject_unknown(kind_object, &["kind", "parameters", "result"], &kind_path)?;
+            TypeRefKind::Function {
+                parameters: ir_array(kind_object, "parameters", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, parameter)| {
+                        ir_type_ref(parameter, &format!("{kind_path}.parameters[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                result: Box::new(ir_type_ref(
+                    ir_required(kind_object, "result", &kind_path)?,
+                    &format!("{kind_path}.result"),
+                )?),
+            }
+        }
+        other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
+    };
+    Ok(TypeRef {
+        span: ir_span(ty, path)?,
+        kind,
+    })
+}
+
+fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, String> {
+    let expression = ir_object(value, path)?;
+    ir_reject_unknown(expression, &["id", "span", "kind"], path)?;
+    let kind_path = format!("{path}.kind");
+    let kind_object = ir_object(ir_required(expression, "kind", path)?, &kind_path)?;
+    let kind_name = ir_kind(kind_object, &kind_path)?;
+    let kind = match kind_name {
+        "literal" => {
+            ir_reject_unknown(kind_object, &["kind", "value"], &kind_path)?;
+            let value_path = format!("{kind_path}.value");
+            let literal = ir_object(ir_required(kind_object, "value", &kind_path)?, &value_path)?;
+            let literal_kind = ir_kind(literal, &value_path)?;
+            let value = match literal_kind {
+                "unit" => {
+                    ir_reject_unknown(literal, &["kind"], &value_path)?;
+                    LiteralValue::Unit
+                }
+                "boolean" => {
+                    ir_reject_unknown(literal, &["kind", "value"], &value_path)?;
+                    LiteralValue::Boolean(ir_bool(literal, "value", &value_path)?)
+                }
+                "integer" => {
+                    ir_reject_unknown(literal, &["kind", "value"], &value_path)?;
+                    LiteralValue::Integer(ir_string(literal, "value", &value_path)?)
+                }
+                "float" => {
+                    ir_reject_unknown(literal, &["kind", "value"], &value_path)?;
+                    LiteralValue::Float(ir_string(literal, "value", &value_path)?)
+                }
+                "string" => {
+                    ir_reject_unknown(literal, &["kind", "value"], &value_path)?;
+                    LiteralValue::String(ir_string(literal, "value", &value_path)?)
+                }
+                other => return Err(format!("{value_path}.kind has unsupported value `{other}`")),
+            };
+            ExpressionKind::Literal { value }
+        }
+        "identifier" => {
+            ir_reject_unknown(kind_object, &["kind", "declaration_id"], &kind_path)?;
+            ExpressionKind::Identifier {
+                declaration_id: ir_string(kind_object, "declaration_id", &kind_path)?,
+            }
+        }
+        "call" => {
+            ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
+            ExpressionKind::Call {
+                callee: Box::new(ir_expression(
+                    ir_required(kind_object, "callee", &kind_path)?,
+                    &format!("{kind_path}.callee"),
+                )?),
+                arguments: ir_array(kind_object, "arguments", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        ir_expression(argument, &format!("{kind_path}.arguments[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        "binary" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "operator", "left", "right"],
+                &kind_path,
+            )?;
+            let operator = ir_string(kind_object, "operator", &kind_path)?;
+            let operator = match operator.as_str() {
+                "add" => BinaryOperator::Add,
+                "subtract" => BinaryOperator::Subtract,
+                "multiply" => BinaryOperator::Multiply,
+                "divide" => BinaryOperator::Divide,
+                "equal" => BinaryOperator::Equal,
+                "not-equal" => BinaryOperator::NotEqual,
+                "less-than" => BinaryOperator::LessThan,
+                "less-than-or-equal" => BinaryOperator::LessThanOrEqual,
+                "greater-than" => BinaryOperator::GreaterThan,
+                "greater-than-or-equal" => BinaryOperator::GreaterThanOrEqual,
+                "and" => BinaryOperator::And,
+                "or" => BinaryOperator::Or,
+                other => {
+                    return Err(format!(
+                        "{kind_path}.operator has unsupported value `{other}`"
+                    ))
+                }
+            };
+            ExpressionKind::Binary {
+                operator,
+                left: Box::new(ir_expression(
+                    ir_required(kind_object, "left", &kind_path)?,
+                    &format!("{kind_path}.left"),
+                )?),
+                right: Box::new(ir_expression(
+                    ir_required(kind_object, "right", &kind_path)?,
+                    &format!("{kind_path}.right"),
+                )?),
+            }
+        }
+        "member" => {
+            ir_reject_unknown(kind_object, &["kind", "target", "member"], &kind_path)?;
+            ExpressionKind::Member {
+                target: Box::new(ir_expression(
+                    ir_required(kind_object, "target", &kind_path)?,
+                    &format!("{kind_path}.target"),
+                )?),
+                member: ir_string(kind_object, "member", &kind_path)?,
+            }
+        }
+        other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
+    };
+    Ok(Expression {
+        id: ir_string(expression, "id", path)?,
+        span: ir_span(expression, path)?,
+        kind,
+    })
+}
+
+fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, String> {
+    let statement = ir_object(value, path)?;
+    ir_reject_unknown(statement, &["id", "span", "kind"], path)?;
+    let kind_path = format!("{path}.kind");
+    let kind_object = ir_object(ir_required(statement, "kind", path)?, &kind_path)?;
+    let kind_name = ir_kind(kind_object, &kind_path)?;
+    let kind = match kind_name {
+        "block" => {
+            ir_reject_unknown(kind_object, &["kind", "statements"], &kind_path)?;
+            StatementKind::Block {
+                statements: ir_array(kind_object, "statements", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, statement)| {
+                        ir_statement(statement, &format!("{kind_path}.statements[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        "let" => {
+            ir_reject_unknown(kind_object, &["kind", "binding", "initializer"], &kind_path)?;
+            let binding_path = format!("{kind_path}.binding");
+            let binding = ir_object(
+                ir_required(kind_object, "binding", &kind_path)?,
+                &binding_path,
+            )?;
+            ir_reject_unknown(binding, &["id", "name", "span", "type"], &binding_path)?;
+            let binding = LocalBinding {
+                id: ir_string(binding, "id", &binding_path)?,
+                name: ir_string(binding, "name", &binding_path)?,
+                span: ir_span(binding, &binding_path)?,
+                ty: match binding.get("type") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(ty) => Some(ir_type_ref(ty, &format!("{binding_path}.type"))?),
+                },
+            };
+            let initializer = match kind_object.get("initializer") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(initializer) => Some(ir_expression(
+                    initializer,
+                    &format!("{kind_path}.initializer"),
+                )?),
+            };
+            StatementKind::Let {
+                binding,
+                initializer,
+            }
+        }
+        "expression" => {
+            ir_reject_unknown(kind_object, &["kind", "expression"], &kind_path)?;
+            StatementKind::Expression {
+                expression: ir_expression(
+                    ir_required(kind_object, "expression", &kind_path)?,
+                    &format!("{kind_path}.expression"),
+                )?,
+            }
+        }
+        "return" => {
+            ir_reject_unknown(kind_object, &["kind", "value"], &kind_path)?;
+            StatementKind::Return {
+                value: match kind_object.get("value") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(ir_expression(value, &format!("{kind_path}.value"))?),
+                },
+            }
+        }
+        "if" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "condition", "then_branch", "else_branch"],
+                &kind_path,
+            )?;
+            StatementKind::If {
+                condition: ir_expression(
+                    ir_required(kind_object, "condition", &kind_path)?,
+                    &format!("{kind_path}.condition"),
+                )?,
+                then_branch: Box::new(ir_statement(
+                    ir_required(kind_object, "then_branch", &kind_path)?,
+                    &format!("{kind_path}.then_branch"),
+                )?),
+                else_branch: match kind_object.get("else_branch") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(branch) => Some(Box::new(ir_statement(
+                        branch,
+                        &format!("{kind_path}.else_branch"),
+                    )?)),
+                },
+            }
+        }
+        "while" => {
+            ir_reject_unknown(kind_object, &["kind", "condition", "body"], &kind_path)?;
+            StatementKind::While {
+                condition: ir_expression(
+                    ir_required(kind_object, "condition", &kind_path)?,
+                    &format!("{kind_path}.condition"),
+                )?,
+                body: Box::new(ir_statement(
+                    ir_required(kind_object, "body", &kind_path)?,
+                    &format!("{kind_path}.body"),
+                )?),
+            }
+        }
+        other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
+    };
+    Ok(Statement {
+        id: ir_string(statement, "id", path)?,
+        span: ir_span(statement, path)?,
+        kind,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,5 +1665,46 @@ mod tests {
         assert!(codes.contains("missing_source_language"));
         assert!(codes.contains("missing_source_id"));
         assert!(codes.contains("invalid_source_span"));
+    }
+
+    #[test]
+    fn round_trips_structured_ir_through_json() {
+        let ir = valid_ir();
+        let serialized = serde_json::to_string(&ir).unwrap();
+        let restored: SemanticIr = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(ir, restored);
+        assert!(restored.validate().is_valid());
+
+        let via_value = serde_json::to_value(&ir).unwrap();
+        assert_eq!(SemanticIr::from_json_value(&via_value).unwrap(), ir);
+    }
+
+    #[test]
+    fn rejects_malformed_or_unknown_ir_fields() {
+        let value = serde_json::to_value(valid_ir()).unwrap();
+
+        let mut unknown = value.clone();
+        unknown["modules"][0]["declarations"][0]["kind"]["unexpected"] = serde_json::json!(true);
+        let error = SemanticIr::from_json_value(&unknown).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+
+        let mut missing = value.clone();
+        missing["modules"][0]["declarations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("span");
+        let error = SemanticIr::from_json_value(&missing).unwrap_err();
+        assert!(error.contains("missing required field"), "{error}");
+
+        let mut unsupported_kind = value.clone();
+        unsupported_kind["modules"][0]["declarations"][0]["kind"]["kind"] =
+            serde_json::json!("macro");
+        let error = SemanticIr::from_json_value(&unsupported_kind).unwrap_err();
+        assert!(error.contains("unsupported value"), "{error}");
+
+        let mut wrong_type = value;
+        wrong_type["metadata"]["schema_version"] = serde_json::json!("one");
+        let error = SemanticIr::from_json_value(&wrong_type).unwrap_err();
+        assert!(error.contains("must be a non-negative integer"), "{error}");
     }
 }
