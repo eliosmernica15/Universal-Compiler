@@ -1,0 +1,111 @@
+# MCP Server
+
+Start the local stdio server from the project directory whose content should be visible:
+
+```text
+universal mcp --stdio
+```
+
+The server is read-only by default. To explicitly permit safe new-directory DTO conversion jobs,
+start it with:
+
+```text
+universal mcp --stdio --allow-new-output
+```
+
+This opt-in permits only supported TypeScript DTO conversions to a new destination inside the
+startup root. It does not permit replacement, backup restore, dependency installation, or
+arbitrary command execution. A job registry holds at most 64 recent jobs and runs at most two
+conversions concurrently. Jobs expose phase/progress through polling; cancellation is accepted
+only before the atomic publish phase, and staged output is discarded when cancellation is observed
+at a safe boundary. On stdio disconnect, active jobs are asked to cancel before publishing and the
+server waits for their safe completion before exiting.
+
+The stdio adapter responds using MCP protocol version `2025-11-25`; an unsupported requested
+version is answered with this version rather than being echoed as if supported. Requests are
+newline-delimited JSON-RPC messages limited to 1 MiB; oversized lines receive a parse error and
+are drained before reading the next request. The server requires `initialize` with protocol,
+capability, and client identity fields, followed by `notifications/initialized`, before servicing
+other requests.
+Run `universal mcp --doctor` to launch a local child server and check its handshake and advertised
+tool, resource, resource-template, and prompt catalogs without invoking project operations.
+
+The server uses the same application services as the CLI. The official `rmcp` dependency was
+rejected by the strict license gate because its dependency graph includes Unicode-3.0 terms
+outside the approved allowlist; the current small JSON-RPC stdio adapter is first-party code and
+implements only the documented subset. Stdout is reserved for MCP messages; errors are written to
+stderr. JSON-RPC invalid requests and invalid parameters receive protocol errors; notifications do
+not produce responses. Requested paths are canonicalized and must remain inside the server's
+startup directory. Analysis does not follow symlinks outside the project. The
+`--allow-new-output` option is an explicit local process-level write policy; tools cannot enable
+it themselves.
+
+Current tools (32):
+
+- `universal_get_capabilities`
+- `universal_list_projects`
+- `universal_analyze_project`
+- `universal_detect_languages`
+- `universal_list_targets`
+- `universal_check_compatibility`
+- `universal_validate_spec`
+- `universal_create_plan`
+- `universal_get_plan`
+- `universal_get_ir_summary`
+- `universal_start_conversion` (new-directory DTO conversion; requires `--allow-new-output`)
+- `universal_list_jobs`
+- `universal_get_job_status`
+- `universal_get_job_result`
+- `universal_cancel_job`
+- `universal_validate_output`
+- `universal_get_conversion_report` (reads the four generated report artifacts, limits each to 1 MiB, and confines resolved paths to the requested output directory)
+- `universal_get_sbom` (returns the locked workspace CycloneDX 1.5 inventory)
+- `universal_get_diagnostics`
+- `universal_list_plugins`
+- `universal_get_plugin_info`
+- `universal_toolchains`
+- `universal_compare_projects`
+- `universal_parse_typescript`
+- `universal_list_backups`
+- `universal_history` (read-only; bounded report-manifest scan under the startup root)
+- `universal_preview_changes`
+- `universal_approve_plan`
+- `universal_retry_job`
+- `universal_restore_backup` (fail closed; local CLI restore only)
+- `universal_list_dependency_actions`
+- `universal_install_toolchain` (fail closed; installation unavailable)
+
+`universal_list_projects` includes manifest-backed candidates, resolved Cargo/npm/Yarn/pnpm
+workspace members, and local Cargo/JavaScript dependency edges. pnpm `packages` patterns support
+block and one-line flow scalar lists; unsupported YAML shapes and advanced glob syntax fail
+explicitly.
+
+The adapter advertises read-only resources:
+
+- `universal://about/version`
+- `universal://capabilities`
+- `universal://languages`
+- `universal://frameworks`
+- `universal://targets`
+- `universal://compatibility-matrix`
+- `universal://plugins`
+- `universal://toolchains`
+- `universal://diagnostics/reference`
+- `universal://configuration/schema`
+- `universal://support-levels`
+- `universal://spec`
+- `universal://security/policy`
+
+The prior `universal://security` URI remains as a compatibility alias. Workflow prompts include
+`universal_migrate_existing_project`, `universal_create_project_from_spec`,
+`universal_compare_conversion_targets`, `universal_review_conversion_report`, and
+`universal_recover_failed_conversion`, plus the original prompt names for compatibility.
+The `universal://jobs/{job_id}` resource template exposes status metadata only for jobs retained
+by the current server process; it does not persist or expose jobs from another workspace.
+
+This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
+currently support only the narrow DTO conversion pair and use polling rather than official-SDK
+tasks or progress notifications. Elicitation, one-time destructive approval, toolchain
+installation, and backup/restore remain unavailable. Resources are read-only catalogs (toolchain
+versions are probed locally); prompts are static templates. No shell or replacement tool is
+available.

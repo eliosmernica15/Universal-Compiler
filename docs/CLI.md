@@ -1,0 +1,36 @@
+# CLI Reference
+
+All commands run locally. JSON output uses schema version 1 where a schema version is included.
+
+| Command | Current behavior |
+|---|---|
+| `universal` | Terminal analysis/scaffold wizard with frontend-only, backend-only, or combined target selection. |
+| `init [path] [--editor]` | Create `universal.project.toml` in an existing directory; never overwrite. `--editor` opens an exact executable from `EDITOR` (or a platform fallback) and validates the edited file. |
+| `analyze [path] [--json]` | Scan manifests, selected source extensions, frameworks, dependencies, ignored directories, resolvable declared workspace members, and local Cargo/JavaScript dependency edges. pnpm `packages` lists support block and one-line flow scalar forms. |
+| `projects [path] [--json]` | List manifest-backed project candidates, resolved Cargo/npm/Yarn/pnpm workspace members, and local Cargo/JavaScript dependency edges found under a directory. |
+| `parse [path] [--json]` | Syntax-only TypeScript/TSX Tree-sitter report. It does not perform semantic analysis or conversion. |
+| `languages` | List recognizable file extensions and explicitly report that no semantic frontend is implemented. |
+| `targets` | List current scaffold targets and the two partial TypeScript DTO target pairs. |
+| `frameworks` | List only current scaffold framework combinations. |
+| `plugins` / `plugins info <plugin-id>` | List built-in plugin manifests or retrieve one registered plugin record. |
+| `compare <path-a> <path-b> [--json]` | Compare manifest, language, framework, dependency, and file-level changes; reports exact counts and at most 100 sample paths per change category, excluding ignored build outputs. |
+| `compatibility <source> <target>` | Reports TypeScript-interface → Pydantic and → Rust DTO pairs as partial; other pairs are unsupported. |
+| `spec validate <file> [--json]` | Validate schema version 1 TOML and supported fields. |
+| `plan [path] --spec <file> [--output <new-path>] [--json]` | Read-only planning for supported scaffolds and the partial TypeScript DTO pair. |
+| `convert [path] --spec <file> [--output <path>] [--json]` | Generate a supported scaffold or convert exported primitive TypeScript interfaces into Pydantic DTOs or standalone Rust structs. A conversion spec may select a backend target and an optional shared target; all outputs publish together. Destination must not exist. |
+| `validate <output-path> [--json]` | Confirm the output exists. Build and test statuses remain `not-run`. |
+| `validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED` | Run fixed local TypeScript, Python syntax, or standalone Rust compile checks only after explicit confirmation; no shell or installs. Application test status remains `not-run`. |
+| `replace <output-path> --spec <file> --allow-destructive --confirm UNIVERSAL-REPLACE-CONFIRMED` | Replace an existing output with a staged scaffold and retain a sibling backup. |
+| `backups [directory]` | List UNIVERSAL sibling backup directories. |
+| `history [directory]` | List persisted scaffold/conversion manifests under a bounded scan (100,000 directory entries, 64 levels, 10,000 manifests, 32 MiB total manifest data); ignores build/dependency/cache directories. |
+| `restore <backup-path> --destination <path> --allow-destructive --confirm UNIVERSAL-RESTORE-CONFIRMED` | Restore a retained backup. |
+| `doctor [--json]` | Probe local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, and Dart commands; distinguishes detected, missing, and failed probes without installing anything. Flutter version probing is skipped to avoid implicit SDK bootstrap. |
+| `toolchains list` / `toolchains doctor` | Same local toolchain inventory as `doctor`. |
+| `mcp --stdio` | Start read-only MCP tools on stdio; new-output conversion is disabled. |
+| `mcp --stdio --allow-new-output` | Explicitly enable bounded, startup-root-confined DTO conversion jobs; replacement, restore, installs, and command execution remain unavailable. |
+| `mcp --doctor [--json]` | Launch an isolated local stdio server and verify protocol negotiation, capability advertisement, and tool/resource/resource-template/prompt discovery. |
+| `sbom` | Emit a CycloneDX 1.5 SBOM for the embedded locked workspace dependency graph (including target-specific locked crates); registry archive SHA-256 values are included, while `cargo-deny` remains the license audit source. |
+| `version` / `license-report` | Print version/schema and current license-policy status. |
+
+Exit codes currently distinguish invalid arguments (2), unsupported operation (3), failed
+preflight (4), output conflict (7), and internal error (10).

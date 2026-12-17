@@ -1,0 +1,3090 @@
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use universal_config::validate_and_parse;
+use universal_core::{
+    ArchitectureSpec, CompilerPlan, Diagnostic, Envelope, IrNode, LayeredIr, PlanOperation,
+    PluginManifest, ProjectAnalysis, Severity, SyntaxParseReport, TypeScriptDto, SCHEMA_VERSION,
+};
+use universal_plugin_api::{
+    validate_generated_files, validate_manifest, validate_project_snapshot, GeneratedFile,
+    LanguageFrontend, Plugin, PluginError, PluginKind, PluginManifest as ApiPluginManifest,
+    PluginTrust, ProjectSnapshot, TargetBackend, PLUGIN_API_VERSION,
+};
+use universal_project::{
+    analyze_project, extract_typescript_dtos, extract_typescript_dtos_from_sources,
+    file_fingerprint, parse_typescript_syntax,
+};
+
+const MAX_HISTORY_SCAN_ENTRIES: usize = 100_000;
+const MAX_HISTORY_DEPTH: usize = 64;
+const MAX_HISTORY_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_HISTORY_MANIFESTS: usize = 10_000;
+const MAX_HISTORY_TOTAL_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DTO_CACHE_ENTRIES: usize = 64;
+const MAX_DTO_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GENERATED_CACHE_ENTRIES: usize = 64;
+const MAX_GENERATED_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+struct DtoExtractionCacheEntry {
+    key: String,
+    dtos: Vec<TypeScriptDto>,
+    serialized_size: usize,
+}
+
+static DTO_EXTRACTION_CACHE: OnceLock<Mutex<VecDeque<DtoExtractionCacheEntry>>> = OnceLock::new();
+
+struct DtoGenerationCacheEntry {
+    key: String,
+    files: Vec<GeneratedFile>,
+    serialized_size: usize,
+}
+
+static DTO_GENERATION_CACHE: OnceLock<Mutex<VecDeque<DtoGenerationCacheEntry>>> = OnceLock::new();
+
+fn extract_typescript_dtos_cached(
+    source: &Path,
+    source_fingerprint: &str,
+) -> Result<(Vec<TypeScriptDto>, &'static str), ApplicationError> {
+    let frontend_fingerprint =
+        fingerprint_plugin_manifests(&[TypeScriptDtoFrontend::default().manifest])?;
+    let cache_key = deterministic_plan_id(
+        source_fingerprint,
+        "typescript-dto-extraction-v1",
+        &frontend_fingerprint,
+    );
+    let cache = DTO_EXTRACTION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut entries = cache.lock().map_err(|_| {
+            ApplicationError::UnsafeOutput("DTO extraction cache lock was poisoned".to_string())
+        })?;
+        if let Some(position) = entries.iter().position(|entry| entry.key == cache_key) {
+            let entry = entries.remove(position).ok_or_else(|| {
+                ApplicationError::UnsafeOutput("DTO cache entry disappeared".to_string())
+            })?;
+            let dtos = entry.dtos.clone();
+            entries.push_back(entry);
+            return Ok((dtos, "hit"));
+        }
+    }
+
+    let dtos = extract_typescript_dtos(source)?;
+    let serialized_size = serde_json::to_vec(&dtos)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+        .len();
+    if serialized_size > MAX_DTO_CACHE_BYTES {
+        return Ok((dtos, "bypass-oversized"));
+    }
+
+    let mut entries = cache.lock().map_err(|_| {
+        ApplicationError::UnsafeOutput("DTO extraction cache lock was poisoned".to_string())
+    })?;
+    let mut total_size = entries
+        .iter()
+        .map(|entry| entry.serialized_size)
+        .sum::<usize>();
+    while entries.len() >= MAX_DTO_CACHE_ENTRIES
+        || total_size.saturating_add(serialized_size) > MAX_DTO_CACHE_BYTES
+    {
+        let Some(evicted) = entries.pop_front() else {
+            break;
+        };
+        total_size = total_size.saturating_sub(evicted.serialized_size);
+    }
+    entries.push_back(DtoExtractionCacheEntry {
+        key: cache_key,
+        dtos: dtos.clone(),
+        serialized_size,
+    });
+    Ok((dtos, "miss"))
+}
+
+fn generate_dto_files_cached(
+    target: DtoTarget,
+    dtos: &[TypeScriptDto],
+) -> Result<(Vec<GeneratedFile>, &'static str), ApplicationError> {
+    let manifest = match target {
+        DtoTarget::Pydantic => PydanticDtoBackend::default().manifest,
+        DtoTarget::Rust => RustDtoBackend::default().manifest,
+    };
+    let manifest_fingerprint = fingerprint_plugin_manifests(&[manifest])?;
+    let dto_bytes = serde_json::to_vec(dtos)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    let dto_fingerprint = hex::encode(Sha256::digest(dto_bytes));
+    let cache_key =
+        deterministic_plan_id(&dto_fingerprint, target.target_id(), &manifest_fingerprint);
+    let cache = DTO_GENERATION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut entries = cache.lock().map_err(|_| {
+            ApplicationError::UnsafeOutput("DTO generation cache lock was poisoned".to_string())
+        })?;
+        if let Some(position) = entries.iter().position(|entry| entry.key == cache_key) {
+            let entry = entries.remove(position).ok_or_else(|| {
+                ApplicationError::UnsafeOutput("generated cache entry disappeared".to_string())
+            })?;
+            validate_generated_files(&entry.files)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+            let files = entry.files.clone();
+            entries.push_back(entry);
+            return Ok((files, "hit"));
+        }
+    }
+
+    let files = match target {
+        DtoTarget::Pydantic => generate_with_backend(&PydanticDtoBackend::default(), dtos),
+        DtoTarget::Rust => generate_with_backend(&RustDtoBackend::default(), dtos),
+    }
+    .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+    let serialized_size = files
+        .iter()
+        .map(|file| file.relative_path.len().saturating_add(file.contents.len()))
+        .sum::<usize>();
+    if serialized_size > MAX_GENERATED_CACHE_BYTES {
+        return Ok((files, "bypass-oversized"));
+    }
+
+    let mut entries = cache.lock().map_err(|_| {
+        ApplicationError::UnsafeOutput("DTO generation cache lock was poisoned".to_string())
+    })?;
+    let mut total_size = entries
+        .iter()
+        .map(|entry| entry.serialized_size)
+        .sum::<usize>();
+    while entries.len() >= MAX_GENERATED_CACHE_ENTRIES
+        || total_size.saturating_add(serialized_size) > MAX_GENERATED_CACHE_BYTES
+    {
+        let Some(evicted) = entries.pop_front() else {
+            break;
+        };
+        total_size = total_size.saturating_sub(evicted.serialized_size);
+    }
+    entries.push_back(DtoGenerationCacheEntry {
+        key: cache_key,
+        files: files.clone(),
+        serialized_size,
+    });
+    Ok((files, "miss"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DtoTarget {
+    Pydantic,
+    Rust,
+}
+
+struct DtoConversionRequest<'a> {
+    project_name: &'a str,
+    destination: &'a Path,
+    targets: &'a [(String, DtoTarget)],
+    expected_source_fingerprint: Option<&'a str>,
+}
+
+impl DtoTarget {
+    pub fn from_spec(spec: &ArchitectureSpec) -> Option<Self> {
+        if spec.mode != "convert" || spec.targets.len() != 1 {
+            return None;
+        }
+        target_from_spec(spec.targets.get("backend")?)
+    }
+
+    fn targets_from_spec(spec: &ArchitectureSpec) -> Option<Vec<(String, Self)>> {
+        if spec.mode != "convert"
+            || !(1..=2).contains(&spec.targets.len())
+            || !spec.targets.contains_key("backend")
+            || spec
+                .targets
+                .keys()
+                .any(|role| !matches!(role.as_str(), "backend" | "shared"))
+        {
+            return None;
+        }
+        let targets = spec
+            .targets
+            .iter()
+            .map(|(role, target)| Some((role.clone(), target_from_spec(target)?)))
+            .collect::<Option<Vec<_>>>()?;
+        if targets.len() == 2
+            && !(targets[0].0 == "backend"
+                && targets[0].1 == Self::Pydantic
+                && targets[1].0 == "shared"
+                && targets[1].1 == Self::Rust)
+        {
+            return None;
+        }
+        Some(targets)
+    }
+
+    fn target_id(self) -> &'static str {
+        match self {
+            Self::Pydantic => "python-pydantic",
+            Self::Rust => "rust-struct",
+        }
+    }
+
+    fn operation_id(self) -> &'static str {
+        match self {
+            Self::Pydantic => "typescript-interface-to-pydantic",
+            Self::Rust => "typescript-interface-to-rust-struct",
+        }
+    }
+
+    fn plugin_id(self) -> &'static str {
+        match self {
+            Self::Pydantic => "universal-typescript-dto-pydantic",
+            Self::Rust => "universal-typescript-dto-rust",
+        }
+    }
+}
+
+fn target_from_spec(target: &universal_core::TargetSpec) -> Option<DtoTarget> {
+    if target.language.eq_ignore_ascii_case("python")
+        && target
+            .framework
+            .as_deref()
+            .is_some_and(|framework| framework.eq_ignore_ascii_case("pydantic"))
+        && target
+            .platform
+            .as_deref()
+            .is_none_or(|platform| platform.eq_ignore_ascii_case("server"))
+    {
+        return Some(DtoTarget::Pydantic);
+    }
+    if target.language.eq_ignore_ascii_case("rust")
+        && target
+            .framework
+            .as_deref()
+            .is_none_or(|framework| framework.eq_ignore_ascii_case("none"))
+        && target
+            .platform
+            .as_deref()
+            .is_none_or(|platform| platform.eq_ignore_ascii_case("library"))
+    {
+        return Some(DtoTarget::Rust);
+    }
+    None
+}
+
+fn plan_plugin_fingerprint(spec: &ArchitectureSpec) -> Result<String, ApplicationError> {
+    let mut manifests = Vec::new();
+    if spec.mode == "scaffold" {
+        if spec.targets.contains_key("frontend") {
+            manifests.push(ReactScaffoldBackend::default().manifest.clone());
+        }
+        if spec.targets.contains_key("backend") {
+            manifests.push(FastApiScaffoldBackend::default().manifest.clone());
+        }
+    } else if spec.mode == "convert" {
+        manifests.push(TypeScriptDtoFrontend::default().manifest);
+        let targets = DtoTarget::targets_from_spec(spec).ok_or_else(|| {
+            ApplicationError::Unsupported(
+                "no conversion plugin backend is available for this specification".to_string(),
+            )
+        })?;
+        for (_, target) in targets {
+            manifests.push(match target {
+                DtoTarget::Pydantic => PydanticDtoBackend::default().manifest,
+                DtoTarget::Rust => RustDtoBackend::default().manifest,
+            });
+        }
+    }
+    fingerprint_plugin_manifests(&manifests)
+}
+
+fn fingerprint_plugin_manifests(
+    manifests: &[ApiPluginManifest],
+) -> Result<String, ApplicationError> {
+    let serialized = serde_json::to_vec(manifests)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    Ok(hex::encode(Sha256::digest(serialized)))
+}
+
+fn deterministic_plan_id(source: &str, spec: &str, plugins: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"universal-plan-cache-v2");
+    hasher.update([0]);
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update([0]);
+    hasher.update(source.as_bytes());
+    hasher.update([0]);
+    hasher.update(spec.as_bytes());
+    hasher.update([0]);
+    hasher.update(plugins.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn pydantic_type(source_type: &str, optional: bool) -> Option<String> {
+    let supported = source_type
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !matches!(*part, "null" | "undefined"))
+        .collect::<Vec<_>>();
+    if supported.len() != 1 {
+        return None;
+    }
+    let source_base = supported[0];
+    let (base_type, is_array) = if let Some(element) = source_base.strip_suffix("[]") {
+        (element.trim(), true)
+    } else if source_base.starts_with("Array<") && source_base.ends_with('>') {
+        (source_base[6..source_base.len() - 1].trim(), true)
+    } else {
+        (source_base, false)
+    };
+    let mapped = match base_type {
+        "string" => "str",
+        "number" => "float",
+        "boolean" => "bool",
+        _ => return None,
+    };
+    let mut python_type = if is_array {
+        format!("list[{mapped}]")
+    } else {
+        mapped.to_string()
+    };
+    let nullable = optional
+        || source_type
+            .split('|')
+            .map(str::trim)
+            .any(|part| matches!(part, "null" | "undefined"));
+    if nullable {
+        python_type.push_str(" | None");
+    }
+    Some(python_type)
+}
+
+struct PydanticDtoBackend {
+    manifest: ApiPluginManifest,
+}
+
+impl Default for PydanticDtoBackend {
+    fn default() -> Self {
+        Self {
+            manifest: ApiPluginManifest {
+                id: "universal-typescript-dto-pydantic".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::TargetBackend,
+                source: Some("typescript-interfaces".to_string()),
+                target: Some("python-pydantic".to_string()),
+                language_or_framework_versions: vec![
+                    "TypeScript primitive interface subset".to_string()
+                ],
+                capabilities: vec![
+                    "pydantic-model-generation".to_string(),
+                    "optional-primitive-properties".to_string(),
+                ],
+                license: "MIT".to_string(),
+                trust: PluginTrust::BuiltIn,
+                dependencies: Vec::new(),
+                toolchain_requirements: Vec::new(),
+                conformance_suite: vec![
+                    "dto-golden-output".to_string(),
+                    "unsupported-types-block".to_string(),
+                ],
+            },
+        }
+    }
+}
+
+impl Plugin for PydanticDtoBackend {
+    fn manifest(&self) -> &ApiPluginManifest {
+        &self.manifest
+    }
+}
+
+impl TargetBackend<[TypeScriptDto]> for PydanticDtoBackend {
+    fn generate(&self, dtos: &[TypeScriptDto]) -> Result<Vec<GeneratedFile>, PluginError> {
+        if dtos.is_empty() {
+            return Err(PluginError::Unsupported(
+                "no DTO declarations were provided".to_string(),
+            ));
+        }
+        let mut model_lines = vec!["from pydantic import BaseModel".to_string()];
+        for dto in dtos {
+            if let Some(unsupported) = &dto.unsupported {
+                return Err(PluginError::Unsupported(unsupported.clone()));
+            }
+            model_lines.push(String::new());
+            model_lines.push(format!("class {}(BaseModel):", dto.name));
+            if dto.properties.is_empty() {
+                model_lines.push("    pass".to_string());
+            } else {
+                for property in &dto.properties {
+                    if let Some(unsupported) = &property.unsupported {
+                        return Err(PluginError::Unsupported(unsupported.clone()));
+                    }
+                    let python_type = pydantic_type(&property.source_type, property.optional)
+                        .ok_or_else(|| {
+                            PluginError::Unsupported(format!(
+                                "no Pydantic type mapping for {}.{}",
+                                dto.name, property.name
+                            ))
+                        })?;
+                    model_lines.push(
+                        format!("    {}: {} ", property.name, python_type)
+                            .trim_end()
+                            .to_string(),
+                    );
+                    let index = model_lines.len() - 1;
+                    if property.optional {
+                        model_lines[index].push_str(" = None");
+                    }
+                }
+            }
+        }
+        let files = vec![GeneratedFile {
+            relative_path: "backend/models.py".to_string(),
+            contents: format!("{}\n", model_lines.join("\n")),
+        }];
+        validate_generated_files(&files)?;
+        Ok(files)
+    }
+}
+
+struct RustDtoBackend {
+    manifest: ApiPluginManifest,
+}
+
+impl Default for RustDtoBackend {
+    fn default() -> Self {
+        Self {
+            manifest: ApiPluginManifest {
+                id: "universal-typescript-dto-rust".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::TargetBackend,
+                source: Some("typescript-interfaces".to_string()),
+                target: Some("rust-struct".to_string()),
+                language_or_framework_versions: vec![
+                    "TypeScript primitive interface subset".to_string()
+                ],
+                capabilities: vec![
+                    "rust-struct-generation".to_string(),
+                    "optional-primitive-properties".to_string(),
+                ],
+                license: "MIT".to_string(),
+                trust: PluginTrust::BuiltIn,
+                dependencies: Vec::new(),
+                toolchain_requirements: vec!["rustc".to_string()],
+                conformance_suite: vec![
+                    "dto-golden-output".to_string(),
+                    "unsupported-types-block".to_string(),
+                ],
+            },
+        }
+    }
+}
+
+impl Plugin for RustDtoBackend {
+    fn manifest(&self) -> &ApiPluginManifest {
+        &self.manifest
+    }
+}
+
+impl TargetBackend<[TypeScriptDto]> for RustDtoBackend {
+    fn generate(&self, dtos: &[TypeScriptDto]) -> Result<Vec<GeneratedFile>, PluginError> {
+        if dtos.is_empty() {
+            return Err(PluginError::Unsupported(
+                "no DTO declarations were provided".to_string(),
+            ));
+        }
+        let mut lines = Vec::new();
+        for dto in dtos {
+            if let Some(unsupported) = &dto.unsupported {
+                return Err(PluginError::Unsupported(unsupported.clone()));
+            }
+            let struct_name = rust_identifier(&dto.name)?;
+            lines.push("#[derive(Debug, Clone, PartialEq)]".to_string());
+            lines.push(format!("pub struct {struct_name} {{"));
+            for property in &dto.properties {
+                if let Some(unsupported) = &property.unsupported {
+                    return Err(PluginError::Unsupported(unsupported.clone()));
+                }
+                let field_name = rust_identifier(&property.name)?;
+                let field_type = rust_type(property)?;
+                lines.push(format!("    pub {field_name}: {field_type},"));
+            }
+            lines.push("}".to_string());
+            lines.push(String::new());
+        }
+        let files = vec![GeneratedFile {
+            relative_path: "backend/models.rs".to_string(),
+            contents: lines.join("\n"),
+        }];
+        validate_generated_files(&files)?;
+        Ok(files)
+    }
+}
+
+pub struct TypeScriptDtoFrontend {
+    manifest: ApiPluginManifest,
+}
+
+struct ScaffoldRequest {
+    project_name: String,
+}
+
+struct ReactScaffoldBackend {
+    manifest: ApiPluginManifest,
+}
+
+impl Default for ReactScaffoldBackend {
+    fn default() -> Self {
+        Self {
+            manifest: ApiPluginManifest {
+                id: "universal-react-typescript-scaffold".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::TargetBackend,
+                source: None,
+                target: Some("react-typescript".to_string()),
+                language_or_framework_versions: vec![
+                    "React 19".to_string(),
+                    "TypeScript 5.7".to_string(),
+                ],
+                capabilities: vec!["deterministic-react-scaffold".to_string()],
+                license: "MIT".to_string(),
+                trust: PluginTrust::BuiltIn,
+                dependencies: Vec::new(),
+                toolchain_requirements: Vec::new(),
+                conformance_suite: vec!["react-scaffold-golden-output".to_string()],
+            },
+        }
+    }
+}
+
+impl Plugin for ReactScaffoldBackend {
+    fn manifest(&self) -> &ApiPluginManifest {
+        &self.manifest
+    }
+}
+
+impl TargetBackend<ScaffoldRequest> for ReactScaffoldBackend {
+    fn generate(&self, request: &ScaffoldRequest) -> Result<Vec<GeneratedFile>, PluginError> {
+        let package_json = serde_json::to_string_pretty(&serde_json::json!({
+            "name": format!("{}-frontend", project_slug(&request.project_name)),
+            "private": true,
+            "scripts": { "build": "tsc --noEmit" },
+            "dependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" },
+            "devDependencies": {
+                "typescript": "^5.7.0",
+                "@types/react": "^19.0.0",
+                "@types/react-dom": "^19.0.0"
+            }
+        }))
+        .map_err(|error| PluginError::Failed(error.to_string()))?;
+        Ok(vec![
+            GeneratedFile {
+                relative_path: "frontend/package.json".to_string(),
+                contents: package_json,
+            },
+            GeneratedFile {
+                relative_path: "frontend/tsconfig.json".to_string(),
+                contents: "{\n  \"compilerOptions\": { \"target\": \"ES2022\", \"jsx\": \"react-jsx\", \"strict\": true, \"noEmit\": true },\n  \"include\": [\"src\"]\n}\n".to_string(),
+            },
+            GeneratedFile {
+                relative_path: "frontend/src/main.tsx".to_string(),
+                contents: "import React from 'react';\n\nexport function App() {\n  return <main><h1>Hello from UNIVERSAL</h1></main>;\n}\n\nexport default App;\n".to_string(),
+            },
+        ])
+    }
+}
+
+struct FastApiScaffoldBackend {
+    manifest: ApiPluginManifest,
+}
+
+impl Default for FastApiScaffoldBackend {
+    fn default() -> Self {
+        Self {
+            manifest: ApiPluginManifest {
+                id: "universal-python-fastapi-scaffold".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::TargetBackend,
+                source: None,
+                target: Some("python-fastapi".to_string()),
+                language_or_framework_versions: vec![
+                    "Python 3.11+".to_string(),
+                    "FastAPI 0.115+".to_string(),
+                ],
+                capabilities: vec!["deterministic-fastapi-scaffold".to_string()],
+                license: "MIT".to_string(),
+                trust: PluginTrust::BuiltIn,
+                dependencies: Vec::new(),
+                toolchain_requirements: Vec::new(),
+                conformance_suite: vec!["fastapi-scaffold-golden-output".to_string()],
+            },
+        }
+    }
+}
+
+impl Plugin for FastApiScaffoldBackend {
+    fn manifest(&self) -> &ApiPluginManifest {
+        &self.manifest
+    }
+}
+
+impl TargetBackend<ScaffoldRequest> for FastApiScaffoldBackend {
+    fn generate(&self, request: &ScaffoldRequest) -> Result<Vec<GeneratedFile>, PluginError> {
+        let package_name = project_slug(&request.project_name);
+        let app_title = serde_json::to_string(&request.project_name)
+            .map_err(|error| PluginError::Failed(error.to_string()))?;
+        Ok(vec![
+            GeneratedFile {
+                relative_path: "backend/pyproject.toml".to_string(),
+                contents: format!(
+                    "[project]\nname = \"{package_name}-api\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"fastapi>=0.115\", \"uvicorn>=0.34\"]\n"
+                ),
+            },
+            GeneratedFile {
+                relative_path: "backend/main.py".to_string(),
+                contents: format!(
+                    "from fastapi import FastAPI\n\napp = FastAPI(title={app_title})\n\n@app.get(\"/health\")\ndef health() -> dict[str, str]:\n    return {{\"status\": \"ok\"}}\n"
+                ),
+            },
+        ])
+    }
+}
+
+impl Default for TypeScriptDtoFrontend {
+    fn default() -> Self {
+        Self {
+            manifest: ApiPluginManifest {
+                id: "universal-typescript-interface-frontend".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::LanguageFrontend,
+                source: Some("typescript-interfaces".to_string()),
+                target: None,
+                language_or_framework_versions: vec![
+                    "TypeScript exported interface subset".to_string()
+                ],
+                capabilities: vec![
+                    "parse-exported-interfaces".to_string(),
+                    "reject-syntax-errors".to_string(),
+                ],
+                license: "MIT".to_string(),
+                trust: PluginTrust::BuiltIn,
+                dependencies: Vec::new(),
+                toolchain_requirements: Vec::new(),
+                conformance_suite: vec![
+                    "typescript-interface-snapshot".to_string(),
+                    "invalid-path-rejected".to_string(),
+                    "unsupported-types-preserved-for-backend-rejection".to_string(),
+                ],
+            },
+        }
+    }
+}
+
+impl Plugin for TypeScriptDtoFrontend {
+    fn manifest(&self) -> &ApiPluginManifest {
+        &self.manifest
+    }
+}
+
+impl LanguageFrontend for TypeScriptDtoFrontend {
+    type Ir = Vec<TypeScriptDto>;
+
+    fn parse(&self, project: &ProjectSnapshot) -> Result<Self::Ir, PluginError> {
+        validate_manifest(self.manifest())?;
+        validate_project_snapshot(project)?;
+        let mut sources = Vec::new();
+        for file in &project.files {
+            if Path::new(&file.path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| matches!(extension, "ts" | "tsx"))
+            {
+                sources.push((file.path.clone(), file.contents.as_bytes().to_vec()));
+            }
+        }
+        if sources.is_empty() {
+            return Err(PluginError::Unsupported(
+                "project snapshot contains no TypeScript or TSX source files".to_string(),
+            ));
+        }
+        let dtos = extract_typescript_dtos_from_sources(&sources)
+            .map_err(|error| PluginError::Failed(error.to_string()))?;
+        if dtos.is_empty() {
+            return Err(PluginError::Unsupported(
+                "no supported exported interface declarations were found".to_string(),
+            ));
+        }
+        Ok(dtos)
+    }
+}
+
+fn generate_with_backend<I: ?Sized>(
+    backend: &impl TargetBackend<I>,
+    ir: &I,
+) -> Result<Vec<GeneratedFile>, PluginError> {
+    validate_manifest(backend.manifest())?;
+    let files = backend.generate(ir)?;
+    validate_generated_files(&files)?;
+    Ok(files)
+}
+
+fn rust_identifier(identifier: &str) -> Result<String, PluginError> {
+    if matches!(identifier, "_" | "self" | "Self" | "super" | "crate") {
+        return Err(PluginError::Unsupported(format!(
+            "`{identifier}` cannot be emitted as a Rust identifier"
+        )));
+    }
+    const KEYWORDS: &[&str] = &[
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do",
+        "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in",
+        "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
+        "return", "static", "struct", "trait", "true", "try", "type", "typeof", "union", "unsafe",
+        "unsized", "use", "virtual", "where", "while", "yield",
+    ];
+    if KEYWORDS.contains(&identifier) {
+        Ok(format!("r#{identifier}"))
+    } else {
+        Ok(identifier.to_string())
+    }
+}
+
+fn rust_type(property: &universal_core::TypeScriptDtoProperty) -> Result<String, PluginError> {
+    let supported = property
+        .source_type
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !matches!(*part, "null" | "undefined"))
+        .collect::<Vec<_>>();
+    if supported.len() != 1 {
+        return Err(PluginError::Unsupported(format!(
+            "unsupported TypeScript type `{}`",
+            property.source_type
+        )));
+    }
+    let source_type = supported[0];
+    let (base_type, is_array) = if let Some(element) = source_type.strip_suffix("[]") {
+        (element.trim(), true)
+    } else if source_type.starts_with("Array<") && source_type.ends_with('>') {
+        (&source_type[6..source_type.len() - 1], true)
+    } else {
+        (source_type, false)
+    };
+    let rust_base = match base_type.trim() {
+        "string" => "String",
+        "number" => "f64",
+        "boolean" => "bool",
+        _ => {
+            return Err(PluginError::Unsupported(format!(
+                "unsupported TypeScript type `{}`",
+                property.source_type
+            )));
+        }
+    };
+    let mut rust_type = if is_array {
+        format!("Vec<{rust_base}>")
+    } else {
+        rust_base.to_string()
+    };
+    let nullable = property
+        .source_type
+        .split('|')
+        .map(str::trim)
+        .any(|part| matches!(part, "null" | "undefined"));
+    if property.optional || nullable {
+        rust_type = format!("Option<{rust_type}>");
+    }
+    Ok(rust_type)
+}
+
+fn validate_unique_dto_members(dtos: &[TypeScriptDto]) -> Result<(), ApplicationError> {
+    let mut declarations = BTreeSet::new();
+    for dto in dtos {
+        if !declarations.insert(dto.name.as_str()) {
+            return Err(ApplicationError::Unsupported(format!(
+                "duplicate exported interface name `{}` cannot be emitted as one DTO set",
+                dto.name
+            )));
+        }
+        let mut properties = BTreeSet::new();
+        for property in &dto.properties {
+            if !properties.insert(property.name.as_str()) {
+                return Err(ApplicationError::Unsupported(format!(
+                    "duplicate property `{}` in interface `{}` cannot be emitted",
+                    property.name, dto.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct StagingDirectory {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagingDirectory {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            published: false,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn mark_published(&mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Err(error) = fs::remove_dir_all(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "failed to clean staging directory {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ApplicationError {
+    Project(universal_project::ProjectError),
+    Spec(universal_config::SpecError),
+    Io(std::io::Error),
+    Unsupported(String),
+    UnsafeOutput(String),
+    Cancelled,
+    SourceChanged,
+}
+
+impl std::fmt::Display for ApplicationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Project(error) => write!(formatter, "{error}"),
+            Self::Spec(error) => write!(formatter, "{error}"),
+            Self::Io(error) => write!(formatter, "I/O error: {error}"),
+            Self::Unsupported(message) => write!(formatter, "unsupported operation: {message}"),
+            Self::UnsafeOutput(message) => write!(formatter, "unsafe output path: {message}"),
+            Self::Cancelled => formatter.write_str("operation cancelled before publish"),
+            Self::SourceChanged => {
+                formatter.write_str("source changed during conversion; retry with a stable source")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApplicationError {}
+
+impl From<universal_project::ProjectError> for ApplicationError {
+    fn from(error: universal_project::ProjectError) -> Self {
+        Self::Project(error)
+    }
+}
+
+impl From<universal_config::SpecError> for ApplicationError {
+    fn from(error: universal_config::SpecError) -> Self {
+        Self::Spec(error)
+    }
+}
+
+impl From<std::io::Error> for ApplicationError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub struct UniversalApplication;
+
+impl UniversalApplication {
+    pub fn list_plugins(&self) -> Vec<PluginManifest> {
+        vec![
+            PluginManifest {
+                id: "universal-react-typescript-scaffold".to_string(),
+                kind: "generator".to_string(),
+                source: None,
+                target: Some("react-typescript".to_string()),
+                status: "implemented".to_string(),
+                license: "project-license-MIT".to_string(),
+                conformance_status: "scaffold-golden-tests".to_string(),
+            },
+            PluginManifest {
+                id: "universal-python-fastapi-scaffold".to_string(),
+                kind: "generator".to_string(),
+                source: None,
+                target: Some("python-fastapi".to_string()),
+                status: "implemented".to_string(),
+                license: "project-license-MIT".to_string(),
+                conformance_status: "scaffold-golden-tests".to_string(),
+            },
+            PluginManifest {
+                id: "universal-typescript-interface-frontend".to_string(),
+                kind: "frontend".to_string(),
+                source: Some("typescript-interfaces".to_string()),
+                target: None,
+                status: "partial-implemented".to_string(),
+                license: "project-license-MIT".to_string(),
+                conformance_status: "snapshot-path-and-syntax-tests".to_string(),
+            },
+            PluginManifest {
+                id: "universal-typescript-dto-pydantic".to_string(),
+                kind: "lowerer".to_string(),
+                source: Some("typescript-interfaces".to_string()),
+                target: Some("python-pydantic".to_string()),
+                status: "partial-implemented".to_string(),
+                license: "project-license-MIT".to_string(),
+                conformance_status: "dto-golden-and-unsupported-block-tests".to_string(),
+            },
+            PluginManifest {
+                id: "universal-typescript-dto-rust".to_string(),
+                kind: "lowerer".to_string(),
+                source: Some("typescript-interfaces".to_string()),
+                target: Some("rust-struct".to_string()),
+                status: "partial-implemented".to_string(),
+                license: "project-license-MIT".to_string(),
+                conformance_status: "dto-golden-and-rustc-compile-tests".to_string(),
+            },
+        ]
+    }
+
+    pub fn parse_typescript_syntax(
+        &self,
+        path: &Path,
+    ) -> Result<Envelope<SyntaxParseReport>, ApplicationError> {
+        let report = parse_typescript_syntax(path)?;
+        Ok(Envelope::success("parsed-syntax-only", report))
+    }
+
+    pub fn convert_typescript_dtos(
+        &self,
+        source: &Path,
+        project_name: &str,
+        destination: &Path,
+        target: DtoTarget,
+    ) -> Result<Envelope<DtoConversionResult>, ApplicationError> {
+        self.convert_typescript_dtos_for_targets(
+            source,
+            DtoConversionRequest {
+                project_name,
+                destination,
+                targets: &[("backend".to_string(), target)],
+                expected_source_fingerprint: None,
+            },
+            &|| false,
+            &|| {},
+        )
+    }
+
+    pub fn convert_typescript_dtos_for_spec(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+    ) -> Result<Envelope<DtoConversionResult>, ApplicationError> {
+        self.convert_typescript_dtos_for_spec_cancellable(
+            source,
+            spec,
+            destination,
+            || false,
+            || {},
+        )
+    }
+
+    pub fn convert_typescript_dtos_for_spec_cancellable(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        is_cancelled: impl Fn() -> bool,
+        before_publish: impl Fn(),
+    ) -> Result<Envelope<DtoConversionResult>, ApplicationError> {
+        self.convert_typescript_dtos_for_spec_inner(
+            source,
+            spec,
+            destination,
+            None,
+            &is_cancelled,
+            &before_publish,
+        )
+    }
+
+    pub fn convert_typescript_dtos_for_spec_cancellable_with_fingerprint(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        expected_source_fingerprint: &str,
+        is_cancelled: impl Fn() -> bool,
+        before_publish: impl Fn(),
+    ) -> Result<Envelope<DtoConversionResult>, ApplicationError> {
+        self.convert_typescript_dtos_for_spec_inner(
+            source,
+            spec,
+            destination,
+            Some(expected_source_fingerprint),
+            &is_cancelled,
+            &before_publish,
+        )
+    }
+
+    fn convert_typescript_dtos_for_spec_inner<C, P>(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        expected_source_fingerprint: Option<&str>,
+        is_cancelled: &C,
+        before_publish: &P,
+    ) -> Result<Envelope<DtoConversionResult>, ApplicationError>
+    where
+        C: Fn() -> bool,
+        P: Fn(),
+    {
+        self.validate_conversion_spec(spec)?;
+        let targets = DtoTarget::targets_from_spec(spec).ok_or_else(|| {
+            ApplicationError::Unsupported(
+                "no conversion plugin backend is available for this specification".to_string(),
+            )
+        })?;
+        self.convert_typescript_dtos_for_targets(
+            source,
+            DtoConversionRequest {
+                project_name: &spec.project_name,
+                destination,
+                targets: &targets,
+                expected_source_fingerprint,
+            },
+            is_cancelled,
+            before_publish,
+        )
+    }
+
+    fn convert_typescript_dtos_for_targets<C, P>(
+        &self,
+        source: &Path,
+        request: DtoConversionRequest<'_>,
+        is_cancelled: &C,
+        before_publish: &P,
+    ) -> Result<Envelope<DtoConversionResult>, ApplicationError>
+    where
+        C: Fn() -> bool,
+        P: Fn(),
+    {
+        let DtoConversionRequest {
+            project_name,
+            destination,
+            targets,
+            expected_source_fingerprint,
+        } = request;
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
+        if targets.is_empty()
+            || targets.len() > 2
+            || targets.first().map(|(role, _)| role.as_str()) != Some("backend")
+            || targets
+                .iter()
+                .any(|(role, _)| !matches!(role.as_str(), "backend" | "shared"))
+            || targets.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        {
+            return Err(ApplicationError::Unsupported(
+                "conversion requires a backend target and optionally one shared target".to_string(),
+            ));
+        }
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+        let source_fingerprint = file_fingerprint(source)?;
+        if expected_source_fingerprint
+            .is_some_and(|expected| expected != source_fingerprint.as_str())
+        {
+            return Err(ApplicationError::SourceChanged);
+        }
+        let (dtos, parse_cache_status) =
+            extract_typescript_dtos_cached(source, &source_fingerprint)?;
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
+        if dtos.is_empty() {
+            return Err(ApplicationError::Unsupported(
+                "no supported export interface declarations were found".to_string(),
+            ));
+        }
+        validate_unique_dto_members(&dtos)?;
+        let unsupported = dtos
+            .iter()
+            .flat_map(|dto| {
+                dto.unsupported
+                    .iter()
+                    .chain(
+                        dto.properties
+                            .iter()
+                            .filter_map(|property| property.unsupported.as_ref()),
+                    )
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            return Err(ApplicationError::Unsupported(format!(
+                "DTO conversion blocked: {}",
+                unsupported.join("; ")
+            )));
+        }
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let name = destination.file_name().ok_or_else(|| {
+            ApplicationError::UnsafeOutput("destination must name a new directory".to_string())
+        })?;
+        let destination = parent.join(name);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+            .as_nanos();
+        let staging = parent.join(format!(
+            ".universal-dto-staging-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&staging)?;
+        let mut staging_guard = StagingDirectory::new(staging);
+
+        let mut files = Vec::new();
+        let mut report_targets = Vec::new();
+        let mut generation_cache_statuses = Vec::new();
+        for (role, target) in targets {
+            if is_cancelled() {
+                return Err(ApplicationError::Cancelled);
+            }
+            let (generated_files, generation_cache_status) =
+                generate_dto_files_cached(*target, &dtos)?;
+            generation_cache_statuses.push(format!("{role}:{generation_cache_status}"));
+            let target_root = staging_guard.path().join(role);
+            fs::create_dir_all(&target_root)?;
+            for file in generated_files {
+                let relative_path = Path::new(&file.relative_path)
+                    .strip_prefix("backend")
+                    .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+                    .to_path_buf();
+                let relative_path = Path::new(role).join(relative_path);
+                let generated_path = staging_guard.path().join(&relative_path);
+                write_file(&generated_path, &file.contents)?;
+                files.push(relative_path.to_string_lossy().replace('\\', "/"));
+            }
+            if *target == DtoTarget::Pydantic {
+                let package_name = project_slug(project_name);
+                write_file(
+                    &target_root.join("pyproject.toml"),
+                    &format!(
+                        "[project]\nname = \"{package_name}-dto-api\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"fastapi>=0.115\", \"pydantic>=2.10\", \"uvicorn>=0.34\"]\n"
+                    ),
+                )?;
+                write_file(
+                    &target_root.join("main.py"),
+                    "from fastapi import FastAPI\n\napp = FastAPI(title=\"UNIVERSAL TypeScript DTO conversion\")\n\n@app.get(\"/health\")\ndef health() -> dict[str, str]:\n    return {\"status\": \"ok\"}\n",
+                )?;
+                files.extend(
+                    [
+                        Path::new(role).join("pyproject.toml"),
+                        Path::new(role).join("main.py"),
+                    ]
+                    .into_iter()
+                    .map(|path| path.to_string_lossy().replace('\\', "/")),
+                );
+            }
+            report_targets.push(serde_json::json!({
+                "role": role,
+                "target": target.target_id(),
+                "operation": target.operation_id(),
+                "plugin": target.plugin_id()
+            }));
+        }
+        let config_fingerprint = hex::encode(Sha256::digest(
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "project_name": project_name,
+                "source": "typescript-interfaces",
+                "targets": &report_targets
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        ));
+        let dto_names = dtos.iter().map(|dto| dto.name.clone()).collect::<Vec<_>>();
+        let target_ids = targets
+            .iter()
+            .map(|(_, target)| target.target_id())
+            .collect::<Vec<_>>();
+        let operation_id = if targets.len() == 1 {
+            targets[0].1.operation_id().to_string()
+        } else {
+            "typescript-interface-to-multi-target-dto".to_string()
+        };
+        let plugin_ids = targets
+            .iter()
+            .map(|(_, target)| target.plugin_id())
+            .collect::<Vec<_>>();
+        let report_target = if targets.len() == 1 {
+            match targets[0].1 {
+                DtoTarget::Pydantic => "Pydantic DTO models".to_string(),
+                DtoTarget::Rust => "Rust structs".to_string(),
+            }
+        } else {
+            targets
+                .iter()
+                .map(|(role, target)| format!("{role}: {}", target.target_id()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let generation_cache_status = generation_cache_statuses.join(",");
+        files.extend(
+            [
+                "universal.manifest.json",
+                "diagnostics.json",
+                "provenance.json",
+                "universal-report.md",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        let manifest = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "status": "converted",
+            "operation": &operation_id,
+            "plugin": plugin_ids.join(","),
+            "target": target_ids.join(","),
+            "targets": &report_targets,
+            "source_fingerprint": source_fingerprint,
+            "config_fingerprint": config_fingerprint,
+            "dto_names": dto_names,
+            "parse_cache_status": parse_cache_status,
+            "generation_cache_status": &generation_cache_status,
+            "build_status": "not-run",
+            "test_status": "not-run",
+            "unsupported_features": ["TypeScript constructs outside primitive DTO properties"],
+        });
+        write_file(
+            &staging_guard.path().join("universal.manifest.json"),
+            &serde_json::to_string_pretty(&manifest)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("diagnostics.json"),
+            &serde_json::to_string_pretty(&serde_json::json!([{
+                "code":"partial-dto-conversion",
+                "severity":"warning",
+                "stage":"lowering",
+                "message":format!("Only the supported TypeScript DTO subset was converted to {report_target}."),
+                "remediation":"Review unsupported constructs before integration."
+            }]))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("provenance.json"),
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "operation":&operation_id,
+                "plugin":plugin_ids.join(","),
+                "targets":&report_targets,
+                "source_fingerprint": source_fingerprint,
+                "config_fingerprint": config_fingerprint,
+                "dto_names": dto_names,
+                "parse_cache_status": parse_cache_status,
+                "generation_cache_status": &generation_cache_status,
+                "unsupported_features":[
+                    "functions and non-property interface members",
+                    "inheritance and generic interfaces",
+                    "readonly properties",
+                    "nested arrays and unions with multiple non-null types",
+                    "object/class types and arbitrary runtime behavior"
+                ]
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("universal-report.md"),
+            &format!(
+                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript interface to {report_target}\n- Source fingerprint: {source_fingerprint}\n- DTO extraction cache: {parse_cache_status}\n- Generated output cache: {generation_cache_status}\n- Build status: not-run\n- Test status: not-run\n\n## Supported\n\n- string, number, boolean\n- primitive arrays\n- optional properties\n- unions containing one supported primitive plus null/undefined\n"
+            ),
+        )?;
+        before_publish();
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
+        if file_fingerprint(source)? != source_fingerprint {
+            return Err(ApplicationError::SourceChanged);
+        }
+        fs::rename(staging_guard.path(), &destination)?;
+        staging_guard.mark_published();
+        let output_fingerprint = file_fingerprint(&destination)?;
+        let result = DtoConversionResult {
+            schema_version: SCHEMA_VERSION,
+            destination: destination.to_string_lossy().to_string(),
+            source_fingerprint,
+            config_fingerprint,
+            output_fingerprint,
+            target: target_ids.join(","),
+            dtos,
+            files,
+            parse_cache_status: parse_cache_status.to_string(),
+            generation_cache_status,
+            build_status: "not-run".to_string(),
+            test_status: "not-run".to_string(),
+        };
+        Ok(Envelope {
+            ok: true,
+            status: "converted".to_string(),
+            request_id: None,
+            data: result,
+            diagnostics: vec![Diagnostic {
+                code: "partial-dto-conversion".to_string(),
+                severity: Severity::Warning,
+                stage: "lowering".to_string(),
+                message: format!(
+                    "Only supported TypeScript interface declarations were converted to {report_target}."
+                ),
+                remediation: Some(
+                    "Review unsupported or approximated constructs before using generated models."
+                        .to_string(),
+                ),
+            }],
+            next_actions: vec![
+                "run explicit local validation before integration".to_string(),
+            ],
+        })
+    }
+
+    pub fn analyze(&self, path: &Path) -> Result<Envelope<ProjectAnalysis>, ApplicationError> {
+        let analysis = analyze_project(path)?;
+        Ok(Envelope::success("analyzed", analysis))
+    }
+
+    pub fn validate_spec(
+        &self,
+        text: &str,
+    ) -> Result<Envelope<ArchitectureSpec>, ApplicationError> {
+        let spec = validate_and_parse(text)?;
+        Ok(Envelope::success("valid", spec))
+    }
+
+    pub fn validate_scaffold_spec(&self, spec: &ArchitectureSpec) -> Result<(), ApplicationError> {
+        if spec.mode != "scaffold" {
+            return Err(ApplicationError::Unsupported(
+                "existing-project convert and re-architect modes are not implemented".to_string(),
+            ));
+        }
+        if spec.targets.is_empty()
+            || spec
+                .targets
+                .keys()
+                .any(|role| !matches!(role.as_str(), "frontend" | "backend"))
+        {
+            return Err(ApplicationError::Unsupported(
+                "scaffolding currently supports only frontend and backend target roles".to_string(),
+            ));
+        }
+        let has_frontend = spec.targets.get("frontend").is_some_and(|target| {
+            target.language.eq_ignore_ascii_case("typescript")
+                && target
+                    .framework
+                    .as_deref()
+                    .is_some_and(|framework| framework.eq_ignore_ascii_case("react"))
+                && target
+                    .platform
+                    .as_deref()
+                    .is_none_or(|platform| platform.eq_ignore_ascii_case("web"))
+        });
+        let has_backend = spec.targets.get("backend").is_some_and(|target| {
+            target.language.eq_ignore_ascii_case("python")
+                && target
+                    .framework
+                    .as_deref()
+                    .is_some_and(|framework| framework.eq_ignore_ascii_case("fastapi"))
+                && target
+                    .platform
+                    .as_deref()
+                    .is_none_or(|platform| platform.eq_ignore_ascii_case("server"))
+        });
+        if (spec.targets.contains_key("frontend") && !has_frontend)
+            || (spec.targets.contains_key("backend") && !has_backend)
+            || (!has_frontend && !has_backend)
+        {
+            return Err(ApplicationError::Unsupported(
+                "the requested target combination is not implemented as a scaffold".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_conversion_spec(
+        &self,
+        spec: &ArchitectureSpec,
+    ) -> Result<(), ApplicationError> {
+        if DtoTarget::targets_from_spec(spec).is_none() {
+            return Err(ApplicationError::Unsupported(
+                "supported conversion specs use a backend target and optionally one shared target, each using python + pydantic + server or rust + library"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_supported_spec(&self, spec: &ArchitectureSpec) -> Result<(), ApplicationError> {
+        if spec.mode == "scaffold" {
+            self.validate_scaffold_spec(spec)
+        } else {
+            self.validate_conversion_spec(spec)
+        }
+    }
+
+    pub fn create_plan(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+    ) -> Result<Envelope<CompilerPlan>, ApplicationError> {
+        self.validate_supported_spec(spec)?;
+        let source_fingerprint = file_fingerprint(source)?;
+        let spec_json = serde_json::to_vec(spec)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+        let spec_fingerprint = hex::encode(Sha256::digest(&spec_json));
+
+        let mut nodes = Vec::new();
+        let mut unsupported_features = Vec::new();
+        for (role, target) in &spec.targets {
+            let kind = match role.as_str() {
+                "frontend" => "frontend-scaffold",
+                "backend" if spec.mode == "convert" => "typescript-dto-lowering",
+                "shared" if spec.mode == "convert" => "typescript-dto-lowering",
+                "backend" => "backend-scaffold",
+                _ => "unsupported-target",
+            };
+            nodes.push(IrNode {
+                kind: kind.to_string(),
+                name: format!("{role}-{}", spec.project_name),
+                language: Some(target.language.clone()),
+                framework: target.framework.clone(),
+                platform: target.platform.clone(),
+                status: if spec.mode == "convert" {
+                    "partial".to_string()
+                } else {
+                    "scaffold-supported".to_string()
+                },
+            });
+        }
+        if spec.mode == "convert" {
+            unsupported_features.push(
+                "TypeScript features outside exported primitive DTO interfaces are unsupported"
+                    .to_string(),
+            );
+        } else {
+            unsupported_features
+                .push("existing-source semantic conversion is not implemented".to_string());
+            unsupported_features.push(
+                "source AST, symbol graph, semantics, and lowering are not implemented".to_string(),
+            );
+        }
+
+        let plugin_fingerprint = plan_plugin_fingerprint(spec)?;
+        let plan_id =
+            deterministic_plan_id(&source_fingerprint, &spec_fingerprint, &plugin_fingerprint);
+        let plan = CompilerPlan {
+            schema_version: SCHEMA_VERSION,
+            plan_id,
+            source_fingerprint,
+            spec_fingerprint,
+            status: "planned".to_string(),
+            mode: spec.mode.clone(),
+            ir: LayeredIr {
+                schema_version: SCHEMA_VERSION,
+                source: if spec.mode == "convert" {
+                    "typescript-dto-syntax-only; no general source semantic IR".to_string()
+                } else {
+                    "scaffold-only; no source semantic IR".to_string()
+                },
+                nodes,
+                unsupported_features,
+            },
+            operations: vec![PlanOperation {
+                kind: "create".to_string(),
+                scope: "new-output-directory".to_string(),
+                approval: "not-required-for-plan".to_string(),
+            }],
+            compatibility: if spec.mode == "convert" {
+                "partial".to_string()
+            } else {
+                "scaffold-supported".to_string()
+            },
+            diagnostics: vec![Diagnostic {
+                code: if spec.mode == "convert" {
+                    "partial-conversion".to_string()
+                } else {
+                    "scaffold-only".to_string()
+                },
+                severity: Severity::Warning,
+                stage: "planning".to_string(),
+                message: if spec.mode == "convert" {
+                    "Only exported primitive TypeScript DTO interfaces are supported.".to_string()
+                } else {
+                    "Existing source logic is not translated by scaffold mode.".to_string()
+                },
+                remediation: Some(if spec.mode == "convert" {
+                    "Review the supported TypeScript DTO subset and any reported gaps.".to_string()
+                } else {
+                    "Use a documented semantic conversion plugin before migration mode.".to_string()
+                }),
+            }],
+            cache_status: "miss".to_string(),
+        };
+        let cache_root = std::env::temp_dir()
+            .join(".universal-cache")
+            .join("v1")
+            .join(&plan.plan_id);
+        let cache_file = cache_root.join("plan.json");
+        let mut plan = plan;
+        let expected_cache_value = serde_json::to_value(&plan)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+        let (cached, invalid_cache) = match fs::read(&cache_file) {
+            Ok(bytes) => {
+                let cached = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                let valid = cached.as_ref() == Some(&expected_cache_value);
+                (valid, !valid)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
+            Err(error) => {
+                plan.cache_status = "unavailable".to_string();
+                plan.diagnostics.push(Diagnostic {
+                    code: "cache-read-failed".to_string(),
+                    severity: Severity::Warning,
+                    stage: "planning".to_string(),
+                    message: format!("Plan cache could not be read: {error}"),
+                    remediation: Some("Check temporary-directory permissions.".to_string()),
+                });
+                (false, false)
+            }
+        };
+        if cached {
+            plan.cache_status = "hit".to_string();
+        } else if plan.cache_status != "unavailable" {
+            if invalid_cache {
+                plan.diagnostics.push(Diagnostic {
+                    code: "cache-invalidated".to_string(),
+                    severity: Severity::Warning,
+                    stage: "planning".to_string(),
+                    message:
+                        "Cached plan did not match the current deterministic plan and was replaced."
+                            .to_string(),
+                    remediation: None,
+                });
+            }
+            let cache_write = (|| -> Result<(), std::io::Error> {
+                fs::create_dir_all(&cache_root)?;
+                let bytes = serde_json::to_vec_pretty(&expected_cache_value)
+                    .map_err(std::io::Error::other)?;
+                fs::write(&cache_file, bytes)
+            })();
+            match cache_write {
+                Ok(()) => plan.cache_status = "miss".to_string(),
+                Err(error) => {
+                    plan.cache_status = "unavailable".to_string();
+                    plan.diagnostics.push(Diagnostic {
+                        code: "cache-write-failed".to_string(),
+                        severity: Severity::Warning,
+                        stage: "planning".to_string(),
+                        message: format!("Plan cache could not be written: {error}"),
+                        remediation: Some("Check temporary-directory permissions.".to_string()),
+                    });
+                }
+            }
+        }
+        Ok(Envelope::success("planned", plan))
+    }
+
+    pub fn scaffold(
+        &self,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+    ) -> Result<Envelope<ScaffoldResult>, ApplicationError> {
+        self.validate_scaffold_spec(spec)?;
+
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let name = destination.file_name().ok_or_else(|| {
+            ApplicationError::UnsafeOutput("destination must name a new directory".to_string())
+        })?;
+        let destination = parent.join(name);
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+
+        let has_frontend = spec.targets.get("frontend").is_some_and(|t| {
+            t.language.eq_ignore_ascii_case("typescript")
+                && t.framework
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("react"))
+                && t.platform
+                    .as_deref()
+                    .is_none_or(|p| p.eq_ignore_ascii_case("web"))
+        });
+        let has_backend = spec.targets.get("backend").is_some_and(|t| {
+            t.language.eq_ignore_ascii_case("python")
+                && t.framework
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("fastapi"))
+                && t.platform
+                    .as_deref()
+                    .is_none_or(|p| p.eq_ignore_ascii_case("server"))
+        });
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+            .as_nanos();
+        let staging = parent.join(format!(".universal-staging-{}-{nonce}", std::process::id()));
+        fs::create_dir(&staging)?;
+        let result =
+            self.generate_scaffold(spec, &staging, &destination, has_frontend, has_backend);
+        let mut envelope = match result {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                if let Err(cleanup_error) = fs::remove_dir_all(&staging) {
+                    return Err(ApplicationError::UnsafeOutput(format!(
+                        "{error}; failed to clean staging directory: {cleanup_error}"
+                    )));
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::rename(&staging, &destination) {
+            if let Err(cleanup_error) = fs::remove_dir_all(&staging) {
+                return Err(ApplicationError::UnsafeOutput(format!(
+                    "failed to publish scaffold: {error}; failed to clean staging directory: {cleanup_error}"
+                )));
+            }
+            return Err(ApplicationError::Io(error));
+        }
+        envelope.data.destination = destination.to_string_lossy().to_string();
+        envelope.data.output_fingerprint = file_fingerprint(&destination)?;
+        Ok(envelope)
+    }
+
+    pub fn replace_scaffold(
+        &self,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        confirmation: &str,
+    ) -> Result<Envelope<ScaffoldResult>, ApplicationError> {
+        self.validate_scaffold_spec(spec)?;
+        if confirmation != "UNIVERSAL-REPLACE-CONFIRMED" {
+            return Err(ApplicationError::UnsafeOutput(
+                "destructive replacement requires the exact typed confirmation UNIVERSAL-REPLACE-CONFIRMED"
+                    .to_string(),
+            ));
+        }
+        if !destination.is_dir() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} does not exist or is not a directory",
+                destination.display()
+            )));
+        }
+        let destination = destination.canonicalize()?;
+        let parent = destination.parent().ok_or_else(|| {
+            ApplicationError::UnsafeOutput("destination has no parent".to_string())
+        })?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+            .as_nanos();
+        let candidate = parent.join(format!(
+            ".universal-replacement-{}-{nonce}",
+            std::process::id()
+        ));
+        let backup = parent.join(format!(".universal-backup-{}-{nonce}", std::process::id()));
+
+        let generated = self.scaffold(spec, &candidate)?;
+        if let Err(error) = fs::rename(&destination, &backup) {
+            let _ = fs::remove_dir_all(&candidate);
+            return Err(ApplicationError::Io(error));
+        }
+        if let Err(error) = fs::rename(&candidate, &destination) {
+            if let Err(restore_error) = fs::rename(&backup, &destination) {
+                return Err(ApplicationError::UnsafeOutput(format!(
+                    "replacement failed: {error}; backup restore failed: {restore_error}"
+                )));
+            }
+            return Err(ApplicationError::Io(error));
+        }
+
+        let mut envelope = generated;
+        envelope.data.destination = destination.to_string_lossy().to_string();
+        envelope.data.output_fingerprint = file_fingerprint(&destination)?;
+        envelope.diagnostics.push(Diagnostic {
+            code: "backup-created".to_string(),
+            severity: Severity::Info,
+            stage: "replacement".to_string(),
+            message: format!(
+                "A complete sibling backup is retained at {}.",
+                backup.display()
+            ),
+            remediation: Some(
+                "Use the restore command to recover this backup until you remove it manually."
+                    .to_string(),
+            ),
+        });
+        Ok(envelope)
+    }
+
+    pub fn list_backups(&self, parent: &Path) -> Result<Vec<PathBuf>, ApplicationError> {
+        let root = parent.canonicalize()?;
+        let mut backups = Vec::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".universal-backup-") && entry.path().is_dir() {
+                backups.push(entry.path());
+            }
+        }
+        backups.sort();
+        Ok(backups)
+    }
+
+    pub fn list_history(&self, root: &Path) -> Result<Vec<HistoryEntry>, ApplicationError> {
+        let root = root.canonicalize()?;
+        let mut pending = vec![(root.clone(), 0usize)];
+        let mut scanned_entries = 0usize;
+        let mut scanned_manifest_bytes = 0u64;
+        let mut history = Vec::new();
+        while let Some((directory, depth)) = pending.pop() {
+            for entry in fs::read_dir(&directory)? {
+                scanned_entries += 1;
+                if scanned_entries > MAX_HISTORY_SCAN_ENTRIES {
+                    return Err(universal_project::ProjectError::Scan(format!(
+                        "history scan exceeds the {MAX_HISTORY_SCAN_ENTRIES}-entry limit"
+                    ))
+                    .into());
+                }
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if file_type.is_dir() {
+                    if is_ignored_history_directory(&name) {
+                        continue;
+                    }
+                    if depth >= MAX_HISTORY_DEPTH {
+                        return Err(universal_project::ProjectError::Scan(format!(
+                            "history scan exceeds the maximum directory depth of {MAX_HISTORY_DEPTH}"
+                        ))
+                        .into());
+                    }
+                    pending.push((entry.path(), depth + 1));
+                    continue;
+                }
+                if !file_type.is_file() || name != "universal.manifest.json" {
+                    continue;
+                }
+                let manifest_path = entry.path();
+                let metadata = entry.metadata()?;
+                if metadata.len() > MAX_HISTORY_MANIFEST_BYTES {
+                    return Err(universal_project::ProjectError::Scan(format!(
+                        "history manifest exceeds the {MAX_HISTORY_MANIFEST_BYTES}-byte limit: {}",
+                        manifest_path.display()
+                    ))
+                    .into());
+                }
+                if history.len() >= MAX_HISTORY_MANIFESTS {
+                    return Err(universal_project::ProjectError::Scan(format!(
+                        "history scan exceeds the {MAX_HISTORY_MANIFESTS}-manifest limit"
+                    ))
+                    .into());
+                }
+                scanned_manifest_bytes = scanned_manifest_bytes
+                    .checked_add(metadata.len())
+                    .ok_or_else(|| {
+                        universal_project::ProjectError::Scan(
+                            "history manifest size total overflowed".to_string(),
+                        )
+                    })?;
+                if scanned_manifest_bytes > MAX_HISTORY_TOTAL_MANIFEST_BYTES {
+                    return Err(universal_project::ProjectError::Scan(format!(
+                        "history scan exceeds the {MAX_HISTORY_TOTAL_MANIFEST_BYTES}-byte manifest limit"
+                    ))
+                    .into());
+                }
+                let manifest_bytes = fs::read(&manifest_path)?;
+                let manifest = serde_json::from_slice::<serde_json::Value>(&manifest_bytes)
+                    .map_err(|error| {
+                        universal_project::ProjectError::Scan(format!(
+                            "invalid history manifest {}: {error}",
+                            manifest_path.display()
+                        ))
+                    })?;
+                let schema_version = manifest
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64);
+                let status = manifest.get("status").and_then(serde_json::Value::as_str);
+                let operation = manifest
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str);
+                if schema_version != Some(SCHEMA_VERSION as u64)
+                    || !matches!(status, Some("generated" | "converted"))
+                {
+                    return Err(universal_project::ProjectError::Scan(format!(
+                        "history manifest has an unsupported schema or missing operation/status: {}",
+                        manifest_path.display()
+                    ))
+                    .into());
+                }
+                let operation = operation
+                    .filter(|operation| !operation.is_empty())
+                    .ok_or_else(|| {
+                        universal_project::ProjectError::Scan(format!(
+                            "history manifest is missing its operation: {}",
+                            manifest_path.display()
+                        ))
+                    })?;
+                let modified = metadata.modified()?;
+                let modified_at_unix_seconds = match modified.duration_since(UNIX_EPOCH) {
+                    Ok(duration) => duration.as_secs().min(i64::MAX as u64) as i64,
+                    Err(error) => -(error.duration().as_secs().min(i64::MAX as u64) as i64),
+                };
+                let destination = manifest_path.parent().ok_or_else(|| {
+                    universal_project::ProjectError::Scan(format!(
+                        "history manifest has no parent directory: {}",
+                        manifest_path.display()
+                    ))
+                })?;
+                history.push(HistoryEntry {
+                    destination: destination.to_path_buf(),
+                    operation: operation.to_string(),
+                    project_name: manifest
+                        .get("project_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    target: manifest
+                        .get("target")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    source_fingerprint: manifest
+                        .get("source_fingerprint")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    config_fingerprint: manifest
+                        .get("config_fingerprint")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    build_status: manifest
+                        .get("build_status")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    test_status: manifest
+                        .get("test_status")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    has_report: destination.join("universal-report.md").is_file(),
+                    modified_at_unix_seconds,
+                });
+            }
+        }
+        history.sort_by(|left, right| {
+            right
+                .modified_at_unix_seconds
+                .cmp(&left.modified_at_unix_seconds)
+                .then_with(|| left.destination.cmp(&right.destination))
+        });
+        Ok(history)
+    }
+
+    pub fn restore_backup(
+        &self,
+        backup: &Path,
+        destination: &Path,
+        confirmation: &str,
+    ) -> Result<(), ApplicationError> {
+        if confirmation != "UNIVERSAL-RESTORE-CONFIRMED" {
+            return Err(ApplicationError::UnsafeOutput(
+                "destructive restore requires the exact typed confirmation UNIVERSAL-RESTORE-CONFIRMED"
+                    .to_string(),
+            ));
+        }
+        if !backup.is_dir() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "backup does not exist or is not a directory: {}",
+                backup.display()
+            )));
+        }
+        let backup = backup.canonicalize()?;
+        let name = backup
+            .file_name()
+            .ok_or_else(|| ApplicationError::UnsafeOutput("backup has no name".to_string()))?
+            .to_string_lossy();
+        if !name.starts_with(".universal-backup-") {
+            return Err(ApplicationError::UnsafeOutput(
+                "restore target is not a UNIVERSAL backup".to_string(),
+            ));
+        }
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        if backup.parent() != Some(parent.as_path()) {
+            return Err(ApplicationError::UnsafeOutput(
+                "backup must be a sibling of the restore destination".to_string(),
+            ));
+        }
+        let destination_name = destination.file_name().ok_or_else(|| {
+            ApplicationError::UnsafeOutput("destination must have a name".to_string())
+        })?;
+        let destination = parent.join(destination_name);
+        if destination.exists() {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+                .as_nanos();
+            let removed = parent.join(format!(
+                ".universal-restore-replaced-{}-{nonce}",
+                std::process::id()
+            ));
+            fs::rename(&destination, &removed)?;
+            if let Err(error) = fs::rename(&backup, &destination) {
+                let _ = fs::rename(&removed, &destination);
+                return Err(ApplicationError::Io(error));
+            }
+            let _ = fs::remove_dir_all(&removed);
+        } else if let Err(error) = fs::rename(&backup, &destination) {
+            return Err(ApplicationError::Io(error));
+        }
+        Ok(())
+    }
+
+    fn generate_scaffold(
+        &self,
+        spec: &ArchitectureSpec,
+        staging: &Path,
+        destination: &Path,
+        has_frontend: bool,
+        has_backend: bool,
+    ) -> Result<Envelope<ScaffoldResult>, ApplicationError> {
+        let mut files = Vec::new();
+        let request = ScaffoldRequest {
+            project_name: spec.project_name.clone(),
+        };
+        if has_frontend {
+            let generated = generate_with_backend(&ReactScaffoldBackend::default(), &request)
+                .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+            for file in generated {
+                let path = staging.join(&file.relative_path);
+                fs::create_dir_all(path.parent().ok_or_else(|| {
+                    ApplicationError::UnsafeOutput("generated path has no parent".to_string())
+                })?)?;
+                write_file(&path, &file.contents)?;
+                files.push(file.relative_path);
+            }
+        }
+        if has_backend {
+            let generated = generate_with_backend(&FastApiScaffoldBackend::default(), &request)
+                .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+            for file in generated {
+                let path = staging.join(&file.relative_path);
+                fs::create_dir_all(path.parent().ok_or_else(|| {
+                    ApplicationError::UnsafeOutput("generated path has no parent".to_string())
+                })?)?;
+                write_file(&path, &file.contents)?;
+                files.push(file.relative_path);
+            }
+        }
+        let readme = format!(
+            "# {}\n\nGenerated by UNIVERSAL as a deterministic scaffold.\n\nThis scaffold does not contain or translate any existing business logic.\n",
+            spec.project_name
+        );
+        write_file(&staging.join("README.md"), &readme)?;
+        files.push("README.md".to_string());
+
+        let spec_json = serde_json::to_vec(spec)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+        let spec_fingerprint = hex::encode(Sha256::digest(&spec_json));
+        let manifest = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "status": "generated",
+            "operation": "scaffold",
+            "project_name": spec.project_name,
+            "config_fingerprint": spec_fingerprint,
+            "source_fingerprint": null,
+            "source_identity": "not-analyzed",
+            "files": files,
+            "build_status": "not-run",
+            "test_status": "not-run",
+            "validation": "No build or test command was run.",
+            "warnings": ["Existing source logic was not translated."]
+        });
+        write_file(
+            &staging.join("universal.manifest.json"),
+            &serde_json::to_string_pretty(&manifest)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging.join("diagnostics.json"),
+            &serde_json::to_string_pretty(&serde_json::json!([{
+                "code": "scaffold-only",
+                "severity": "warning",
+                "stage": "generation",
+                "message": "Existing source logic was not translated.",
+                "remediation": "Use a documented semantic conversion plugin."
+            }]))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging.join("provenance.json"),
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "operation": "scaffold",
+                "plugin": "universal-builtin-scaffold",
+                "plugin_version": env!("CARGO_PKG_VERSION"),
+                "config_fingerprint": spec_fingerprint,
+                "source_fingerprint": null,
+                "source_mapping": [],
+                "generated_files": files,
+                "unsupported_features": [
+                    "source AST",
+                    "symbol graph",
+                    "source semantics",
+                    "source lowering"
+                ]
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        let report = format!(
+            "# UNIVERSAL Conversion Report\n\n- Operation: scaffold\n- Project: {}\n- Build status: not-run\n- Test status: not-run\n- Source translation: not performed\n\n## Unsupported\n\n- Source AST, symbol graph, semantics, and lowering are not implemented.\n",
+            spec.project_name
+        );
+        write_file(&staging.join("universal-report.md"), &report)?;
+        files.extend([
+            "universal.manifest.json".to_string(),
+            "diagnostics.json".to_string(),
+            "provenance.json".to_string(),
+            "universal-report.md".to_string(),
+        ]);
+
+        let fingerprint = file_fingerprint(staging)?;
+        Ok(Envelope {
+            ok: true,
+            status: "generated".to_string(),
+            request_id: None,
+            data: ScaffoldResult {
+                schema_version: SCHEMA_VERSION,
+                destination: destination.to_string_lossy().to_string(),
+                files,
+                output_fingerprint: fingerprint,
+                build_status: "not-validated".to_string(),
+            },
+            diagnostics: vec![Diagnostic {
+                code: "scaffold-only".to_string(),
+                severity: Severity::Warning,
+                stage: "generation".to_string(),
+                message: "This is a project scaffold; existing source logic was not translated."
+                    .to_string(),
+                remediation: None,
+            }],
+            next_actions: vec![
+                "run target toolchains explicitly to validate the generated project".to_string(),
+            ],
+        })
+    }
+}
+
+fn write_file(path: &Path, content: &str) -> Result<(), ApplicationError> {
+    fs::write(path, content)?;
+    Ok(())
+}
+
+fn is_ignored_history_directory(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | ".universal-cache"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".venv"
+            | "__pycache__"
+            | ".pytest_cache"
+    ) || name.starts_with(".universal-backup-")
+        || name.starts_with(".universal-staging-")
+        || name.starts_with(".universal-dto-staging-")
+}
+
+fn project_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut needs_separator = false;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() {
+            if needs_separator && !slug.is_empty() {
+                slug.push('-');
+            }
+            slug.push(character.to_ascii_lowercase());
+            needs_separator = false;
+        } else {
+            needs_separator = true;
+        }
+    }
+    if slug.is_empty() {
+        "universal-project".to_string()
+    } else {
+        slug
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoryEntry {
+    pub destination: PathBuf,
+    pub operation: String,
+    pub project_name: Option<String>,
+    pub target: Option<String>,
+    pub source_fingerprint: Option<String>,
+    pub config_fingerprint: Option<String>,
+    pub build_status: Option<String>,
+    pub test_status: Option<String>,
+    pub has_report: bool,
+    pub modified_at_unix_seconds: i64,
+}
+
+impl Serialize for HistoryEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("HistoryEntry", 10)?;
+        state.serialize_field("destination", &self.destination)?;
+        state.serialize_field("operation", &self.operation)?;
+        state.serialize_field("project_name", &self.project_name)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
+        state.serialize_field("config_fingerprint", &self.config_fingerprint)?;
+        state.serialize_field("build_status", &self.build_status)?;
+        state.serialize_field("test_status", &self.test_status)?;
+        state.serialize_field("has_report", &self.has_report)?;
+        state.serialize_field("modified_at_unix_seconds", &self.modified_at_unix_seconds)?;
+        state.end()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DtoConversionResult {
+    pub schema_version: u32,
+    pub destination: String,
+    pub source_fingerprint: String,
+    pub config_fingerprint: String,
+    pub output_fingerprint: String,
+    pub target: String,
+    pub dtos: Vec<TypeScriptDto>,
+    pub files: Vec<String>,
+    pub parse_cache_status: String,
+    pub generation_cache_status: String,
+    pub build_status: String,
+    pub test_status: String,
+}
+
+impl Serialize for DtoConversionResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("DtoConversionResult", 12)?;
+        state.serialize_field("schema_version", &self.schema_version)?;
+        state.serialize_field("destination", &self.destination)?;
+        state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
+        state.serialize_field("config_fingerprint", &self.config_fingerprint)?;
+        state.serialize_field("output_fingerprint", &self.output_fingerprint)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("dtos", &self.dtos)?;
+        state.serialize_field("files", &self.files)?;
+        state.serialize_field("parse_cache_status", &self.parse_cache_status)?;
+        state.serialize_field("generation_cache_status", &self.generation_cache_status)?;
+        state.serialize_field("build_status", &self.build_status)?;
+        state.serialize_field("test_status", &self.test_status)?;
+        state.end()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScaffoldResult {
+    pub schema_version: u32,
+    pub destination: String,
+    pub files: Vec<String>,
+    pub output_fingerprint: String,
+    pub build_status: String,
+}
+
+impl Serialize for ScaffoldResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ScaffoldResult", 5)?;
+        state.serialize_field("schema_version", &self.schema_version)?;
+        state.serialize_field("destination", &self.destination)?;
+        state.serialize_field("files", &self.files)?;
+        state.serialize_field("output_fingerprint", &self.output_fingerprint)?;
+        state.serialize_field("build_status", &self.build_status)?;
+        state.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use universal_core::TargetSpec;
+
+    fn temp_dir() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("universal-app-test-{nonce}"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn scaffold_spec(name: &str) -> ArchitectureSpec {
+        ArchitectureSpec {
+            schema_version: 1,
+            project_name: name.to_string(),
+            mode: "scaffold".to_string(),
+            targets: BTreeMap::from([(
+                "frontend".to_string(),
+                TargetSpec {
+                    language: "typescript".to_string(),
+                    framework: Some("react".to_string()),
+                    platform: Some("web".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        }
+    }
+
+    #[test]
+    fn scaffold_publishes_complete_output_and_escapes_generated_json() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("keep.txt"), "unchanged").unwrap();
+        let output = root.join("generated");
+        let app = UniversalApplication;
+        let result = app
+            .scaffold(&scaffold_spec("test\"project"), &output)
+            .unwrap();
+
+        assert!(output.join("frontend/package.json").is_file());
+        assert_eq!(
+            fs::read_to_string(source.join("keep.txt")).unwrap(),
+            "unchanged"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(
+            &fs::read_to_string(output.join("frontend/package.json")).unwrap()
+        )
+        .is_ok());
+        for report in [
+            "universal.manifest.json",
+            "diagnostics.json",
+            "provenance.json",
+            "universal-report.md",
+        ] {
+            assert!(output.join(report).is_file(), "{report} was not generated");
+        }
+        assert_eq!(result.data.build_status, "not-validated");
+        assert!(result.data.output_fingerprint.len() == 64);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn combined_scaffold_generates_every_selected_target() {
+        let root = temp_dir();
+        let mut spec = scaffold_spec("full-stack");
+        spec.targets.insert(
+            "backend".to_string(),
+            TargetSpec {
+                language: "python".to_string(),
+                framework: Some("fastapi".to_string()),
+                platform: Some("server".to_string()),
+            },
+        );
+        let output = root.join("combined");
+
+        let result = UniversalApplication.scaffold(&spec, &output).unwrap();
+
+        for path in [
+            "frontend/package.json",
+            "frontend/tsconfig.json",
+            "frontend/src/main.tsx",
+            "backend/pyproject.toml",
+            "backend/main.py",
+            "README.md",
+        ] {
+            assert!(
+                output.join(path).is_file(),
+                "missing selected output {path}"
+            );
+            assert!(result.data.files.iter().any(|file| file == path));
+        }
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("universal.manifest.json")).unwrap())
+                .unwrap();
+        for file in manifest["files"].as_array().unwrap() {
+            let file = file.as_str().unwrap();
+            assert!(
+                output.join(file).is_file(),
+                "manifest output missing: {file}"
+            );
+        }
+        assert!(result.data.files.len() > manifest["files"].as_array().unwrap().len());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_reads_persistent_manifests_and_skips_build_outputs() {
+        let root = temp_dir();
+        let output = root.join("generated");
+        UniversalApplication
+            .scaffold(&scaffold_spec("history-sample"), &output)
+            .unwrap();
+        let ignored = root.join("target").join("example");
+        fs::create_dir_all(&ignored).unwrap();
+        fs::write(
+            ignored.join("universal.manifest.json"),
+            r#"{"schema_version":1,"status":"generated","operation":"ignored"}"#,
+        )
+        .unwrap();
+
+        let history = UniversalApplication.list_history(&root).unwrap();
+
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].destination, output.canonicalize().unwrap());
+        assert_eq!(history[0].operation, "scaffold");
+        assert_eq!(history[0].project_name.as_deref(), Some("history-sample"));
+        assert_eq!(history[0].build_status.as_deref(), Some("not-run"));
+        assert!(history[0].has_report);
+        assert!(history[0].modified_at_unix_seconds > 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_reports_malformed_manifests_instead_of_skipping_them() {
+        let root = temp_dir();
+        let report_dir = root.join("broken");
+        fs::create_dir_all(&report_dir).unwrap();
+        fs::write(report_dir.join("universal.manifest.json"), "{not-json").unwrap();
+
+        let result = UniversalApplication.list_history(&root);
+
+        assert!(matches!(
+            result,
+            Err(ApplicationError::Project(
+                universal_project::ProjectError::Scan(_)
+            ))
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_includes_dto_conversion_target_and_fingerprints() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { name: string; }",
+        )
+        .unwrap();
+        let output = root.join("converted");
+        UniversalApplication
+            .convert_typescript_dtos(&source, "history-sample", &output, DtoTarget::Rust)
+            .unwrap();
+
+        let history = UniversalApplication.list_history(&root).unwrap();
+
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].operation, "typescript-interface-to-rust-struct");
+        assert_eq!(history[0].target.as_deref(), Some("rust-struct"));
+        assert_eq!(history[0].build_status.as_deref(), Some("not-run"));
+        assert_eq!(history[0].source_fingerprint.as_deref().unwrap().len(), 64);
+        assert_eq!(history[0].config_fingerprint.as_deref().unwrap().len(), 64);
+        assert!(history[0].has_report);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scaffold_never_overwrites_existing_destination() {
+        let root = temp_dir();
+        let output = root.join("existing");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("keep.txt"), "keep").unwrap();
+        let error = UniversalApplication
+            .scaffold(&scaffold_spec("sample"), &output)
+            .unwrap_err();
+
+        assert!(matches!(error, ApplicationError::UnsafeOutput(_)));
+        assert_eq!(fs::read_to_string(output.join("keep.txt")).unwrap(), "keep");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creates_stable_scaffold_ir_plan() {
+        let root = temp_dir();
+        fs::write(root.join("sample.rs"), "fn main() {}").unwrap();
+        let spec = scaffold_spec("sample");
+        let app = UniversalApplication;
+
+        let first = app.create_plan(&root, &spec).unwrap();
+        let second = app.create_plan(&root, &spec).unwrap();
+
+        assert_eq!(first.data.plan_id, second.data.plan_id);
+        assert_eq!(second.data.cache_status, "hit");
+        let cache_root = std::env::temp_dir()
+            .join(".universal-cache")
+            .join("v1")
+            .join(&first.data.plan_id);
+        fs::write(cache_root.join("plan.json"), "{}").unwrap();
+        let refreshed = app.create_plan(&root, &spec).unwrap();
+        assert_eq!(refreshed.data.cache_status, "miss");
+        assert!(refreshed
+            .data
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "cache-invalidated"));
+        assert_eq!(first.data.ir.nodes.len(), 1);
+        assert_eq!(first.data.ir.nodes[0].kind, "frontend-scaffold");
+        assert_eq!(first.data.compatibility, "scaffold-supported");
+        assert!(first
+            .data
+            .ir
+            .unsupported_features
+            .iter()
+            .any(|feature| feature.contains("symbol graph")));
+
+        fs::write(
+            root.join("sample.rs"),
+            "fn main() { println!(\"changed\"); }",
+        )
+        .unwrap();
+        let changed = app.create_plan(&root, &spec).unwrap();
+        assert_ne!(changed.data.plan_id, first.data.plan_id);
+        assert_eq!(changed.data.cache_status, "miss");
+        let changed_cache_root = std::env::temp_dir()
+            .join(".universal-cache")
+            .join("v1")
+            .join(&changed.data.plan_id);
+
+        fs::remove_dir_all(cache_root).unwrap();
+        fs::remove_dir_all(changed_cache_root).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plan_cache_key_changes_when_plugin_manifest_changes() {
+        let manifest = ReactScaffoldBackend::default().manifest;
+        let original_fingerprint =
+            fingerprint_plugin_manifests(std::slice::from_ref(&manifest)).unwrap();
+        let original_id = deterministic_plan_id("source", "spec", &original_fingerprint);
+        let mut changed_manifest = manifest;
+        changed_manifest.version.push_str("-changed");
+        let changed_fingerprint = fingerprint_plugin_manifests(&[changed_manifest]).unwrap();
+        let changed_id = deterministic_plan_id("source", "spec", &changed_fingerprint);
+
+        assert_ne!(original_fingerprint, changed_fingerprint);
+        assert_ne!(original_id, changed_id);
+        assert_eq!(
+            original_id,
+            deterministic_plan_id("source", "spec", &original_fingerprint)
+        );
+    }
+
+    #[test]
+    fn creates_partial_conversion_plan_for_supported_dto_pair() {
+        let root = temp_dir();
+        fs::write(
+            root.join("models.ts"),
+            "export interface User { id: string; }",
+        )
+        .unwrap();
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "dto".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "python".to_string(),
+                    framework: Some("pydantic".to_string()),
+                    platform: Some("server".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+
+        let plan = UniversalApplication.create_plan(&root, &spec).unwrap();
+
+        assert_eq!(plan.data.mode, "convert");
+        assert_eq!(plan.data.compatibility, "partial");
+        assert_eq!(plan.data.ir.nodes[0].kind, "typescript-dto-lowering");
+        assert_eq!(plan.data.ir.nodes[0].status, "partial");
+        assert!(plan.data.ir.source.contains("typescript-dto-syntax-only"));
+        assert!(plan.data.ir.unsupported_features[0].contains("outside exported"));
+        assert!(plan
+            .data
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "partial-conversion"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn accepts_and_plans_rust_dto_conversion_specs() {
+        let root = temp_dir();
+        fs::write(
+            root.join("models.ts"),
+            "export interface User { id: string; }",
+        )
+        .unwrap();
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "rust-dto".to_string(),
+            mode: "convert".to_string(),
+            targets: std::collections::BTreeMap::from([(
+                "backend".to_string(),
+                universal_core::TargetSpec {
+                    language: "rust".to_string(),
+                    framework: None,
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let app = UniversalApplication;
+
+        assert_eq!(DtoTarget::from_spec(&spec), Some(DtoTarget::Rust));
+        app.validate_conversion_spec(&spec).unwrap();
+        let plan = app.create_plan(&root, &spec).unwrap();
+        assert_eq!(plan.data.compatibility, "partial");
+        assert_eq!(plan.data.ir.nodes[0].language.as_deref(), Some("rust"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_requires_confirmation_and_can_restore_backup() {
+        let root = temp_dir();
+        let destination = root.join("existing");
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep.txt"), "original").unwrap();
+        let app = UniversalApplication;
+        let spec = scaffold_spec("replacement");
+
+        let error = app
+            .replace_scaffold(&spec, &destination, "wrong")
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::UnsafeOutput(_)));
+        assert_eq!(
+            fs::read_to_string(destination.join("keep.txt")).unwrap(),
+            "original"
+        );
+
+        app.replace_scaffold(&spec, &destination, "UNIVERSAL-REPLACE-CONFIRMED")
+            .unwrap();
+        assert!(destination.join("frontend/package.json").is_file());
+        let backups = app.list_backups(&root).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(destination.join("keep.txt")).ok(), None);
+
+        app.restore_backup(&backups[0], &destination, "UNIVERSAL-RESTORE-CONFIRMED")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join("keep.txt")).unwrap(),
+            "original"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn typescript_frontend_parses_snapshots_for_existing_dto_backends() {
+        let frontend = TypeScriptDtoFrontend::default();
+        validate_manifest(frontend.manifest()).unwrap();
+        assert!(UniversalApplication
+            .list_plugins()
+            .iter()
+            .any(|plugin| plugin.id == frontend.manifest.id));
+        let snapshot = ProjectSnapshot {
+            files: vec![
+                universal_plugin_api::SourceFile {
+                    path: "src/models.ts".to_string(),
+                    contents: "export interface User { name: string; active?: boolean; }"
+                        .to_string(),
+                },
+                universal_plugin_api::SourceFile {
+                    path: "README.md".to_string(),
+                    contents: "not TypeScript".to_string(),
+                },
+            ],
+        };
+
+        let dtos = frontend.parse(&snapshot).unwrap();
+        assert_eq!(dtos.len(), 1);
+        assert_eq!(dtos[0].name, "User");
+        assert_eq!(dtos[0].properties.len(), 2);
+        let generated = generate_with_backend(&PydanticDtoBackend::default(), &dtos).unwrap();
+        assert!(generated[0].contents.contains("class User(BaseModel):"));
+        assert!(generated[0].contents.contains("active: bool | None = None"));
+    }
+
+    #[test]
+    fn typescript_frontend_rejects_unsafe_paths_and_syntax_errors() {
+        let frontend = TypeScriptDtoFrontend::default();
+        for path in ["../models.ts", "C:\\models.ts"] {
+            let result = frontend.parse(&ProjectSnapshot {
+                files: vec![universal_plugin_api::SourceFile {
+                    path: path.to_string(),
+                    contents: "export interface User {}".to_string(),
+                }],
+            });
+            assert!(
+                matches!(result, Err(PluginError::InvalidInput(_))),
+                "{path}"
+            );
+        }
+
+        let duplicate = frontend.parse(&ProjectSnapshot {
+            files: vec![
+                universal_plugin_api::SourceFile {
+                    path: "models.ts".to_string(),
+                    contents: "export interface User {}".to_string(),
+                },
+                universal_plugin_api::SourceFile {
+                    path: "MODELS.ts".to_string(),
+                    contents: "export interface Account {}".to_string(),
+                },
+            ],
+        });
+        assert!(matches!(duplicate, Err(PluginError::InvalidInput(_))));
+
+        let result = frontend.parse(&ProjectSnapshot {
+            files: vec![universal_plugin_api::SourceFile {
+                path: "models.ts".to_string(),
+                contents: "export interface User { name: string".to_string(),
+            }],
+        });
+        assert!(matches!(result, Err(PluginError::Failed(_))));
+    }
+
+    #[test]
+    fn typescript_frontend_preserves_unsupported_types_for_backend_rejection() {
+        let frontend = TypeScriptDtoFrontend::default();
+        let dtos = frontend
+            .parse(&ProjectSnapshot {
+                files: vec![universal_plugin_api::SourceFile {
+                    path: "models.ts".to_string(),
+                    contents: "export interface User { metadata: Record<string, string>; }"
+                        .to_string(),
+                }],
+            })
+            .unwrap();
+
+        assert!(matches!(
+            generate_with_backend(&PydanticDtoBackend::default(), &dtos),
+            Err(PluginError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn converts_supported_typescript_interfaces_to_pydantic_dtos() {
+        let root = temp_dir();
+        fs::write(
+            root.join("models.ts"),
+            r#"export interface User {
+  id: number;
+  name: string;
+  active?: boolean;
+  tags: string[];
+  required_nullable: string | null;
+}"#,
+        )
+        .unwrap();
+        let output = root.join("converted");
+        let source_fingerprint = file_fingerprint(&root).unwrap();
+
+        let result = UniversalApplication
+            .convert_typescript_dtos(&root, "dto-app", &output, DtoTarget::Pydantic)
+            .unwrap();
+
+        assert_eq!(result.data.dtos.len(), 1);
+        assert_eq!(result.data.target, "python-pydantic");
+        assert!(output.join("backend/models.py").is_file());
+        let models = fs::read_to_string(output.join("backend/models.py")).unwrap();
+        assert!(models.contains("class User(BaseModel):"));
+        assert!(models.contains("id: float"));
+        assert!(models.contains("active: bool | None = None"));
+        assert!(models.contains("tags: list[str]"));
+        assert!(models.contains("required_nullable: str | None\n"));
+        assert!(!models.contains("required_nullable: str | None = None"));
+        assert_eq!(result.data.build_status, "not-run");
+        assert_eq!(result.data.source_fingerprint.len(), 64);
+        assert_eq!(result.data.config_fingerprint.len(), 64);
+        assert_eq!(result.data.output_fingerprint.len(), 64);
+        assert_eq!(result.data.source_fingerprint, source_fingerprint);
+        for report in [
+            "universal.manifest.json",
+            "diagnostics.json",
+            "provenance.json",
+            "universal-report.md",
+        ] {
+            assert!(output.join(report).is_file());
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn converts_supported_typescript_interfaces_to_compilable_rust_structs() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { type: string; true: boolean; false: boolean; score?: number; flags: boolean[]; age: number | null; }",
+        )
+        .unwrap();
+        let output = root.join("rust-output");
+
+        let result = UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &output, DtoTarget::Rust)
+            .unwrap();
+
+        assert_eq!(result.data.target, "rust-struct");
+        assert!(output.join("backend/models.rs").is_file());
+        assert!(!output.join("backend/pyproject.toml").exists());
+        let generated = fs::read_to_string(output.join("backend/models.rs")).unwrap();
+        assert!(generated.contains("pub struct User"));
+        assert!(generated.contains("pub r#type: String"));
+        assert!(generated.contains("pub r#true: bool"));
+        assert!(generated.contains("pub r#false: bool"));
+        assert!(generated.contains("pub score: Option<f64>"));
+        assert!(generated.contains("pub flags: Vec<bool>"));
+        assert!(generated.contains("pub age: Option<f64>"));
+
+        let compile = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--crate-type=lib")
+            .arg("--emit=metadata")
+            .arg("--crate-name=dto_models")
+            .arg("--out-dir")
+            .arg(&root)
+            .arg(output.join("backend/models.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn converts_one_typescript_snapshot_to_multiple_targets_in_one_report() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { id: string; }",
+        )
+        .unwrap();
+        let output = root.join("multi-output");
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "multi-dto".to_string(),
+            mode: "convert".to_string(),
+            targets: std::collections::BTreeMap::from([
+                (
+                    "backend".to_string(),
+                    universal_core::TargetSpec {
+                        language: "python".to_string(),
+                        framework: Some("pydantic".to_string()),
+                        platform: Some("server".to_string()),
+                    },
+                ),
+                (
+                    "shared".to_string(),
+                    universal_core::TargetSpec {
+                        language: "rust".to_string(),
+                        framework: None,
+                        platform: Some("library".to_string()),
+                    },
+                ),
+            ]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let app = UniversalApplication;
+        app.validate_conversion_spec(&spec).unwrap();
+        let plan = app.create_plan(&source, &spec).unwrap();
+        assert_eq!(plan.data.ir.nodes.len(), 2);
+        assert!(plan
+            .data
+            .ir
+            .nodes
+            .iter()
+            .all(|node| node.kind == "typescript-dto-lowering"));
+        let plan_cache = std::env::temp_dir()
+            .join(".universal-cache")
+            .join("v1")
+            .join(&plan.data.plan_id);
+
+        let result = app
+            .convert_typescript_dtos_for_spec(&source, &spec, &output)
+            .unwrap();
+
+        assert_eq!(result.data.target, "python-pydantic,rust-struct");
+        assert!(output.join("backend/models.py").is_file());
+        assert!(output.join("shared/models.rs").is_file());
+        assert!(output.join("backend/pyproject.toml").is_file());
+        assert!(result.data.files.contains(&"shared/models.rs".to_string()));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("universal.manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["status"], "converted");
+        assert_eq!(manifest["targets"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            manifest["source_fingerprint"],
+            result.data.source_fingerprint
+        );
+
+        fs::remove_dir_all(plan_cache).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reuses_cached_dto_extraction_only_for_unchanged_sources() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let source_file = source.join("models.ts");
+        fs::write(
+            &source_file,
+            "export interface CachedUser { cache_key: string; }",
+        )
+        .unwrap();
+        let app = UniversalApplication;
+
+        let first = app
+            .convert_typescript_dtos(&source, "cache-dto", &root.join("first"), DtoTarget::Rust)
+            .unwrap();
+        let second = app
+            .convert_typescript_dtos(&source, "cache-dto", &root.join("second"), DtoTarget::Rust)
+            .unwrap();
+        assert_eq!(first.data.parse_cache_status, "miss");
+        assert_eq!(second.data.parse_cache_status, "hit");
+        assert_eq!(first.data.generation_cache_status, "backend:miss");
+        assert_eq!(second.data.generation_cache_status, "backend:hit");
+
+        fs::write(&source_file, "export interface Account { id: string; }").unwrap();
+        let changed = app
+            .convert_typescript_dtos(&source, "cache-dto", &root.join("changed"), DtoTarget::Rust)
+            .unwrap();
+        assert_eq!(changed.data.parse_cache_status, "miss");
+        assert_eq!(changed.data.generation_cache_status, "backend:miss");
+        let generated = fs::read_to_string(root.join("changed/backend/models.rs")).unwrap();
+        assert!(generated.contains("pub struct Account"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancellation_before_publish_discards_staged_dto_output() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface CancelCheck { id: string; }",
+        )
+        .unwrap();
+        let destination = root.join("cancelled-output");
+        let cancelled = AtomicBool::new(false);
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "cancel-check".to_string(),
+            mode: "convert".to_string(),
+            targets: std::collections::BTreeMap::from([(
+                "backend".to_string(),
+                universal_core::TargetSpec {
+                    language: "rust".to_string(),
+                    framework: None,
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+
+        let result = UniversalApplication.convert_typescript_dtos_for_spec_cancellable(
+            &source,
+            &spec,
+            &destination,
+            || cancelled.load(Ordering::Acquire),
+            || cancelled.store(true, Ordering::Release),
+        );
+
+        assert!(matches!(result, Err(ApplicationError::Cancelled)));
+        assert!(!destination.exists());
+        assert!(fs::read_dir(&root).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("universal-dto-staging")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn source_change_before_publish_discards_staged_dto_output() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let source_file = source.join("models.ts");
+        fs::write(
+            &source_file,
+            "export interface BeforeChange { id: string; }",
+        )
+        .unwrap();
+        let destination = root.join("stale-output");
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "source-change-check".to_string(),
+            mode: "convert".to_string(),
+            targets: std::collections::BTreeMap::from([(
+                "backend".to_string(),
+                universal_core::TargetSpec {
+                    language: "rust".to_string(),
+                    framework: None,
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+
+        let result = UniversalApplication.convert_typescript_dtos_for_spec_cancellable(
+            &source,
+            &spec,
+            &destination,
+            || false,
+            || {
+                fs::write(&source_file, "export interface AfterChange { id: string; }").unwrap();
+            },
+        );
+
+        assert!(matches!(result, Err(ApplicationError::SourceChanged)));
+        assert!(!destination.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_rust_identifiers_that_cannot_be_emitted() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { self: string; }",
+        )
+        .unwrap();
+        let output = root.join("rust-output");
+        let error = UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &output, DtoTarget::Rust)
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::Unsupported(_)));
+        assert!(!output.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocks_duplicate_interface_and_property_names() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { id: string; id: number; }",
+        )
+        .unwrap();
+        let app = UniversalApplication;
+        let duplicate_property_output = root.join("duplicate-property");
+        assert!(matches!(
+            app.convert_typescript_dtos(
+                &source,
+                "dto-app",
+                &duplicate_property_output,
+                DtoTarget::Rust
+            ),
+            Err(ApplicationError::Unsupported(_))
+        ));
+        assert!(!duplicate_property_output.exists());
+
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { id: string; }",
+        )
+        .unwrap();
+        fs::write(
+            source.join("other.ts"),
+            "export interface User { name: string; }",
+        )
+        .unwrap();
+        let duplicate_interface_output = root.join("duplicate-interface");
+        assert!(matches!(
+            app.convert_typescript_dtos(
+                &source,
+                "dto-app",
+                &duplicate_interface_output,
+                DtoTarget::Rust
+            ),
+            Err(ApplicationError::Unsupported(_))
+        ));
+        assert!(!duplicate_interface_output.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

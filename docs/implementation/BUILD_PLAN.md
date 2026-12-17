@@ -1,0 +1,62 @@
+# Build Plan
+
+## Milestones
+
+1. M0 audit and architecture freeze.
+2. M1 workspace and executable.
+3. M2 project discovery.
+4. M3 terminal/spec workflow.
+5. M4 parser foundation.
+6. M5 IR and planner.
+7. M6 one real vertical conversion pair.
+8. M7 transactional output and restore.
+9. M8 toolchain/process validation.
+10. M9 MCP implementation.
+11. M10 plugin API and second vertical slice.
+12. M11 incremental/multi-target work.
+13. M12 release hardening.
+
+## First vertical slice
+
+Use deterministic scaffold generation for a valid structured architecture specification and
+one narrowly defined TypeScript-interface-to-Pydantic DTO conversion. Scaffolding is not an
+existing-project translation; the DTO pair is explicitly partial and blocks unsupported syntax.
+
+## Current implementation checkpoint
+
+- M0/M1: audit, architecture decisions, Cargo workspace, CLI executable, pinned dependency lock, and dependency policy checks are present. CLI parsing is first-party rather than clap.
+- M2: manifest/extension discovery and evidence are implemented with ignored-directory pruning; JavaScript package-manager declarations/lockfiles and common framework dependencies are detected, Cargo direct/workspace/target dependencies and Python project/Poetry/requirements dependencies are inventoried, declared Cargo/npm/Yarn/pnpm workspace members resolve supported patterns and exclusions, and local Cargo, Poetry, PEP 621 `file:`, and resolvable JavaScript workspace/path dependencies produce bounded project-graph edges. pnpm `packages` parsing supports block and one-line flow scalar lists and rejects unsupported YAML/glob shapes. Malformed supported manifests fail explicitly, and CLI/MCP project-candidate listing is available. General package/module resolution remains.
+- M3: spec validation, terminal prompts, a manifest-backed project-root chooser with typed-path fallback, and `init --editor` support the implemented scaffold target combinations; broader target-dimension menus remain.
+- M5: versioned scaffold/conversion plan envelope and deterministic plan IDs are implemented; full source AST, symbol graph, semantic IR, and general compatibility lowering remain.
+- M4: license-compliant Tree-sitter TypeScript/TSX syntax parsing is implemented; symbol resolution, semantic analysis, scope/type facts, and lowering remain unavailable.
+- M6: narrow TypeScript interface → Pydantic/FastAPI DTO and Rust struct conversions are implemented, planned, reported, and block unsupported types; full project conversion remains unavailable.
+- M8: local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, and Dart command probes plus output inspection are implemented; detection distinguishes missing commands from failed probes. Flutter is not invoked because a first version check may bootstrap SDK files. Installation and approved build/test execution remain unavailable.
+- M8 progress: explicit fixed-command TypeScript, Python syntax, and standalone Rust compile checks are available behind `--allow-execution` and typed confirmation; application tests, shell/project scripts, and package installation remain unavailable.
+- M12 reports: scaffold and DTO outputs include deterministic manifest, diagnostics, provenance, and Markdown report files; build/test statuses remain `not-run` until explicit validation runs.
+- M7: scaffold replacement is staged and backup/restore is available behind exact typed confirmations; source editing and Git worktree transactions remain unavailable.
+- M9: a bounded first-party JSON-RPC adapter provides 32 implemented/cataloged tools, read-only discovery by default, static resources, a process-local/persisted job resource, approval challenges, preview/retry/dependency-action tools, and prompts; safe new-output DTO jobs require an explicit process flag. Official SDK elicitation/tasks and destructive restore/install execution remain unavailable.
+- M9 progress: MCP discovery, planning/retrieval, bounded IR summaries, validation, bounded report/diagnostic retrieval, locked SBOM access, static catalogs, workflow prompts, protocol negotiation, stdio doctor, and bounded DTO job start/list/status/result/cancel tools are implemented. Jobs use polling and shutdown cancellation/draining; official SDK tasks/notifications, elicitation, destructive approval, and toolchain installation remain unavailable.
+- M9 parity progress: MCP toolchain detection and project comparison are implemented; official-SDK job notifications, elicitation, and destructive write approval remain unavailable.
+- M9 recovery progress: MCP can list backups and provides static recovery guidance; restore/replace remain local and typed-confirmation-gated.
+- M9 contract tests: stdio enforces the full initialize/initialized lifecycle, negotiates a supported protocol version, advertises tools/resources/resource templates/prompts, and tests discovery/calls, invalid-request errors, bounded message/report handling, doctor health checks, Rust DTO compatibility/planning, job polling/recovery, default write denial, and startup-root path confinement; external MCP client acceptance remains unavailable.
+- M12: project comparison and deterministic scaffold reports are implemented; persistent report history is available through CLI/MCP; output-file reuse, watch mode, and semantic reports remain unavailable.
+- M12 production progress: release builds are gated on `cargo-deny` and `cargo-audit`; cross-platform native packaging, SHA-256 checksums, and a lockfile-derived CycloneDX 1.5 SBOM with checksum are configured for Linux, macOS, and Windows artifacts. Release binaries run version, doctor, MCP-doctor, scaffold, output-validation, and history smoke checks; packaging verifies both checksums. The pinned GitHub `actions/attest` action is configured for asset provenance and an SBOM attestation bound to each binary; no tagged release has yet exercised this path. The SBOM is a workspace dependency inventory, not a per-platform binary SBOM. A package registry remains unavailable.
+- M11 progress: deterministic source/spec fingerprints plus application version and selected plugin-manifest fingerprints produce cache keys; cached-plan integrity is checked, project comparison reports bounded per-file additions/removals/modifications, and persistent manifest/report history is available through CLI/MCP. DTO extraction uses an in-process LRU keyed by source and frontend-manifest fingerprints, while backend output caching keys on the DTO model and backend manifest; each cache is capped at 64 entries and 16 MiB of serialized/estimated data. Results expose parse and generation hit/miss/bypass status. Incremental per-file parsing and output-file reuse remain unavailable.
+- M11 multi-target progress: supported frontend and backend scaffold targets are generated together in one staged publish. Pydantic backend plus Rust shared-target DTO conversion extracts the DTO model once per parse-cache miss and publishes both target outputs with a combined manifest/report; identical backend generation can be reused, while output assembly and publishing run each operation.
+- M10 progress: an experimental compile-time frontend/backend and provider API is exercised by independent integration-test plugins. The `universal-plugin-conformance` crate offers fixture runners for language/framework frontends, target backends, dependency mappers, build providers, and formatter providers; it checks manifests, results, generated paths, and command-plan validity without executing provider commands. CLI and MCP can retrieve individual plugin records. Broader plugin metadata/version compatibility and dynamic plugin loading remain out of scope.
+- M6/M7: deterministic scaffolding, two narrow DTO backends over a source-only interface model, new-directory staging, and typed-confirmation replacement/restore are implemented; general conversion and Git worktree transactions remain.
+- M12 documentation: installation, architecture, interactive workflow, toolchain boundaries, plugin status, contribution guidance, and changelog are documented; production release acceptance remains incomplete.
+
+This checkpoint does not mark the master plan complete. Continue milestone work while clearly
+distinguishing implemented partial conversion and protocol subsets from the broader capabilities
+that remain unavailable.
+
+The choice and boundaries of the two DTO slices are recorded in
+[`0004-bounded-typescript-dto-slices.md`](../architecture/decisions/0004-bounded-typescript-dto-slices.md).
+
+## Major risks
+
+- Oxc is not integrated because its inspected dependency graph includes Unicode-3.0 terms outside the approved allowlist.
+- Cross-platform path safety requires explicit tests.
+- Semantic conversion cannot be claimed from syntax alone.
+- MCP approval is stronger than a boolean field and must require out-of-band human consent.

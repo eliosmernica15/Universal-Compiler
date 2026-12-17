@@ -1,0 +1,48 @@
+# Changelog
+
+## Unreleased
+
+- Added project analysis, strict versioned TOML specs, deterministic React/TypeScript and
+  Python/FastAPI scaffolds, plus bounded TypeScript-interface-to-Pydantic and Rust DTO conversions.
+- Added an experimental compile-time plugin API with backend contracts, manifest validation,
+  safe generated-path checks, and an independently implemented conformance-test plugin.
+- Added a TypeScript exported-interface frontend adapter for in-memory plugin snapshots, with
+  focused conformance coverage and bounded parser input.
+- Routed React/TypeScript and Python/FastAPI scaffold generation through validated plugin
+  backends without changing their generated file sets.
+- Added reusable plugin snapshot path/collision validation alongside generated-output checks.
+- Expanded independent plugin contract tests to cover explicit unsupported-input errors and
+  host rejection of unsafe plugin output paths.
+- Added the `universal-plugin-conformance` crate for reusable frontend, backend, dependency, framework, and provider fixture suites.
+- Added `plugins info <plugin-id>` to the CLI and `universal_get_plugin_info` to MCP.
+- Added an MCP resource template for polling job metadata by ID within the server process.
+- Extended the MCP doctor to verify resource-template discovery.
+- Added bounded retrieval of cached conversion plans by deterministic plan ID.
+- Added a `projects` CLI command to list manifest-backed candidates under a directory.
+- Expanded manifest analysis with Cargo/Python dependency inventories, JavaScript package-manager
+  and framework evidence, explicit malformed-manifest errors, and bounded Cargo/npm/Yarn/pnpm
+  workspace member resolution plus local Cargo and JavaScript dependency edges surfaced through
+  CLI and MCP project listings.
+- Added manifest-backed root selection and a typed-path fallback to the terminal wizard.
+- Expanded doctor/toolchain reporting to probe the planned local compiler and runtime families.
+- Added bounded persistent manifest/report history to the shared application service, CLI, and
+  read-only MCP tool.
+- Included selected plugin-manifest fingerprints and the application version in deterministic
+  plan cache keys to prevent stale plan reuse across plugin changes.
+- Added bounded in-process DTO extraction and generated-backend caches plus coordinated Pydantic
+  and Rust multi-target output from one staged conversion.
+- Added syntax-only TypeScript/TSX parsing, planning and report metadata, local toolchain
+  inspection, explicitly confirmed fixed-command validation, and output backup/restore.
+- Added a bounded MCP stdio adapter that is read-only by default and cross-platform CI/release packaging
+  configuration.
+- Added opt-in, startup-root-confined DTO conversion jobs with bounded concurrency, polling,
+  result retrieval, and cancellation before atomic publication.
+- Added bounded MCP request framing, JSON-RPC validation, required initialization lifecycle,
+  complete static catalog reads, report/diagnostic access, and a local protocol doctor.
+- Added per-file project comparison summaries and a lockfile-derived CycloneDX SBOM command;
+  each native release artifact includes the SBOM and its SHA-256 checksum, and is smoke-tested
+  through scaffold, output validation, and history after license/security audits, with both
+  checksums verified before publishing. Release assets and binary/SBOM pairs are configured for
+  pinned GitHub attestations.
+- Documented that general semantic conversion, external plugin loading, complete MCP
+  workflows, and dependency installation are not implemented.

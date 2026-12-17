@@ -1,0 +1,62 @@
+# Project Specification
+
+The canonical spec is TOML, schema version 1:
+
+```toml
+schema_version = 1
+
+[project]
+name = "sample-app"
+mode = "scaffold"
+
+[targets.frontend]
+language = "typescript"
+framework = "react"
+platform = "web"
+
+[targets.backend]
+language = "python"
+framework = "fastapi"
+platform = "server"
+
+[output]
+strategy = "new-directory"
+```
+
+Supported `project.mode` values are `scaffold`, `convert`, and `re-architect`. Scaffold is
+implemented for the listed targets, and convert is implemented only for the narrow DTO pair
+described below. Re-architect and other conversion pairs fail closed. Unknown fields and target roles
+are rejected. Output strategies accepted in the schema are `new-directory` and
+`separate-destination`; scaffold execution requires `--output` with a new destination when that strategy is selected.
+
+Scaffold roles currently accept only:
+
+- `frontend`: `typescript` + `react`, optional platform `web`.
+- `backend`: `python` + `fastapi`, optional platform `server`.
+
+The frontend and backend may be used separately or together. Any unsupported combination is
+rejected instead of being silently omitted.
+
+For the partial `convert` vertical slice, use the backend target `python` + `pydantic` with a source
+directory containing exported TypeScript interfaces. Only `string`, `number`, `boolean`, primitive
+arrays, optional properties, and unions containing a supported type plus `null`/`undefined` are
+accepted. Unsupported properties fail the conversion instead of emitting approximations.
+Every declaration file in the scanned TypeScript/TSX source tree must parse without syntax errors.
+Interface names and property names must be supported Python identifiers, and non-property members
+block conversion. Generated code is a DTO model layer, not a complete migration of application logic.
+
+A second partial target for the same exported TypeScript interface subset is standalone Rust
+structs. Select a backend target with `language = "rust"` and optional
+`platform = "library"`; do not specify a framework. Primitive strings, numbers, booleans,
+primitive arrays, optional properties, and supported null/undefined unions map to `String`, `f64`,
+`bool`, `Vec<T>`, and `Option<T>`. Rust keywords are emitted as raw identifiers when legal;
+identifiers such as `self`, `Self`, `super`, and `crate` block conversion. The shared extractor
+also requires Python-compatible identifiers, so this Rust target is intentionally narrower than
+Rust's full naming rules. It emits `backend/models.rs`, not a Cargo project, and compilation is
+not run automatically.
+
+To generate both implementations in one operation and staged publish, keep the Pydantic
+target under `[targets.backend]` and add the Rust target under `[targets.shared]`. Each role gets
+its own output directory (`backend/` and `shared/`), and the combined manifest and report list
+both selected targets. Conversion currently accepts only the backend role, optionally accompanied
+by the shared role; each must match one of the two target combinations above.

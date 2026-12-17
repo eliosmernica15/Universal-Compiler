@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "status": "incomplete-direct-dependency-register",
+  "generated_from_cargo_metadata": false,
+  "allowed_licenses": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "Apache-2.0 WITH LLVM-exception"
+  ],
+  "direct_dependencies": [
+    {"name":"serde","license":"MIT OR Apache-2.0"},
+    {"name":"serde_json","license":"MIT OR Apache-2.0"},
+    {"name":"toml","license":"MIT OR Apache-2.0"},
+    {"name":"tokio","license":"MIT"},
+    {"name":"walkdir","license":"MIT OR Apache-2.0"},
+    {"name":"sha2","license":"MIT OR Apache-2.0"},
+    {"name":"hex","license":"MIT OR Apache-2.0"},
+    {"name":"tree-sitter","license":"MIT"},
+    {"name":"tree-sitter-typescript","license":"MIT"}
+  ]
+}

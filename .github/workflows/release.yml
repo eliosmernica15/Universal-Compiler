@@ -1,0 +1,146 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-deny --locked
+      - run: cargo deny check
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  build:
+    needs: audit
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: universal-linux-x86_64.tar.gz
+            sbom: universal-linux-dependencies.cdx.json
+          - os: macos-latest
+            artifact: universal-macos-native.tar.gz
+            sbom: universal-macos-dependencies.cdx.json
+          - os: windows-latest
+            artifact: universal-windows-x86_64.zip
+            sbom: universal-windows-dependencies.cdx.json
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --release --locked
+      - name: Smoke test release binary
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            binary=target/release/universal.exe
+          else
+            binary=target/release/universal
+          fi
+          "$binary" version
+          "$binary" doctor --json
+          "$binary" mcp --doctor --json
+          temp_dir="$(mktemp -d)"
+          trap 'rm -rf "$temp_dir"' EXIT
+          mkdir "$temp_dir/source"
+          cat > "$temp_dir/spec.toml" <<'EOF'
+          schema_version = 1
+
+          [project]
+          name = "release-smoke"
+          mode = "scaffold"
+
+          [targets.frontend]
+          language = "typescript"
+          framework = "react"
+          platform = "web"
+
+          [output]
+          strategy = "separate-destination"
+          EOF
+          "$binary" convert "$temp_dir/source" --spec "$temp_dir/spec.toml" --output "$temp_dir/generated" --json > "$temp_dir/convert.json"
+          test -f "$temp_dir/generated/frontend/package.json"
+          "$binary" validate "$temp_dir/generated" --json > "$temp_dir/validate.json"
+          "$binary" history "$temp_dir" > "$temp_dir/history.json"
+          grep -q '"operation": "scaffold"' "$temp_dir/history.json"
+      - name: Package binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            binary=target/release/universal.exe
+            tar -a -c -f "dist/${{ matrix.artifact }}" target/release/universal.exe
+          else
+            binary=target/release/universal
+            chmod +x target/release/universal
+            tar -czf "dist/${{ matrix.artifact }}" target/release/universal
+          fi
+          "$binary" sbom > "dist/${{ matrix.sbom }}"
+          cd dist
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            sha256sum.exe "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+            sha256sum.exe "${{ matrix.sbom }}" > "${{ matrix.sbom }}.sha256"
+            sha256sum.exe --check "${{ matrix.artifact }}.sha256"
+            sha256sum.exe --check "${{ matrix.sbom }}.sha256"
+          elif [[ "${{ runner.os }}" == "Linux" ]]; then
+            sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+            sha256sum "${{ matrix.sbom }}" > "${{ matrix.sbom }}.sha256"
+            sha256sum --check "${{ matrix.artifact }}.sha256"
+            sha256sum --check "${{ matrix.sbom }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+            shasum -a 256 "${{ matrix.sbom }}" > "${{ matrix.sbom }}.sha256"
+            shasum -a 256 --check "${{ matrix.artifact }}.sha256"
+            shasum -a 256 --check "${{ matrix.sbom }}.sha256"
+          fi
+      - name: Attest release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # actions/attest v4
+        with:
+          subject-path: dist/*
+      - name: Attest SBOM for release binary
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # actions/attest v4
+        with:
+          subject-path: dist/${{ matrix.artifact }}
+          sbom-path: dist/${{ matrix.sbom }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --generate-notes \
+            --verify-tag
