@@ -1281,6 +1281,10 @@ pub fn extract_typescript_dtos_from_sources(
         matches!(source.trim(), "string" | "number" | "boolean")
     }
 
+    fn is_supported_dto_type(source: &str) -> bool {
+        is_primitive_type(source) || is_python_identifier(source)
+    }
+
     fn is_supported_type(source: &str) -> bool {
         let parts = source
             .split('|')
@@ -1291,16 +1295,16 @@ pub fn extract_typescript_dtos_from_sources(
             return false;
         }
         let value = parts[0];
-        if is_primitive_type(value) {
+        if is_supported_dto_type(value) {
             return true;
         }
         if let Some(element) = value.strip_suffix("[]") {
-            return is_primitive_type(element);
+            return is_supported_dto_type(element);
         }
         value
             .strip_prefix("Array<")
             .and_then(|element| element.strip_suffix('>'))
-            .is_some_and(is_primitive_type)
+            .is_some_and(is_supported_dto_type)
     }
 
     fn source_span(source_id: &str, node: tree_sitter::Node<'_>) -> SourceSpan {
@@ -2130,6 +2134,24 @@ export interface User {
             .is_some_and(|message| message.contains("type_parameters")));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dto_extraction_preserves_named_types_for_semantic_resolution() {
+        let sources = vec![(
+            "models.ts".to_string(),
+            b"export interface User { profile: Profile; friends: Array<Profile>; }".to_vec(),
+        )];
+
+        let dtos = extract_typescript_dtos_from_sources(&sources).unwrap();
+
+        assert_eq!(dtos.len(), 1);
+        assert!(dtos[0]
+            .properties
+            .iter()
+            .all(|property| property.unsupported.is_none()));
+        assert_eq!(dtos[0].properties[0].source_type, "Profile");
+        assert_eq!(dtos[0].properties[1].source_type, "Array<Profile>");
     }
 
     #[test]

@@ -337,8 +337,18 @@ fn deterministic_plan_id(source: &str, spec: &str, plugins: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn semantic_type_for_property(property: &universal_core::TypeScriptDtoProperty) -> Option<TypeRef> {
-    let span = property.type_span.clone()?;
+fn semantic_type_for_property(
+    property: &universal_core::TypeScriptDtoProperty,
+    source_id: &str,
+    type_ids: &BTreeMap<String, String>,
+    type_sources: &BTreeMap<String, String>,
+) -> Result<TypeRef, String> {
+    let span = property.type_span.clone().ok_or_else(|| {
+        format!(
+            "source type span is missing for property `{}`",
+            property.name
+        )
+    })?;
     let parts = property
         .source_type
         .split('|')
@@ -350,7 +360,10 @@ fn semantic_type_for_property(property: &universal_core::TypeScriptDtoProperty) 
         .filter(|part| !matches!(*part, "null" | "undefined"))
         .collect::<Vec<_>>();
     if supported.len() != 1 {
-        return None;
+        return Err(format!(
+            "unsupported TypeScript type `{}`",
+            property.source_type
+        ));
     }
 
     let source_type = supported[0];
@@ -361,15 +374,25 @@ fn semantic_type_for_property(property: &universal_core::TypeScriptDtoProperty) 
     } else {
         (source_type, false)
     };
-    let primitive = match base_type.trim() {
-        "string" => PrimitiveType::String,
-        "number" => PrimitiveType::Float,
-        "boolean" => PrimitiveType::Boolean,
-        _ => return None,
+    let kind = match base_type.trim() {
+        "string" => TypeRefKind::Primitive(PrimitiveType::String),
+        "number" => TypeRefKind::Primitive(PrimitiveType::Float),
+        "boolean" => TypeRefKind::Primitive(PrimitiveType::Boolean),
+        name => {
+            let type_id = type_ids
+                .get(name)
+                .ok_or_else(|| format!("unresolved TypeScript DTO type `{name}`"))?;
+            if type_sources.get(name).map(String::as_str) != Some(source_id) {
+                return Err(format!(
+                    "cross-file TypeScript type reference `{name}` is unsupported without import resolution"
+                ));
+            }
+            TypeRefKind::Named(type_id.clone())
+        }
     };
     let inner = TypeRef {
         span: span.clone(),
-        kind: TypeRefKind::Primitive(primitive),
+        kind,
     };
     let value = if is_array {
         TypeRef {
@@ -382,7 +405,7 @@ fn semantic_type_for_property(property: &universal_core::TypeScriptDtoProperty) 
     let nullable = parts
         .iter()
         .any(|part| matches!(*part, "null" | "undefined"));
-    Some(if nullable {
+    Ok(if nullable {
         TypeRef {
             span,
             kind: TypeRefKind::Optional(Box::new(value)),
@@ -401,6 +424,9 @@ fn semantic_ir_from_typescript_dtos(dtos: &[TypeScriptDto]) -> Result<SemanticIr
 
     let mut modules = BTreeMap::<String, SemanticModule>::new();
     let mut declaration_names = BTreeSet::new();
+    let mut declaration_spans = BTreeMap::new();
+    let mut type_ids = BTreeMap::new();
+    let mut type_sources = BTreeMap::new();
     for dto in dtos {
         if let Some(unsupported) = &dto.unsupported {
             return Err(PluginError::Unsupported(unsupported.clone()));
@@ -419,6 +445,25 @@ fn semantic_ir_from_typescript_dtos(dtos: &[TypeScriptDto]) -> Result<SemanticIr
         })?;
         let module_id = format!("module::{}", declaration_span.source_id);
         let declaration_id = format!("{module_id}::type::{}", dto.name);
+        type_sources.insert(dto.name.clone(), declaration_span.source_id.clone());
+        declaration_spans.insert(dto.name.clone(), declaration_span);
+        type_ids.insert(dto.name.clone(), declaration_id);
+    }
+
+    for dto in dtos {
+        let declaration_span = declaration_spans.get(&dto.name).cloned().ok_or_else(|| {
+            PluginError::InvalidInput(format!(
+                "source span is missing for interface `{}`",
+                dto.name
+            ))
+        })?;
+        let declaration_id = type_ids.get(&dto.name).cloned().ok_or_else(|| {
+            PluginError::InvalidInput(format!(
+                "semantic type ID is missing for interface `{}`",
+                dto.name
+            ))
+        })?;
+        let module_id = format!("module::{}", declaration_span.source_id);
         let mut property_names = BTreeSet::new();
         let mut fields = Vec::with_capacity(dto.properties.len());
         for (index, property) in dto.properties.iter().enumerate() {
@@ -437,12 +482,13 @@ fn semantic_ir_from_typescript_dtos(dtos: &[TypeScriptDto]) -> Result<SemanticIr
                     dto.name, property.name
                 ))
             })?;
-            let ty = semantic_type_for_property(property).ok_or_else(|| {
-                PluginError::Unsupported(format!(
-                    "unsupported TypeScript type `{}`",
-                    property.source_type
-                ))
-            })?;
+            let ty = semantic_type_for_property(
+                property,
+                &declaration_span.source_id,
+                &type_ids,
+                &type_sources,
+            )
+            .map_err(PluginError::Unsupported)?;
             fields.push(Field {
                 id: format!("{declaration_id}::field::{index}::{}", property.name),
                 name: property.name.clone(),
@@ -540,7 +586,11 @@ fn semantic_struct_declarations(ir: &SemanticIr) -> Result<Vec<&Declaration>, Pl
     Ok(declarations)
 }
 
-fn pydantic_type(ty: &TypeRef, optional_field: bool) -> Option<String> {
+fn pydantic_type(
+    ty: &TypeRef,
+    optional_field: bool,
+    type_names: &BTreeMap<String, String>,
+) -> Option<String> {
     let (base, nullable) = match &ty.kind {
         TypeRefKind::Optional(inner) => (inner.as_ref(), true),
         _ => (ty, false),
@@ -550,8 +600,9 @@ fn pydantic_type(ty: &TypeRef, optional_field: bool) -> Option<String> {
         TypeRefKind::Primitive(PrimitiveType::Float) => "float".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Integer) => "int".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Boolean) => "bool".to_string(),
+        TypeRefKind::Named(id) => type_names.get(id)?.clone(),
         TypeRefKind::Array(inner) => {
-            let element = pydantic_type(inner, false)?;
+            let element = pydantic_type(inner, false, type_names)?;
             format!("list[{element}]")
         }
         _ => return None,
@@ -563,7 +614,11 @@ fn pydantic_type(ty: &TypeRef, optional_field: bool) -> Option<String> {
     })
 }
 
-fn rust_type(ty: &TypeRef, optional_field: bool) -> Option<String> {
+fn rust_type(
+    ty: &TypeRef,
+    optional_field: bool,
+    type_names: &BTreeMap<String, String>,
+) -> Option<String> {
     let (base, nullable) = match &ty.kind {
         TypeRefKind::Optional(inner) => (inner.as_ref(), true),
         _ => (ty, false),
@@ -573,8 +628,9 @@ fn rust_type(ty: &TypeRef, optional_field: bool) -> Option<String> {
         TypeRefKind::Primitive(PrimitiveType::Float) => "f64".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Integer) => "i64".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Boolean) => "bool".to_string(),
+        TypeRefKind::Named(id) => rust_identifier(type_names.get(id)?).ok()?,
         TypeRefKind::Array(inner) => {
-            let element = rust_type(inner, false)?;
+            let element = rust_type(inner, false, type_names)?;
             format!("Vec<{element}>")
         }
         _ => return None,
@@ -584,6 +640,96 @@ fn rust_type(ty: &TypeRef, optional_field: bool) -> Option<String> {
     } else {
         mapped
     })
+}
+
+fn collect_named_type_ids(ty: &TypeRef, ids: &mut BTreeSet<String>) {
+    match &ty.kind {
+        TypeRefKind::Named(id) => {
+            ids.insert(id.clone());
+        }
+        TypeRefKind::Optional(inner) => {
+            collect_named_type_ids(inner, ids);
+        }
+        TypeRefKind::Array(_) => {}
+        TypeRefKind::Tuple(items) => {
+            for item in items {
+                collect_named_type_ids(item, ids);
+            }
+        }
+        TypeRefKind::Function { parameters, result } => {
+            for parameter in parameters {
+                collect_named_type_ids(parameter, ids);
+            }
+            collect_named_type_ids(result, ids);
+        }
+        TypeRefKind::Primitive(_) => {}
+    }
+}
+
+fn validate_rust_type_cycles(declarations: &[&Declaration]) -> Result<(), PluginError> {
+    let mut graph = declarations
+        .iter()
+        .map(|declaration| (declaration.id.clone(), BTreeSet::new()))
+        .collect::<BTreeMap<_, _>>();
+    for declaration in declarations {
+        let DeclarationKind::Type(TypeDeclaration {
+            definition: TypeDefinition::Struct { fields },
+        }) = &declaration.kind
+        else {
+            continue;
+        };
+        let mut references = BTreeSet::new();
+        for field in fields {
+            collect_named_type_ids(&field.ty, &mut references);
+        }
+        let edges = graph.get_mut(&declaration.id).ok_or_else(|| {
+            PluginError::InvalidInput(format!(
+                "semantic declaration ID `{}` is not unique",
+                declaration.id
+            ))
+        })?;
+        *edges = references;
+    }
+
+    let mut states = BTreeMap::<String, u8>::new();
+    for root in graph.keys() {
+        if states.get(root) == Some(&2) {
+            continue;
+        }
+        let mut stack = vec![(root.clone(), false)];
+        while let Some((id, exiting)) = stack.pop() {
+            if exiting {
+                states.insert(id, 2);
+                continue;
+            }
+            match states.get(&id) {
+                Some(1) => {
+                    return Err(PluginError::Unsupported(
+                        "by-value recursive DTO type cycles cannot be emitted as Rust structs without indirection"
+                            .to_string(),
+                    ));
+                }
+                Some(2) => continue,
+                _ => {}
+            }
+            states.insert(id.clone(), 1);
+            stack.push((id.clone(), true));
+            if let Some(references) = graph.get(&id) {
+                for reference in references.iter().rev() {
+                    if states.get(reference) == Some(&1) {
+                        return Err(PluginError::Unsupported(
+                            "by-value recursive DTO type cycles cannot be emitted as Rust structs without indirection"
+                                .to_string(),
+                        ));
+                    }
+                    if states.get(reference) != Some(&2) {
+                        stack.push((reference.clone(), false));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 struct PydanticDtoBackend {
@@ -601,11 +747,13 @@ impl Default for PydanticDtoBackend {
                 source: Some("typescript-interfaces".to_string()),
                 target: Some("python-pydantic".to_string()),
                 language_or_framework_versions: vec![
-                    "TypeScript primitive interface subset".to_string()
+                    "TypeScript DTO interface subset with same-file named references".to_string(),
                 ],
                 capabilities: vec![
                     "pydantic-model-generation".to_string(),
-                    "optional-primitive-properties".to_string(),
+                    "primitive-properties-and-arrays".to_string(),
+                    "optional-and-nullable-properties".to_string(),
+                    "same-file-named-interface-references".to_string(),
                 ],
                 license: "MIT".to_string(),
                 trust: PluginTrust::BuiltIn,
@@ -629,7 +777,18 @@ impl Plugin for PydanticDtoBackend {
 impl TargetBackend<SemanticIr> for PydanticDtoBackend {
     fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
         let declarations = semantic_struct_declarations(ir)?;
-        let mut model_lines = vec!["from pydantic import BaseModel".to_string()];
+        let type_names = declarations
+            .iter()
+            .map(|declaration| (declaration.id.clone(), declaration.name.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let model_names = declarations
+            .iter()
+            .map(|declaration| declaration.name.clone())
+            .collect::<Vec<_>>();
+        let mut model_lines = vec![
+            "from __future__ import annotations".to_string(),
+            "from pydantic import BaseModel".to_string(),
+        ];
         for declaration in declarations {
             model_lines.push(String::new());
             model_lines.push(format!("class {}(BaseModel):", declaration.name));
@@ -648,8 +807,8 @@ impl TargetBackend<SemanticIr> for PydanticDtoBackend {
                 model_lines.push("    pass".to_string());
             } else {
                 for field in fields {
-                    let python_type =
-                        pydantic_type(&field.ty, field.optional).ok_or_else(|| {
+                    let python_type = pydantic_type(&field.ty, field.optional, &type_names)
+                        .ok_or_else(|| {
                             PluginError::Unsupported(format!(
                                 "no Pydantic type mapping for {}.{}",
                                 declaration.name, field.name
@@ -666,6 +825,10 @@ impl TargetBackend<SemanticIr> for PydanticDtoBackend {
                     }
                 }
             }
+        }
+        for name in model_names {
+            model_lines.push(String::new());
+            model_lines.push(format!("{name}.model_rebuild()"));
         }
         let files = vec![GeneratedFile {
             relative_path: "backend/models.py".to_string(),
@@ -691,11 +854,13 @@ impl Default for RustDtoBackend {
                 source: Some("typescript-interfaces".to_string()),
                 target: Some("rust-struct".to_string()),
                 language_or_framework_versions: vec![
-                    "TypeScript primitive interface subset".to_string()
+                    "TypeScript DTO interface subset with same-file named references".to_string(),
                 ],
                 capabilities: vec![
                     "rust-struct-generation".to_string(),
-                    "optional-primitive-properties".to_string(),
+                    "primitive-properties-and-arrays".to_string(),
+                    "optional-and-nullable-properties".to_string(),
+                    "same-file-named-interface-references".to_string(),
                 ],
                 license: "MIT".to_string(),
                 trust: PluginTrust::BuiltIn,
@@ -719,6 +884,11 @@ impl Plugin for RustDtoBackend {
 impl TargetBackend<SemanticIr> for RustDtoBackend {
     fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
         let declarations = semantic_struct_declarations(ir)?;
+        validate_rust_type_cycles(&declarations)?;
+        let type_names = declarations
+            .iter()
+            .map(|declaration| (declaration.id.clone(), declaration.name.clone()))
+            .collect::<BTreeMap<_, _>>();
         let mut lines = Vec::new();
         for declaration in declarations {
             let struct_name = rust_identifier(&declaration.name)?;
@@ -737,12 +907,13 @@ impl TargetBackend<SemanticIr> for RustDtoBackend {
             };
             for field in fields {
                 let field_name = rust_identifier(&field.name)?;
-                let field_type = rust_type(&field.ty, field.optional).ok_or_else(|| {
-                    PluginError::Unsupported(format!(
-                        "no Rust type mapping for {}.{}",
-                        declaration.name, field.name
-                    ))
-                })?;
+                let field_type =
+                    rust_type(&field.ty, field.optional, &type_names).ok_or_else(|| {
+                        PluginError::Unsupported(format!(
+                            "no Rust type mapping for {}.{}",
+                            declaration.name, field.name
+                        ))
+                    })?;
                 lines.push(format!("    pub {field_name}: {field_type},"));
             }
             lines.push("}".to_string());
@@ -899,11 +1070,13 @@ impl Default for TypeScriptDtoFrontend {
                 source: Some("typescript-interfaces".to_string()),
                 target: None,
                 language_or_framework_versions: vec![
-                    "TypeScript exported interface subset".to_string()
+                    "TypeScript exported DTO interfaces with same-file named references"
+                        .to_string(),
                 ],
                 capabilities: vec![
                     "parse-exported-interfaces".to_string(),
                     "reject-syntax-errors".to_string(),
+                    "resolve-same-file-named-types".to_string(),
                 ],
                 license: "MIT".to_string(),
                 trust: PluginTrust::BuiltIn,
@@ -912,7 +1085,7 @@ impl Default for TypeScriptDtoFrontend {
                 conformance_suite: vec![
                     "typescript-interface-snapshot".to_string(),
                     "invalid-path-rejected".to_string(),
-                    "unsupported-types-preserved-for-backend-rejection".to_string(),
+                    "unsupported-types-block-before-ir-emission".to_string(),
                 ],
             },
         }
@@ -1694,6 +1867,24 @@ impl UniversalApplication {
         if let Some(gap) = &semantic_ir_gap {
             unsupported_features.push(format!("semantic IR unavailable: {gap}"));
         }
+        let target_ir_gap = if spec.mode == "convert"
+            && spec
+                .targets
+                .values()
+                .any(|target| target.language.eq_ignore_ascii_case("rust"))
+        {
+            semantic_ir.as_ref().and_then(|ir| {
+                semantic_struct_declarations(ir)
+                    .and_then(|declarations| validate_rust_type_cycles(&declarations))
+                    .err()
+                    .map(|error| error.to_string())
+            })
+        } else {
+            None
+        };
+        if let Some(gap) = &target_ir_gap {
+            unsupported_features.push(format!("target compatibility gap: {gap}"));
+        }
 
         let plugin_fingerprint = plan_plugin_fingerprint(spec)?;
         let plan_id =
@@ -1725,6 +1916,18 @@ impl UniversalApplication {
                 message: gap,
                 remediation: Some(
                     "Resolve the reported syntax or unsupported DTO feature before conversion."
+                        .to_string(),
+                ),
+            });
+        }
+        if let Some(gap) = target_ir_gap {
+            diagnostics.push(Diagnostic {
+                code: "target-compatibility-gap".to_string(),
+                severity: Severity::Warning,
+                stage: "target-lowering".to_string(),
+                message: gap,
+                remediation: Some(
+                    "Add collection indirection to recursive fields or use a backend with explicit recursive-type lowering."
                         .to_string(),
                 ),
             });
@@ -3090,6 +3293,153 @@ mod tests {
             "generated Rust did not compile: {}",
             String::from_utf8_lossy(&compile.stderr)
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn converts_references_between_exported_dto_interfaces() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Profile { name: string; } export interface User { profile: Profile; friends: Array<Profile>; children: User[]; }",
+        )
+        .unwrap();
+
+        let rust_output = root.join("rust-output");
+        UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &rust_output, DtoTarget::Rust)
+            .unwrap();
+        let generated_rust = fs::read_to_string(rust_output.join("backend/models.rs")).unwrap();
+        assert!(generated_rust.contains("pub profile: Profile"));
+        assert!(generated_rust.contains("pub friends: Vec<Profile>"));
+        assert!(generated_rust.contains("pub children: Vec<User>"));
+        let compile = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--crate-type=lib")
+            .arg("--emit=metadata")
+            .arg("--crate-name=nested_dto_models")
+            .arg("--out-dir")
+            .arg(&root)
+            .arg(rust_output.join("backend/models.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated nested Rust DTOs did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let python_output = root.join("python-output");
+        UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &python_output, DtoTarget::Pydantic)
+            .unwrap();
+        let generated_python = fs::read_to_string(python_output.join("backend/models.py")).unwrap();
+        assert!(generated_python.contains("from __future__ import annotations"));
+        assert!(generated_python.contains("profile: Profile"));
+        assert!(generated_python.contains("friends: list[Profile]"));
+        assert!(generated_python.contains("children: list[User]"));
+        assert!(generated_python.contains("User.model_rebuild()"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_unresolved_and_recursive_rust_dto_references_with_plan_gaps() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { profile: MissingProfile; }",
+        )
+        .unwrap();
+        let output = root.join("unresolved-output");
+        let unresolved = UniversalApplication.convert_typescript_dtos(
+            &source,
+            "dto-app",
+            &output,
+            DtoTarget::Rust,
+        );
+        assert!(matches!(
+            unresolved,
+            Err(ApplicationError::Unsupported(message))
+                if message.contains("unresolved TypeScript DTO type `MissingProfile`")
+        ));
+        assert!(!output.exists());
+
+        fs::write(
+            source.join("models.ts"),
+            "import type { Profile } from \"./profile\"; export interface User { profile: Profile; }",
+        )
+        .unwrap();
+        fs::write(
+            source.join("profile.ts"),
+            "export interface Profile { name: string; }",
+        )
+        .unwrap();
+        let cross_file = UniversalApplication.convert_typescript_dtos(
+            &source,
+            "dto-app",
+            &output,
+            DtoTarget::Rust,
+        );
+        assert!(matches!(
+            cross_file,
+            Err(ApplicationError::Unsupported(message))
+                if message.contains("cross-file TypeScript type reference `Profile`")
+        ));
+        assert!(!output.exists());
+        fs::remove_file(source.join("profile.ts")).unwrap();
+
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { profile: Profile; } export interface Profile { owner: User; }",
+        )
+        .unwrap();
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "dto".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: None,
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let plan = UniversalApplication.create_plan(&source, &spec).unwrap();
+        assert!(plan
+            .data
+            .semantic_ir
+            .as_ref()
+            .unwrap()
+            .validate()
+            .is_valid());
+        assert!(plan
+            .data
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "target-compatibility-gap"));
+
+        let recursive_output = root.join("recursive-output");
+        let recursive = UniversalApplication.convert_typescript_dtos(
+            &source,
+            "dto-app",
+            &recursive_output,
+            DtoTarget::Rust,
+        );
+        assert!(matches!(
+            recursive,
+            Err(ApplicationError::Unsupported(message))
+                if message.contains("recursive DTO type cycles")
+        ));
+        assert!(!recursive_output.exists());
 
         fs::remove_dir_all(root).unwrap();
     }

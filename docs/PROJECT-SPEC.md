@@ -39,8 +39,10 @@ rejected instead of being silently omitted.
 
 For the partial `convert` vertical slice, use the backend target `python` + `pydantic` with a source
 directory containing exported TypeScript interfaces. Only `string`, `number`, `boolean`, primitive
-arrays, optional properties, and unions containing a supported type plus `null`/`undefined` are
-accepted. Unsupported properties fail the conversion instead of emitting approximations.
+arrays, optional properties, unions containing a supported type plus `null`/`undefined`, and
+references to other exported interfaces in the same source file are accepted. Imports and
+cross-file type resolution are not implemented. Unsupported or unresolved properties fail the
+conversion instead of emitting approximations.
 Every declaration file in the scanned TypeScript/TSX source tree must parse without syntax errors.
 Interface names and property names must be supported Python identifiers, and non-property members
 block conversion. Generated code is a DTO model layer, not a complete migration of application logic.
@@ -48,8 +50,10 @@ block conversion. Generated code is a DTO model layer, not a complete migration 
 A second partial target for the same exported TypeScript interface subset is standalone Rust
 structs. Select a backend target with `language = "rust"` and optional
 `platform = "library"`; do not specify a framework. Primitive strings, numbers, booleans,
-primitive arrays, optional properties, and supported null/undefined unions map to `String`, `f64`,
-`bool`, `Vec<T>`, and `Option<T>`. Rust keywords are emitted as raw identifiers when legal;
+primitive arrays, optional properties, supported null/undefined unions, and same-file references
+map to `String`, `f64`, `bool`, `Vec<T>`, `Option<T>`, and the corresponding generated struct.
+Array-indirected recursion is supported; by-value recursive type cycles block conversion. Rust
+keywords are emitted as raw identifiers when legal;
 identifiers such as `self`, `Self`, `super`, and `crate` block conversion. The shared extractor
 also requires Python-compatible identifiers, so this Rust target is intentionally narrower than
 Rust's full naming rules. It emits `backend/models.rs`, not a Cargo project, and compilation is
