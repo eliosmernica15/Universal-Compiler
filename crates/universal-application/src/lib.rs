@@ -27,6 +27,9 @@ use universal_project::{
 mod module_conversion;
 pub use module_conversion::{is_module_spec, module_targets, ModuleConversionResult, ModuleTarget};
 
+mod dependency_mapping;
+pub use dependency_mapping::{map_dependencies, DependencyMapping};
+
 mod transactions;
 pub use transactions::{RecoveryRecord, RecoveryReport, TransactionJournal, RECOVERY_CONFIRMATION};
 
@@ -320,17 +323,37 @@ fn plan_plugin_fingerprint(spec: &ArchitectureSpec) -> Result<String, Applicatio
             manifests.push(FastApiScaffoldBackend::default().manifest.clone());
         }
     } else if spec.mode == "convert" {
-        manifests.push(TypeScriptDtoFrontend::default().manifest);
-        let targets = DtoTarget::targets_from_spec(spec).ok_or_else(|| {
-            ApplicationError::Unsupported(
-                "no conversion plugin backend is available for this specification".to_string(),
-            )
-        })?;
-        for (_, target) in targets {
-            manifests.push(match target {
-                DtoTarget::Pydantic => PydanticDtoBackend::default().manifest,
-                DtoTarget::Rust => RustDtoBackend::default().manifest,
+        if is_module_spec(spec) {
+            manifests.push(ApiPluginManifest {
+                id: "universal-typescript-module-frontend".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::LanguageFrontend,
+                source: Some("typescript-modules".to_string()),
+                target: None,
+                language_or_framework_versions: vec![
+                    "TypeScript exported declarations with scoped functions".to_string(),
+                ],
+                capabilities: vec!["extract-module-semantic-ir".to_string()],
+                license: "MIT".to_string(),
+                trust: PluginTrust::BuiltIn,
+                dependencies: Vec::new(),
+                toolchain_requirements: Vec::new(),
+                conformance_suite: vec!["module-ir-round-trip".to_string()],
             });
+        } else {
+            manifests.push(TypeScriptDtoFrontend::default().manifest);
+            let targets = DtoTarget::targets_from_spec(spec).ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "no conversion plugin backend is available for this specification".to_string(),
+                )
+            })?;
+            for (_, target) in targets {
+                manifests.push(match target {
+                    DtoTarget::Pydantic => PydanticDtoBackend::default().manifest,
+                    DtoTarget::Rust => RustDtoBackend::default().manifest,
+                });
+            }
         }
     }
     fingerprint_plugin_manifests(&manifests)

@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2621,13 +2621,15 @@ fn run_wizard(app: &UniversalApplication) -> Result<(), (i32, String)> {
 
     println!("Choose an operation:");
     println!("  1. Analyze only");
-    println!("  2. Create a project from a structured scaffold spec");
-    println!("  3. Choose a different project");
+    println!("  2. Convert the project");
+    println!("  3. Create a project from a structured scaffold spec");
+    println!("  4. Choose a different project");
     let action =
         prompt_line("Selection [1]: ", Some("1")).map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
     match action.as_str() {
         "1" => Ok(()),
-        "3" => {
+        "2" => run_conversion_wizard(app, &project_root),
+        "4" => {
             let path = prompt_line("Project path: ", None)
                 .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
             let new_path = resolve_prompted_project_path(&cwd, &path)
@@ -2638,7 +2640,7 @@ fn run_wizard(app: &UniversalApplication) -> Result<(), (i32, String)> {
             print_human_analysis(&new_analysis.data);
             Ok(())
         }
-        "2" => {
+        "3" => {
             println!("Select scaffold targets:");
             println!("  1. Frontend only (React + TypeScript)");
             println!("  2. Backend only (Python + FastAPI)");
@@ -2685,8 +2687,313 @@ fn run_wizard(app: &UniversalApplication) -> Result<(), (i32, String)> {
             }
             Ok(())
         }
-        _ => Err((EXIT_INVALID_ARGUMENT, "select 1, 2, or 3".to_string())),
+        _ => Err((EXIT_INVALID_ARGUMENT, "select 1, 2, 3, or 4".to_string())),
     }
+}
+
+fn parse_multi_selection(input: &str, max: usize) -> Result<Vec<usize>, String> {
+    if input.trim().is_empty() {
+        return Ok((1..=max).collect());
+    }
+    let mut selected = BTreeSet::new();
+    for part in input.split(',') {
+        let index = part
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "selection must be comma-separated numbers".to_string())?;
+        if index == 0 || index > max {
+            return Err(format!("selection {index} is outside the displayed range"));
+        }
+        selected.insert(index);
+    }
+    Ok(selected.into_iter().collect())
+}
+
+fn conversion_spec_for_selection(
+    project_name: &str,
+    selection: &[usize],
+) -> Result<universal_core::ArchitectureSpec, String> {
+    let target =
+        |language: &str, framework: Option<&str>, platform: &str| universal_core::TargetSpec {
+            language: language.to_string(),
+            framework: framework.map(str::to_string),
+            platform: Some(platform.to_string()),
+        };
+    let mut targets = BTreeMap::new();
+    match selection {
+        [1] => {
+            targets.insert(
+                "backend".to_string(),
+                target("python", Some("pydantic"), "server"),
+            );
+        }
+        [2] => {
+            targets.insert("backend".to_string(), target("rust", None, "library"));
+        }
+        [1, 2] => {
+            targets.insert(
+                "backend".to_string(),
+                target("python", Some("pydantic"), "server"),
+            );
+            targets.insert("shared".to_string(), target("rust", None, "library"));
+        }
+        [3] => {
+            targets.insert(
+                "backend".to_string(),
+                target("python", Some("dataclasses"), "server"),
+            );
+        }
+        [4] => {
+            targets.insert(
+                "backend".to_string(),
+                target("rust", Some("module"), "library"),
+            );
+        }
+        [3, 4] => {
+            targets.insert(
+                "backend".to_string(),
+                target("python", Some("dataclasses"), "server"),
+            );
+            targets.insert(
+                "shared".to_string(),
+                target("rust", Some("module"), "library"),
+            );
+        }
+        _ => {
+            return Err(
+                "targets must be one of {1}, {2}, {1,2}, {3}, {4}, or {3,4}; DTO and module targets cannot be mixed"
+                    .to_string(),
+            )
+        }
+    }
+    Ok(universal_core::ArchitectureSpec {
+        schema_version: 1,
+        project_name: project_name.to_string(),
+        mode: "convert".to_string(),
+        targets,
+        output_strategy: "new-directory".to_string(),
+    })
+}
+
+fn inferred_source_ecosystem(analysis: &universal_core::ProjectAnalysis) -> &'static str {
+    if analysis.languages.iter().any(|language| {
+        matches!(
+            language.name.as_str(),
+            "TypeScript" | "JavaScript/TypeScript" | "JavaScript"
+        )
+    }) {
+        "npm"
+    } else if analysis
+        .languages
+        .iter()
+        .any(|language| language.name == "Rust")
+    {
+        "cargo"
+    } else if analysis
+        .languages
+        .iter()
+        .any(|language| language.name == "Python")
+    {
+        "pip"
+    } else {
+        "npm"
+    }
+}
+
+fn target_ecosystems(spec: &universal_core::ArchitectureSpec) -> Vec<&'static str> {
+    let mut ecosystems = BTreeSet::new();
+    for target in spec.targets.values() {
+        if target.language.eq_ignore_ascii_case("python") {
+            ecosystems.insert("pip");
+        } else if target.language.eq_ignore_ascii_case("rust") {
+            ecosystems.insert("cargo");
+        }
+    }
+    ecosystems.into_iter().collect()
+}
+
+fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), (i32, String)> {
+    let analysis = app
+        .analyze(root)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    let project_name = root
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("universal-project")
+        .to_string();
+
+    println!("Detected source components:");
+    let components = if analysis.data.languages.is_empty() {
+        vec![("TypeScript".to_string(), true)]
+    } else {
+        analysis
+            .data
+            .languages
+            .iter()
+            .map(|language| (language.name.clone(), language.name == "TypeScript"))
+            .collect()
+    };
+    for (index, (name, supported)) in components.iter().enumerate() {
+        println!(
+            "  {}. {} ({})",
+            index + 1,
+            name,
+            if *supported {
+                "convertible"
+            } else {
+                "no backend"
+            }
+        );
+    }
+    let source_selection = prompt_line(
+        "Select source components (comma separated) [all]: ",
+        Some(""),
+    )
+    .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+    let source_selection = parse_multi_selection(&source_selection, components.len())
+        .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+    let convertible_selected = source_selection
+        .iter()
+        .any(|index| components[*index - 1].1);
+    if source_selection
+        .iter()
+        .any(|index| !components[*index - 1].1)
+    {
+        println!(
+            "Compatibility warning: conversion backends currently exist only for TypeScript source components."
+        );
+        let keep = prompt_line(
+            "Continue with the selected convertible components only? [y/N]: ",
+            Some("n"),
+        )
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+        if !matches!(keep.to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Ok(());
+        }
+    }
+    if !convertible_selected {
+        println!("No convertible source component was selected; nothing was generated.");
+        return Ok(());
+    }
+
+    println!("Compatible target languages (all partial):");
+    println!("  1. Python + Pydantic DTOs");
+    println!("  2. Rust struct DTOs");
+    println!("  3. Python + dataclasses module");
+    println!("  4. Rust module");
+    let spec = loop {
+        let selection = prompt_line(
+            "Select one or more targets (comma separated) [1]: ",
+            Some("1"),
+        )
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+        let selection =
+            parse_multi_selection(&selection, 4).map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+        match conversion_spec_for_selection(&project_name, &selection) {
+            Ok(spec) => break spec,
+            Err(message) => println!("Compatibility warning: {message}"),
+        }
+    };
+
+    println!("Dependency mapping:");
+    let source_ecosystem = inferred_source_ecosystem(&analysis.data);
+    if analysis.data.dependencies.is_empty() {
+        println!("  (no dependencies were inventoried)");
+    } else {
+        for ecosystem in target_ecosystems(&spec) {
+            for mapping in universal_application::map_dependencies(
+                &analysis.data.dependencies,
+                source_ecosystem,
+                ecosystem,
+            ) {
+                println!(
+                    "  {} ({} -> {}): {} [{}] {}",
+                    mapping.source,
+                    mapping.source_ecosystem,
+                    mapping.target_ecosystem,
+                    mapping.target.as_deref().unwrap_or("-"),
+                    mapping.resolution,
+                    mapping.note
+                );
+            }
+        }
+    }
+
+    let plan = app
+        .create_plan(root, &spec)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    println!("Conversion plan preview:");
+    println!("  Plan ID: {}", plan.data.plan_id);
+    println!("  Compatibility: {}", plan.data.compatibility);
+    println!("  Operations: {}", plan.data.operations.len());
+    for feature in &plan.data.ir.unsupported_features {
+        println!("  Unsupported: {feature}");
+    }
+    for diagnostic in &plan.data.diagnostics {
+        println!("  {}: {}", diagnostic.code, diagnostic.message);
+    }
+
+    let default_output = default_scaffold_output(root);
+    let default_output_text = default_output.to_string_lossy().to_string();
+    let output = prompt_line(
+        &format!("Output directory [{default_output_text}]: "),
+        Some(&default_output_text),
+    )
+    .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+    let destination = PathBuf::from(output);
+    if destination.exists() {
+        return Err((
+            EXIT_OUTPUT_CONFLICT,
+            format!("{} already exists", destination.display()),
+        ));
+    }
+    let confirm = prompt_line("Execute this conversion? [y/N]: ", Some("n"))
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+    if !matches!(confirm.to_ascii_lowercase().as_str(), "y" | "yes") {
+        println!("Conversion was not executed.");
+        return Ok(());
+    }
+
+    let target = if universal_application::is_module_spec(&spec) {
+        app.convert_typescript_module_for_spec(root, &spec, &destination)
+            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
+            .data
+            .target
+    } else {
+        app.convert_typescript_dtos_for_spec(root, &spec, &destination)
+            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
+            .data
+            .target
+    };
+    println!(
+        "Conversion completed for {target}: {}",
+        destination.display()
+    );
+
+    let validation_targets = output_validation_targets(&destination);
+    println!("Output inspection:");
+    println!(
+        "  frontend present: {}",
+        destination.join("frontend").join("package.json").is_file()
+    );
+    println!(
+        "  python backend present: {}",
+        validation_targets.python_backend_present
+    );
+    println!("  rust models: {}", validation_targets.rust_models.len());
+    println!(
+        "  build status: not-run (run `universal validate {} --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED` explicitly)",
+        destination.display()
+    );
+    println!(
+        "Conversion report: {}",
+        destination.join("universal-report.md").display()
+    );
+    println!(
+        "Manifest: {}",
+        destination.join("universal.manifest.json").display()
+    );
+    Ok(())
 }
 
 fn prompt_line(prompt: &str, default: Option<&str>) -> Result<String, String> {

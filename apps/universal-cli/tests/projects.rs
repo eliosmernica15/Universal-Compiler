@@ -174,6 +174,67 @@ fn wizard_accepts_a_quoted_path_with_spaces_when_no_manifest_is_found() {
 }
 
 #[test]
+fn wizard_converts_a_project_through_multi_select_targets() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        ".universal-wizard-convert-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("models.ts"),
+        "export interface WizardModel { id: number; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"wizard-project","dependencies":{"express":"^4"}}"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Convert, select the TypeScript component, choose the Rust module target,
+    // accept the default output directory, and confirm.
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"2\n2\n4\n\ny\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "wizard failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Detected source components:"), "{stdout}");
+    assert!(stdout.contains("Compatible target languages"), "{stdout}");
+    assert!(stdout.contains("Dependency mapping:"), "{stdout}");
+    assert!(stdout.contains("express (npm -> cargo)"), "{stdout}");
+    assert!(stdout.contains("Conversion plan preview:"), "{stdout}");
+    assert!(stdout.contains("Conversion completed"), "{stdout}");
+    let generated = root.parent().unwrap().join(format!(
+        "{}-universal-output",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(generated.join("backend/models.rs").is_file());
+
+    std::fs::remove_dir_all(&generated).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn wizard_accepts_quoted_path_for_different_project_action() {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -198,7 +259,7 @@ fn wizard_accepts_quoted_path_for_different_project_action() {
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(b"3\n\"alternate project\"\n")
+        .write_all(b"4\n\"alternate project\"\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
 
