@@ -1832,19 +1832,36 @@ pub fn extract_typescript_semantic_ir(
                 .map(move |(name, symbol)| ((source.clone(), name.clone()), symbol.clone()))
         })
         .collect::<BTreeMap<_, _>>();
+    let global_functions = function_symbols
+        .iter()
+        .flat_map(|(source, functions)| {
+            functions
+                .iter()
+                .map(move |(name, symbol)| ((source.clone(), name.clone()), symbol.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
 
     let mut modules = Vec::new();
     for file in &files {
         let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
-        let file_functions = function_symbols
-            .get(&file.path)
-            .cloned()
-            .unwrap_or_default();
         let imports = file_symbols
             .get(&file.path)
             .map(|symbols| &symbols.imports)
             .cloned()
             .unwrap_or_default();
+        let mut file_functions = function_symbols
+            .get(&file.path)
+            .cloned()
+            .unwrap_or_default();
+        for (local_name, import) in &imports {
+            if let Some(source) = &import.resolved_source_id {
+                if let Some(symbol) =
+                    global_functions.get(&(source.clone(), import.imported_name.clone()))
+                {
+                    file_functions.insert(local_name.clone(), symbol.clone());
+                }
+            }
+        }
         let mut declarations = Vec::new();
         if let Some(entries) = planned.get(&file.path) {
             for (name, plan) in entries {

@@ -1472,179 +1472,685 @@ fn order_python_declarations(
     Ok(())
 }
 
-fn generate_python_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
-    let names = declaration_names(ir);
-    let mut lines = vec![
-        "from __future__ import annotations".to_string(),
-        String::new(),
-        "from dataclasses import dataclass".to_string(),
-        "from enum import Enum, auto".to_string(),
-    ];
-    let mut emitted = std::collections::BTreeSet::new();
-    let mut declarations = ir
-        .modules
-        .iter()
-        .flat_map(|module| module.declarations.iter())
-        .collect::<Vec<_>>();
-    declarations.sort_by(|left, right| left.name.cmp(&right.name));
-    order_python_declarations(&mut declarations, &names)?;
-    for declaration in declarations {
-        if !emitted.insert(declaration.name.clone()) {
-            return Err(PluginError::Unsupported(format!(
-                "duplicate declaration name `{}` cannot be emitted into one Python module",
-                declaration.name
-            )));
-        }
-        lines.push(String::new());
-        match &declaration.kind {
-            DeclarationKind::Type(ty) => match &ty.definition {
-                TypeDefinition::Struct { fields } => {
-                    lines.push("@dataclass".to_string());
-                    lines.push(format!("class {}:", declaration.name));
-                    if fields.is_empty() {
-                        lines.push("    pass".to_string());
-                    }
-                    for field in fields {
-                        let ty = python_type(&field.ty, &names).ok_or_else(|| {
-                            PluginError::Unsupported(format!(
-                                "no Python type mapping for {}.{}",
-                                declaration.name, field.name
-                            ))
-                        })?;
-                        if field.optional {
-                            lines.push(format!("    {}: {} | None = None", field.name, ty));
-                        } else {
-                            lines.push(format!("    {}: {}", field.name, ty));
-                        }
-                    }
-                }
-                TypeDefinition::Alias { target } => {
-                    let ty = python_type(target, &names).ok_or_else(|| {
-                        PluginError::Unsupported(format!(
-                            "no Python type mapping for alias `{}`",
-                            declaration.name
-                        ))
-                    })?;
-                    lines.push(format!("{} = {}", declaration.name, ty));
-                }
-                TypeDefinition::Enum { variants } => {
-                    lines.push(format!("class {}(Enum):", declaration.name));
-                    if variants.is_empty() {
-                        lines.push("    pass".to_string());
-                    }
-                    for variant in variants {
-                        if !variant.fields.is_empty() {
-                            return Err(PluginError::Unsupported(format!(
-                                "enum variant `{}::{}` carries fields that the Python backend cannot emit",
-                                declaration.name, variant.name
-                            )));
-                        }
-                        lines.push(format!("    {} = auto()", variant.name));
-                    }
-                }
-            },
-            DeclarationKind::Function(function) => {
-                lines.push(python_function(declaration, function, &names)?);
+fn module_relative_path(source_id: &str, extension: &str) -> Result<String, PluginError> {
+    let path = std::path::Path::new(source_id);
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                components.push(part.to_string_lossy().to_string())
             }
-            DeclarationKind::Class(class) => {
-                lines.extend(python_class(declaration, class, &names)?);
-            }
-            DeclarationKind::Variable(_) => {
-                return Err(PluginError::Unsupported(format!(
-                    "Python module backend cannot emit top-level variable `{}`",
-                    declaration.name
+            _ => {
+                return Err(PluginError::InvalidInput(format!(
+                    "source path is not a safe relative path: {source_id}"
                 )))
             }
         }
     }
-    let files = vec![GeneratedFile {
-        relative_path: "backend/models.py".to_string(),
-        contents: format!("{}\n", lines.join("\n")),
-    }];
+    let file_name = components.pop().ok_or_else(|| {
+        PluginError::InvalidInput(format!("source path has no file name: {source_id}"))
+    })?;
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(&file_name);
+    components.push(format!("{stem}.{extension}"));
+    Ok(components.join("/"))
+}
+
+fn module_symbols(ir: &SemanticIr) -> BTreeMap<String, (String, String)> {
+    let mut symbols = BTreeMap::new();
+    for module in &ir.modules {
+        for declaration in &module.declarations {
+            symbols.insert(
+                declaration.id.clone(),
+                (module.name.clone(), declaration.name.clone()),
+            );
+        }
+    }
+    symbols
+}
+
+fn collect_type_references(ty: &TypeRef, references: &mut std::collections::BTreeSet<String>) {
+    match &ty.kind {
+        TypeRefKind::Named(id) => {
+            references.insert(id.clone());
+        }
+        TypeRefKind::Array(inner) | TypeRefKind::Optional(inner) => {
+            collect_type_references(inner, references)
+        }
+        TypeRefKind::Tuple(items) => {
+            for item in items {
+                collect_type_references(item, references);
+            }
+        }
+        TypeRefKind::Union(variants) | TypeRefKind::Intersection(variants) => {
+            for variant in variants {
+                collect_type_references(variant, references);
+            }
+        }
+        TypeRefKind::Generic { base, arguments } => {
+            collect_type_references(base, references);
+            for argument in arguments {
+                collect_type_references(argument, references);
+            }
+        }
+        TypeRefKind::Function { parameters, result } => {
+            for parameter in parameters {
+                collect_type_references(parameter, references);
+            }
+            collect_type_references(result, references);
+        }
+        TypeRefKind::Primitive(_) => {}
+    }
+}
+
+fn collect_expression_references(
+    expression: &Expression,
+    references: &mut std::collections::BTreeSet<String>,
+) {
+    match &expression.kind {
+        ExpressionKind::Literal { .. } => {}
+        ExpressionKind::Identifier { declaration_id } => {
+            references.insert(declaration_id.clone());
+        }
+        ExpressionKind::Call { callee, arguments } => {
+            collect_expression_references(callee, references);
+            for argument in arguments {
+                collect_expression_references(argument, references);
+            }
+        }
+        ExpressionKind::Binary { left, right, .. } => {
+            collect_expression_references(left, references);
+            collect_expression_references(right, references);
+        }
+        ExpressionKind::Member { target, .. } => collect_expression_references(target, references),
+        ExpressionKind::Unary { operand, .. } => collect_expression_references(operand, references),
+        ExpressionKind::Index { target, index } => {
+            collect_expression_references(target, references);
+            collect_expression_references(index, references);
+        }
+        ExpressionKind::Await { value } => collect_expression_references(value, references),
+        ExpressionKind::Array { elements } => {
+            for element in elements {
+                collect_expression_references(element, references);
+            }
+        }
+        ExpressionKind::Object { entries } => {
+            for entry in entries {
+                collect_expression_references(&entry.value, references);
+            }
+        }
+        ExpressionKind::New { callee, arguments } => {
+            collect_expression_references(callee, references);
+            for argument in arguments {
+                collect_expression_references(argument, references);
+            }
+        }
+        ExpressionKind::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_expression_references(condition, references);
+            collect_expression_references(then_value, references);
+            collect_expression_references(else_value, references);
+        }
+        ExpressionKind::Lambda { parameters, body } => {
+            for parameter in parameters {
+                collect_type_references(&parameter.ty, references);
+            }
+            collect_expression_references(body, references);
+        }
+    }
+}
+
+fn collect_statement_references(
+    statement: &Statement,
+    references: &mut std::collections::BTreeSet<String>,
+) {
+    match &statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                collect_statement_references(statement, references);
+            }
+        }
+        StatementKind::Let {
+            binding,
+            initializer,
+        } => {
+            if let Some(ty) = &binding.ty {
+                collect_type_references(ty, references);
+            }
+            if let Some(initializer) = initializer {
+                collect_expression_references(initializer, references);
+            }
+        }
+        StatementKind::Expression { expression } => {
+            collect_expression_references(expression, references)
+        }
+        StatementKind::Return { value } => {
+            if let Some(value) = value {
+                collect_expression_references(value, references);
+            }
+        }
+        StatementKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expression_references(condition, references);
+            collect_statement_references(then_branch, references);
+            if let Some(branch) = else_branch {
+                collect_statement_references(branch, references);
+            }
+        }
+        StatementKind::While { condition, body } => {
+            collect_expression_references(condition, references);
+            collect_statement_references(body, references);
+        }
+        StatementKind::Assignment { target, value } => {
+            collect_expression_references(target, references);
+            collect_expression_references(value, references);
+        }
+        StatementKind::For {
+            initializer,
+            condition,
+            update,
+            body,
+        } => {
+            if let Some(initializer) = initializer {
+                collect_statement_references(initializer, references);
+            }
+            if let Some(condition) = condition {
+                collect_expression_references(condition, references);
+            }
+            if let Some(update) = update {
+                collect_expression_references(update, references);
+            }
+            collect_statement_references(body, references);
+        }
+        StatementKind::ForEach {
+            binding,
+            iterable,
+            body,
+        } => {
+            if let Some(ty) = &binding.ty {
+                collect_type_references(ty, references);
+            }
+            collect_expression_references(iterable, references);
+            collect_statement_references(body, references);
+        }
+        StatementKind::Throw { value } => collect_expression_references(value, references),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            collect_statement_references(body, references);
+            if let Some(catch) = catch {
+                if let Some(binding) = &catch.binding {
+                    if let Some(ty) = &binding.ty {
+                        collect_type_references(ty, references);
+                    }
+                }
+                collect_statement_references(&catch.body, references);
+            }
+            if let Some(finally) = finally {
+                collect_statement_references(finally, references);
+            }
+        }
+        StatementKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            collect_expression_references(discriminant, references);
+            for case in cases {
+                if let Some(test) = &case.test {
+                    collect_expression_references(test, references);
+                }
+                for statement in &case.statements {
+                    collect_statement_references(statement, references);
+                }
+            }
+        }
+        StatementKind::Break | StatementKind::Continue => {}
+    }
+}
+
+fn collect_declaration_references(
+    declaration: &Declaration,
+    references: &mut std::collections::BTreeSet<String>,
+) {
+    match &declaration.kind {
+        DeclarationKind::Function(function) => {
+            for parameter in &function.parameters {
+                collect_type_references(&parameter.ty, references);
+            }
+            collect_type_references(&function.return_type, references);
+            if let Some(body) = &function.body {
+                collect_statement_references(body, references);
+            }
+        }
+        DeclarationKind::Variable(variable) => {
+            collect_type_references(&variable.ty, references);
+            if let Some(initializer) = &variable.initializer {
+                collect_expression_references(initializer, references);
+            }
+        }
+        DeclarationKind::Type(ty) => match &ty.definition {
+            TypeDefinition::Alias { target } => collect_type_references(target, references),
+            TypeDefinition::Struct { fields } => {
+                for field in fields {
+                    collect_type_references(&field.ty, references);
+                }
+            }
+            TypeDefinition::Enum { variants } => {
+                for variant in variants {
+                    for field in &variant.fields {
+                        collect_type_references(&field.ty, references);
+                    }
+                }
+            }
+        },
+        DeclarationKind::Class(class) => {
+            for base in class.extends.iter().chain(class.implements.iter()) {
+                references.insert(base.clone());
+            }
+            for member in &class.members {
+                match &member.kind {
+                    ClassMemberKind::Field { ty, .. } => collect_type_references(ty, references),
+                    ClassMemberKind::Method(function) | ClassMemberKind::Constructor(function) => {
+                        for parameter in &function.parameters {
+                            collect_type_references(&parameter.ty, references);
+                        }
+                        collect_type_references(&function.return_type, references);
+                        if let Some(body) = &function.body {
+                            collect_statement_references(body, references);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn python_import_statement(source: &str, target: &str) -> String {
+    let source_components = source.split('/').collect::<Vec<_>>();
+    let source_package = &source_components[..source_components.len().saturating_sub(1)];
+    let target_components = target.split('/').collect::<Vec<_>>();
+    let (target_file, target_package) = target_components
+        .split_last()
+        .expect("target path always has a file component");
+    let common = source_package
+        .iter()
+        .zip(target_package.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let dots = source_package.len() - common + 1;
+    let mut remainder = target_package[common..].to_vec();
+    remainder.push(target_file.strip_suffix(".py").unwrap_or(target_file));
+    format!("from {}{}", ".".repeat(dots), remainder.join("."))
+}
+
+fn emit_python_declaration(
+    declaration: &Declaration,
+    names: &BTreeMap<String, String>,
+    lines: &mut Vec<String>,
+) -> Result<(), PluginError> {
+    match &declaration.kind {
+        DeclarationKind::Type(ty) => match &ty.definition {
+            TypeDefinition::Struct { fields } => {
+                lines.push("@dataclass".to_string());
+                lines.push(format!("class {}:", declaration.name));
+                if fields.is_empty() {
+                    lines.push("    pass".to_string());
+                }
+                for field in fields {
+                    let ty = python_type(&field.ty, names).ok_or_else(|| {
+                        PluginError::Unsupported(format!(
+                            "no Python type mapping for {}.{}",
+                            declaration.name, field.name
+                        ))
+                    })?;
+                    if field.optional {
+                        lines.push(format!("    {}: {} | None = None", field.name, ty));
+                    } else {
+                        lines.push(format!("    {}: {}", field.name, ty));
+                    }
+                }
+            }
+            TypeDefinition::Alias { target } => {
+                let ty = python_type(target, names).ok_or_else(|| {
+                    PluginError::Unsupported(format!(
+                        "no Python type mapping for alias `{}`",
+                        declaration.name
+                    ))
+                })?;
+                lines.push(format!("{} = {}", declaration.name, ty));
+            }
+            TypeDefinition::Enum { variants } => {
+                lines.push(format!("class {}(Enum):", declaration.name));
+                if variants.is_empty() {
+                    lines.push("    pass".to_string());
+                }
+                for variant in variants {
+                    if !variant.fields.is_empty() {
+                        return Err(PluginError::Unsupported(format!(
+                            "enum variant `{}::{}` carries fields that the Python backend cannot emit",
+                            declaration.name, variant.name
+                        )));
+                    }
+                    lines.push(format!("    {} = auto()", variant.name));
+                }
+            }
+        },
+        DeclarationKind::Function(function) => {
+            lines.push(python_function(declaration, function, names)?);
+        }
+        DeclarationKind::Class(class) => {
+            lines.extend(python_class(declaration, class, names)?);
+        }
+        DeclarationKind::Variable(_) => {
+            return Err(PluginError::Unsupported(format!(
+                "Python module backend cannot emit top-level variable `{}`",
+                declaration.name
+            )))
+        }
+    }
+    Ok(())
+}
+
+fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let names = declaration_names(ir);
+    let symbols = module_symbols(ir);
+    let mut paths = BTreeMap::new();
+    for module in &ir.modules {
+        let path = module_relative_path(&module.name, "py")?;
+        if paths.values().any(|existing| existing == &path) {
+            return Err(PluginError::Unsupported(format!(
+                "two TypeScript sources map to the same Python module path `{path}`"
+            )));
+        }
+        paths.insert(module.name.clone(), path);
+    }
+    let mut files = Vec::new();
+    let mut packages = std::collections::BTreeSet::new();
+    // The role directory is itself a package so relative imports resolve.
+    packages.insert("__init__.py".to_string());
+    for path in paths.values() {
+        let components = path.split('/').collect::<Vec<_>>();
+        for depth in 1..components.len() {
+            packages.insert(format!("{}/__init__.py", components[..depth].join("/")));
+        }
+    }
+    for package in packages {
+        files.push(GeneratedFile {
+            relative_path: format!("backend/{package}"),
+            contents: String::new(),
+        });
+    }
+    for module in &ir.modules {
+        let path = paths.get(&module.name).expect("module path is registered");
+        let mut lines = vec![
+            "from __future__ import annotations".to_string(),
+            String::new(),
+            "from dataclasses import dataclass".to_string(),
+            "from enum import Enum, auto".to_string(),
+        ];
+        let mut references = std::collections::BTreeSet::new();
+        for declaration in &module.declarations {
+            collect_declaration_references(declaration, &mut references);
+        }
+        let local_names = module
+            .declarations
+            .iter()
+            .map(|declaration| declaration.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut imports = std::collections::BTreeSet::new();
+        let mut imported_from = BTreeMap::<String, String>::new();
+        for reference in references {
+            let Some((owner, name)) = symbols.get(&reference) else {
+                continue;
+            };
+            if owner == &module.name {
+                continue;
+            }
+            if local_names.contains(name.as_str()) {
+                return Err(PluginError::Unsupported(format!(
+                    "imported name `{name}` collides with a declaration in `{}`",
+                    module.name
+                )));
+            }
+            if let Some(existing) = imported_from.insert(name.clone(), owner.clone()) {
+                if &existing != owner {
+                    return Err(PluginError::Unsupported(format!(
+                        "name `{name}` is imported from both `{existing}` and `{owner}`"
+                    )));
+                }
+            }
+            let target = paths.get(owner).ok_or_else(|| {
+                PluginError::InvalidInput(format!("missing Python path for `{owner}`"))
+            })?;
+            imports.insert(format!(
+                "{} import {name}",
+                python_import_statement(path, target)
+            ));
+        }
+        if !imports.is_empty() {
+            lines.extend(imports);
+        }
+        lines.push(String::new());
+        let mut declarations = module.declarations.iter().collect::<Vec<_>>();
+        declarations.sort_by(|left, right| left.name.cmp(&right.name));
+        order_python_declarations(&mut declarations, &names)?;
+        let mut emitted = std::collections::BTreeSet::new();
+        for declaration in declarations {
+            if !emitted.insert(declaration.name.clone()) {
+                return Err(PluginError::Unsupported(format!(
+                    "duplicate declaration name `{}` in `{}`",
+                    declaration.name, module.name
+                )));
+            }
+            lines.push(String::new());
+            emit_python_declaration(declaration, &names, &mut lines)?;
+        }
+        files.push(GeneratedFile {
+            relative_path: format!("backend/{path}"),
+            contents: format!("{}\n", lines.join("\n")),
+        });
+    }
     validate_generated_files(&files)?;
     Ok(files)
 }
 
-fn generate_rust_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
-    let names = declaration_names(ir);
-    let mut lines = Vec::new();
-    let mut emitted = std::collections::BTreeSet::new();
-    let mut declarations = ir
-        .modules
-        .iter()
-        .flat_map(|module| module.declarations.iter())
-        .collect::<Vec<_>>();
-    declarations.sort_by(|left, right| left.name.cmp(&right.name));
-    for declaration in declarations {
-        if !emitted.insert(declaration.name.clone()) {
-            return Err(PluginError::Unsupported(format!(
-                "duplicate declaration name `{}` cannot be emitted into one Rust module",
-                declaration.name
-            )));
+fn rust_module_identifier(source_id: &str) -> Result<String, PluginError> {
+    let path = module_relative_path(source_id, "rs")?;
+    let stem = path.strip_suffix(".rs").unwrap_or(&path);
+    let mut identifier = String::new();
+    for part in stem.split('/') {
+        if !identifier.is_empty() {
+            identifier.push('_');
         }
-        match &declaration.kind {
-            DeclarationKind::Type(ty) => match &ty.definition {
-                TypeDefinition::Struct { fields } => {
-                    lines.push("#[derive(Debug, Clone, PartialEq)]".to_string());
-                    lines.push(format!("pub struct {} {{", declaration.name));
-                    for field in fields {
-                        let ty = rust_type(&field.ty, &names).ok_or_else(|| {
-                            PluginError::Unsupported(format!(
-                                "no Rust type mapping for {}.{}",
-                                declaration.name, field.name
-                            ))
-                        })?;
-                        if field.optional {
-                            lines.push(format!("    pub {}: Option<{}>,", field.name, ty));
-                        } else {
-                            lines.push(format!("    pub {}: {},", field.name, ty));
-                        }
-                    }
-                    lines.push("}".to_string());
-                }
-                TypeDefinition::Alias { target } => {
-                    let ty = rust_type(target, &names).ok_or_else(|| {
+        for character in part.chars() {
+            if character.is_ascii_alphanumeric() {
+                identifier.push(character.to_ascii_lowercase());
+            } else {
+                identifier.push('_');
+            }
+        }
+    }
+    if identifier.is_empty() {
+        return Err(PluginError::InvalidInput(format!(
+            "source path cannot be a Rust module name: {source_id}"
+        )));
+    }
+    if identifier
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        identifier.insert_str(0, "m_");
+    }
+    Ok(identifier)
+}
+
+fn emit_rust_declaration(
+    declaration: &Declaration,
+    names: &BTreeMap<String, String>,
+    lines: &mut Vec<String>,
+) -> Result<(), PluginError> {
+    match &declaration.kind {
+        DeclarationKind::Type(ty) => match &ty.definition {
+            TypeDefinition::Struct { fields } => {
+                lines.push("#[derive(Debug, Clone, PartialEq)]".to_string());
+                lines.push(format!("pub struct {} {{", declaration.name));
+                for field in fields {
+                    let ty = rust_type(&field.ty, names).ok_or_else(|| {
                         PluginError::Unsupported(format!(
-                            "no Rust type mapping for alias `{}`",
-                            declaration.name
+                            "no Rust type mapping for {}.{}",
+                            declaration.name, field.name
                         ))
                     })?;
-                    lines.push(format!("pub type {} = {};", declaration.name, ty));
-                }
-                TypeDefinition::Enum { variants } => {
-                    lines.push("#[derive(Debug, Clone, Copy, PartialEq, Eq)]".to_string());
-                    lines.push(format!("pub enum {} {{", declaration.name));
-                    for variant in variants {
-                        if !variant.fields.is_empty() {
-                            return Err(PluginError::Unsupported(format!(
-                                "enum variant `{}::{}` carries fields that the Rust backend cannot emit",
-                                declaration.name, variant.name
-                            )));
-                        }
-                        lines.push(format!("    {},", variant.name));
+                    if field.optional {
+                        lines.push(format!("    pub {}: Option<{}>,", field.name, ty));
+                    } else {
+                        lines.push(format!("    pub {}: {},", field.name, ty));
                     }
-                    lines.push("}".to_string());
                 }
-            },
-            DeclarationKind::Function(function) => {
-                lines.push(rust_function(declaration, function, &names)?);
+                lines.push("}".to_string());
             }
-            DeclarationKind::Class(class) => {
-                lines.extend(rust_class(declaration, class, &names)?);
+            TypeDefinition::Alias { target } => {
+                let ty = rust_type(target, names).ok_or_else(|| {
+                    PluginError::Unsupported(format!(
+                        "no Rust type mapping for alias `{}`",
+                        declaration.name
+                    ))
+                })?;
+                lines.push(format!("pub type {} = {};", declaration.name, ty));
             }
-            DeclarationKind::Variable(_) => {
-                return Err(PluginError::Unsupported(format!(
-                    "Rust module backend cannot emit top-level variable `{}`",
-                    declaration.name
-                )))
+            TypeDefinition::Enum { variants } => {
+                lines.push("#[derive(Debug, Clone, Copy, PartialEq, Eq)]".to_string());
+                lines.push(format!("pub enum {} {{", declaration.name));
+                for variant in variants {
+                    if !variant.fields.is_empty() {
+                        return Err(PluginError::Unsupported(format!(
+                            "enum variant `{}::{}` carries fields that the Rust backend cannot emit",
+                            declaration.name, variant.name
+                        )));
+                    }
+                    lines.push(format!("    {},", variant.name));
+                }
+                lines.push("}".to_string());
             }
+        },
+        DeclarationKind::Function(function) => {
+            lines.push(rust_function(declaration, function, names)?);
         }
-        lines.push(String::new());
+        DeclarationKind::Class(class) => {
+            lines.extend(rust_class(declaration, class, names)?);
+        }
+        DeclarationKind::Variable(_) => {
+            return Err(PluginError::Unsupported(format!(
+                "Rust module backend cannot emit top-level variable `{}`",
+                declaration.name
+            )))
+        }
     }
-    let files = vec![GeneratedFile {
-        relative_path: "backend/models.rs".to_string(),
-        contents: lines.join("\n"),
-    }];
+    Ok(())
+}
+
+fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let names = declaration_names(ir);
+    let symbols = module_symbols(ir);
+    let mut module_names = BTreeMap::new();
+    for module in &ir.modules {
+        let name = rust_module_identifier(&module.name)?;
+        if module_names.values().any(|existing| existing == &name) {
+            return Err(PluginError::Unsupported(format!(
+                "two TypeScript sources map to the same Rust module name `{name}`"
+            )));
+        }
+        module_names.insert(module.name.clone(), name);
+    }
+
+    let mut root = Vec::new();
+    let mut files = Vec::new();
+    for module in &ir.modules {
+        let module_name = module_names
+            .get(&module.name)
+            .expect("module name is registered");
+        let module_path = module_relative_path(&module.name, "rs")?;
+        root.push(format!("#[path = \"{module_path}\"]"));
+        root.push(format!("pub mod {module_name};"));
+        root.push(String::new());
+
+        let mut lines = Vec::new();
+        let mut references = std::collections::BTreeSet::new();
+        for declaration in &module.declarations {
+            collect_declaration_references(declaration, &mut references);
+        }
+        let local_names = module
+            .declarations
+            .iter()
+            .map(|declaration| declaration.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut imports = std::collections::BTreeSet::new();
+        let mut imported_from = BTreeMap::<String, String>::new();
+        for reference in references {
+            let Some((owner, name)) = symbols.get(&reference) else {
+                continue;
+            };
+            if owner == &module.name {
+                continue;
+            }
+            if local_names.contains(name.as_str()) {
+                return Err(PluginError::Unsupported(format!(
+                    "imported name `{name}` collides with a declaration in `{}`",
+                    module.name
+                )));
+            }
+            if let Some(existing) = imported_from.insert(name.clone(), owner.clone()) {
+                if &existing != owner {
+                    return Err(PluginError::Unsupported(format!(
+                        "name `{name}` is imported from both `{existing}` and `{owner}`"
+                    )));
+                }
+            }
+            let owner_module = module_names.get(owner).ok_or_else(|| {
+                PluginError::InvalidInput(format!("missing Rust module for `{owner}`"))
+            })?;
+            imports.insert(format!("use crate::{owner_module}::{name};"));
+        }
+        if !imports.is_empty() {
+            lines.extend(imports);
+            lines.push(String::new());
+        }
+        let mut declarations = module.declarations.iter().collect::<Vec<_>>();
+        declarations.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut emitted = std::collections::BTreeSet::new();
+        for declaration in declarations {
+            if !emitted.insert(declaration.name.clone()) {
+                return Err(PluginError::Unsupported(format!(
+                    "duplicate declaration name `{}` in `{}`",
+                    declaration.name, module.name
+                )));
+            }
+            emit_rust_declaration(declaration, &names, &mut lines)?;
+            lines.push(String::new());
+        }
+        files.push(GeneratedFile {
+            relative_path: format!("backend/{module_path}"),
+            contents: lines.join("\n"),
+        });
+    }
+    files.insert(
+        0,
+        GeneratedFile {
+            relative_path: "backend/lib.rs".to_string(),
+            contents: root.join("\n"),
+        },
+    );
     validate_generated_files(&files)?;
     Ok(files)
 }
@@ -1660,8 +2166,8 @@ fn generate_module_files(
         ));
     }
     match target {
-        ModuleTarget::PythonDataclasses => generate_python_module(ir),
-        ModuleTarget::RustModule => generate_rust_module(ir),
+        ModuleTarget::PythonDataclasses => generate_python_project(ir),
+        ModuleTarget::RustModule => generate_rust_project(ir),
     }
 }
 
@@ -1915,7 +2421,11 @@ impl UniversalApplication {
                     .strip_prefix("backend")
                     .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
                 let relative_path = Path::new(role).join(relative_path);
-                write_file(&staging_guard.path().join(&relative_path), &file.contents)?;
+                let generated_path = staging_guard.path().join(&relative_path);
+                if let Some(parent) = generated_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                write_file(&generated_path, &file.contents)?;
                 files.push(relative_path.to_string_lossy().replace('\\', "/"));
             }
             if *target == ModuleTarget::PythonDataclasses {
@@ -2449,6 +2959,97 @@ export function classify(value: number): string {
             python_run.status.success(),
             "generated Python failed: {}",
             String::from_utf8_lossy(&python_run.stderr)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn converts_multi_file_projects_preserving_structure_and_cross_file_imports() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(
+            source.join("src/types.ts"),
+            "export interface Profile { name: string; }\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("src/app.ts"),
+            "import type { Profile } from \"./types\";\nexport function label(profile: Profile): string {\n  return profile.name;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("main.ts"),
+            "import { label } from \"./src/app\";\nimport type { Profile } from \"./src/types\";\nexport function run(profile: Profile): string {\n  return label(profile);\n}\n",
+        )
+        .unwrap();
+        let output = root.join("generated");
+
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &output)
+            .unwrap();
+
+        for path in [
+            "backend/__init__.py",
+            "backend/src/__init__.py",
+            "backend/src/types.py",
+            "backend/src/app.py",
+            "backend/main.py",
+            "shared/lib.rs",
+            "shared/src/types.rs",
+            "shared/src/app.rs",
+            "shared/main.rs",
+        ] {
+            assert!(output.join(path).is_file(), "missing {path}");
+        }
+        let app = fs::read_to_string(output.join("backend/src/app.py")).unwrap();
+        assert!(app.contains("from .types import Profile"), "{app}");
+        let main = fs::read_to_string(output.join("backend/main.py")).unwrap();
+        assert!(main.contains("from .src.app import label"), "{main}");
+        assert!(main.contains("from .src.types import Profile"), "{main}");
+        let rust_main = fs::read_to_string(output.join("shared/main.rs")).unwrap();
+        assert!(
+            rust_main.contains("use crate::src_app::label;"),
+            "{rust_main}"
+        );
+        assert!(
+            rust_main.contains("use crate::src_types::Profile;"),
+            "{rust_main}"
+        );
+
+        let python_run = std::process::Command::new("python")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, '.'); import backend.main as m; assert m.run(m.Profile('x')) == 'x'",
+            ])
+            .current_dir(&output)
+            .output()
+            .unwrap();
+        assert!(
+            python_run.status.success(),
+            "generated Python project failed: {}",
+            String::from_utf8_lossy(&python_run.stderr)
+        );
+
+        let compile = std::process::Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--crate-name=universal_project_validation",
+                "--out-dir",
+            ])
+            .arg(&root)
+            .arg(output.join("shared/lib.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust project did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
         );
 
         fs::remove_dir_all(root).unwrap();
