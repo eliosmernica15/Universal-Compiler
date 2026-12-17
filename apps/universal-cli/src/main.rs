@@ -1,10 +1,11 @@
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, CreateTaskResult,
     DetailedTask, ErrorData, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-    GetTaskParams, GetTaskResult, Implementation, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, ProgressNotificationParam, ProgressToken,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, UpdateTaskParams,
+    GetTaskParams, GetTaskResult, Implementation, InputRequiredResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ProgressNotificationParam,
+    ProgressToken, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus,
+    UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::task_manager::{TaskContext, TaskExit, TaskFuture, TaskManager, TaskOptions};
@@ -2560,40 +2561,44 @@ struct StartConversionOptions {
     task_id: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
-struct ConversionElicitation {
-    /// Conversion target: one of python-pydantic, rust-struct, or both
-    target: String,
-    /// New output directory, relative to the MCP startup root
-    output: String,
+const CONVERSION_INPUT_KEY: &str = "conversion-parameters";
+const CONVERSION_REQUEST_STATE_PREFIX: &str = "universal-conversion-v1:";
+
+fn conversion_request_state(source: Option<&str>) -> String {
+    format!(
+        "{CONVERSION_REQUEST_STATE_PREFIX}{}",
+        source.unwrap_or_default()
+    )
 }
 
-rmcp::elicit_safe!(ConversionElicitation);
+fn source_from_request_state(state: Option<&str>) -> Option<String> {
+    state
+        .and_then(|state| state.strip_prefix(CONVERSION_REQUEST_STATE_PREFIX))
+        .filter(|source| !source.is_empty())
+        .map(str::to_string)
+}
 
-impl ConversionElicitation {
-    fn to_spec_toml(&self) -> Result<String, String> {
-        let mut targets = String::new();
-        match self.target.as_str() {
-            "python-pydantic" => {
-                targets.push_str("[targets.backend]\nlanguage = \"python\"\nframework = \"pydantic\"\nplatform = \"server\"\n");
-            }
-            "rust-struct" => {
-                targets
-                    .push_str("[targets.backend]\nlanguage = \"rust\"\nplatform = \"library\"\n");
-            }
-            "both" => {
-                targets.push_str("[targets.backend]\nlanguage = \"python\"\nframework = \"pydantic\"\nplatform = \"server\"\n\n[targets.shared]\nlanguage = \"rust\"\nplatform = \"library\"\n");
-            }
-            other => {
-                return Err(format!(
-                    "conversion target `{other}` must be python-pydantic, rust-struct, or both"
-                ))
-            }
+fn conversion_spec_for_target(target: &str) -> Result<String, String> {
+    let mut targets = String::new();
+    match target {
+        "python-pydantic" => {
+            targets.push_str("[targets.backend]\nlanguage = \"python\"\nframework = \"pydantic\"\nplatform = \"server\"\n");
         }
-        Ok(format!(
-            "schema_version = 1\n\n[project]\nname = \"mcp-elicited-conversion\"\nmode = \"convert\"\n\n{targets}\n[output]\nstrategy = \"new-directory\"\n"
-        ))
+        "rust-struct" => {
+            targets.push_str("[targets.backend]\nlanguage = \"rust\"\nplatform = \"library\"\n");
+        }
+        "both" => {
+            targets.push_str("[targets.backend]\nlanguage = \"python\"\nframework = \"pydantic\"\nplatform = \"server\"\n\n[targets.shared]\nlanguage = \"rust\"\nplatform = \"library\"\n");
+        }
+        other => {
+            return Err(format!(
+                "conversion target `{other}` must be python-pydantic, rust-struct, or both"
+            ))
+        }
     }
+    Ok(format!(
+        "schema_version = 1\n\n[project]\nname = \"mcp-elicited-conversion\"\nmode = \"convert\"\n\n{targets}\n[output]\nstrategy = \"new-directory\"\n"
+    ))
 }
 
 struct McpJobExecution {
@@ -4078,6 +4083,7 @@ impl McpServer {
                 "scaffold_targets": ["react-typescript", "python-fastapi"],
                 "semantic_source_conversion": false,
                 "mcp_features": ["bounded-jobs", "job-polling", "safe-boundary-cancellation", "tasks-extension", "progress-notifications", "elicitation"],
+                "mcp_elicitation_requires_protocol": "2026-07-28",
                 "partial_structural_conversion_pairs": [
                     "typescript->python-pydantic",
                     "typescript->rust-struct"
@@ -5191,6 +5197,7 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                 "mcp_tasks": true,
                 "mcp_job_progress_notifications": true,
                 "mcp_elicitation": true,
+                "mcp_elicitation_requires_protocol": "2026-07-28",
                 "mcp_external_approval": false
             })
             .to_string(),
@@ -5413,8 +5420,8 @@ struct McpSdkHandler {
 }
 
 impl McpSdkHandler {
-    fn ensure_initialized(&self) -> Result<(), ErrorData> {
-        if self.initialized.load(Ordering::Acquire) {
+    fn ensure_initialized(&self, context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        if self.initialized.load(Ordering::Acquire) || context.meta.protocol_version().is_some() {
             Ok(())
         } else {
             Err(ErrorData::invalid_request(
@@ -5483,39 +5490,96 @@ impl McpSdkHandler {
         Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
     }
 
-    async fn complete_conversion_arguments(
+    fn complete_conversion_arguments(
         &self,
         context: &RequestContext<RoleServer>,
         arguments: &mut serde_json::Value,
-    ) -> Result<(), serde_json::Value> {
+        request: &CallToolRequestParams,
+    ) -> Result<Option<InputRequiredResult>, serde_json::Value> {
+        if let Some(responses) = &request.input_responses {
+            let response = responses.get(CONVERSION_INPUT_KEY).ok_or_else(|| {
+                error_value("invalid_arguments", "conversion input response is missing")
+            })?;
+            if response["action"].as_str() != Some("accept") {
+                return Err(error_value(
+                    "elicitation_declined",
+                    "conversion parameters were not provided",
+                ));
+            }
+            let content = &response["content"];
+            let target = content["target"].as_str().ok_or_else(|| {
+                error_value("invalid_arguments", "elicited conversion target is missing")
+            })?;
+            let output = content["output"].as_str().ok_or_else(|| {
+                error_value("invalid_arguments", "elicited output directory is missing")
+            })?;
+            let toml = conversion_spec_for_target(target)
+                .map_err(|message| error_value("invalid_elicitation", &message))?;
+            if !arguments.is_object() {
+                *arguments = serde_json::json!({});
+            }
+            arguments["toml"] = serde_json::Value::String(toml);
+            if arguments.get("output").is_none() {
+                arguments["output"] = serde_json::Value::String(output.to_string());
+            }
+            if arguments.get("source").is_none() {
+                if let Some(source) = source_from_request_state(request.request_state.as_deref()) {
+                    arguments["source"] = serde_json::Value::String(source);
+                }
+            }
+            return Ok(None);
+        }
         if arguments.get("toml").is_some() {
-            return Ok(());
+            return Ok(None);
         }
-        if !arguments.is_object() {
-            *arguments = serde_json::json!({});
-        }
-        let elicited = context
-            .peer
-            .elicit::<ConversionElicitation>(
-                "UNIVERSAL needs the conversion target and output directory to start this job.",
-            )
-            .await
-            .map_err(|error| error_value("elicitation_failed", &error.to_string()))?;
-        let Some(elicited) = elicited else {
+        let supports_form = context
+            .client_capabilities()
+            .and_then(|capabilities| capabilities.elicitation)
+            .and_then(|elicitation| elicitation.form)
+            .is_some();
+        if !supports_form {
             return Err(error_value(
-                "elicitation_declined",
-                "conversion parameters were not provided",
+                "invalid_arguments",
+                "toml is required as a string because the client does not support form elicitation",
             ));
-        };
-        arguments["toml"] = serde_json::Value::String(
-            elicited
-                .to_spec_toml()
-                .map_err(|message| error_value("invalid_elicitation", &message))?,
-        );
-        if arguments.get("output").is_none() {
-            arguments["output"] = serde_json::Value::String(elicited.output.clone());
         }
-        Ok(())
+        let input_required: InputRequiredResult = serde_json::from_value(serde_json::json!({
+            "resultType": "input_required",
+            "inputRequests": {
+                CONVERSION_INPUT_KEY: {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "UNIVERSAL needs the conversion target and output directory to start this job.",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {
+                                "target": {
+                                    "type": "string",
+                                    "title": "Conversion target",
+                                    "enum": ["python-pydantic", "rust-struct", "both"]
+                                },
+                                "output": {
+                                    "type": "string",
+                                    "title": "New output directory"
+                                }
+                            },
+                            "required": ["target", "output"]
+                        }
+                    }
+                }
+            },
+            "requestState": conversion_request_state(
+                arguments.get("source").and_then(|value| value.as_str())
+            )
+        }))
+        .map_err(|error| {
+            error_value(
+                "internal_error",
+                &format!("invalid elicitation request: {error}"),
+            )
+        })?;
+        Ok(Some(input_required))
     }
 }
 
@@ -5547,15 +5611,15 @@ impl ServerHandler for McpSdkHandler {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2026_07_28))
     }
 
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         decode_mcp_model::<ListToolsResult>(
             serde_json::json!({"tools":mcp_tools()}),
             "MCP tool catalog",
@@ -5567,17 +5631,19 @@ impl ServerHandler for McpSdkHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         let mut arguments = request
             .arguments
+            .clone()
             .map(serde_json::Value::Object)
             .unwrap_or(serde_json::Value::Null);
         if request.name == "universal_start_conversion" {
-            if let Err(error) = self
-                .complete_conversion_arguments(&context, &mut arguments)
-                .await
-            {
-                return tool_result_response(error);
+            match self.complete_conversion_arguments(&context, &mut arguments, &request) {
+                Ok(Some(input_required)) => {
+                    return Ok(CallToolResponse::InputRequired(input_required))
+                }
+                Ok(None) => {}
+                Err(error) => return tool_result_response(error),
             }
         }
         let progress_token = context.meta.get_progress_token();
@@ -5593,9 +5659,9 @@ impl ServerHandler for McpSdkHandler {
     async fn get_task(
         &self,
         request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         match self.server.tasks.get_task(&request.task_id) {
             Ok(task) => Ok(GetTaskResult::new(task)),
             Err(error) => match self.server.recovered_task(&request.task_id) {
@@ -5611,9 +5677,9 @@ impl ServerHandler for McpSdkHandler {
     async fn update_task(
         &self,
         request: UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         self.server
             .tasks
             .update_task(&request.task_id, request.input_responses)
@@ -5623,9 +5689,9 @@ impl ServerHandler for McpSdkHandler {
     async fn cancel_task(
         &self,
         request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         if self.server.tasks.cancel_task(&request.task_id).is_ok() {
             return Ok(());
         }
@@ -5637,9 +5703,9 @@ impl ServerHandler for McpSdkHandler {
     async fn list_resources(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         decode_mcp_model::<ListResourcesResult>(
             serde_json::json!({"resources":mcp_resources()}),
             "MCP resource catalog",
@@ -5649,9 +5715,9 @@ impl ServerHandler for McpSdkHandler {
     async fn list_resource_templates(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         decode_mcp_model::<ListResourceTemplatesResult>(
             serde_json::json!({"resourceTemplates":[{
                 "uriTemplate":"universal://jobs/{job_id}",
@@ -5666,9 +5732,9 @@ impl ServerHandler for McpSdkHandler {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         let Some((mime, text)) = read_mcp_resource(&self.server, &request.uri) else {
             return Err(ErrorData::resource_not_found("resource not found", None));
         };
@@ -5684,9 +5750,9 @@ impl ServerHandler for McpSdkHandler {
     async fn list_prompts(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         decode_mcp_model::<ListPromptsResult>(
             serde_json::json!({"prompts":mcp_prompts()}),
             "MCP prompt catalog",
@@ -5696,9 +5762,9 @@ impl ServerHandler for McpSdkHandler {
     async fn get_prompt(
         &self,
         request: GetPromptRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
-        self.ensure_initialized()?;
+        self.ensure_initialized(&context)?;
         let Some((description, prompt)) = mcp_prompt(&request.name) else {
             return Err(ErrorData::invalid_params("unknown prompt", None));
         };

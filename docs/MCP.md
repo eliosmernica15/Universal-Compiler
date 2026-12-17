@@ -26,11 +26,14 @@ On stdio disconnect, active jobs are asked to cancel before publishing and the s
 their safe completion before exiting.
 
 The stdio server uses the official Rust MCP SDK (`rmcp` 3.15.0) transport and service APIs. It
-responds using MCP protocol version `2025-11-25`; an unsupported requested version is answered
-with this version rather than being echoed as if supported. Requests are newline-delimited
+answers the `initialize` handshake with protocol version `2025-11-25` (the newest revision that
+still carries an `initialize` handshake) and accepts per-request metadata for
+`2026-07-28` in discover/inline-lifecycle sessions. An unsupported requested version is answered
+with the handshake version rather than being echoed as if supported. Requests are newline-delimited
 JSON-RPC messages limited to 1 MiB. The SDK drops an oversized line and continues with subsequent
-input. The server requires `initialize` with protocol, capability, and client identity fields,
-followed by `notifications/initialized`, before servicing other requests.
+input. The legacy handshake requires `initialize` with protocol, capability, and client identity
+fields, followed by `notifications/initialized`, before servicing other requests; inline-lifecycle
+requests declare their protocol version in `_meta` and do not need the handshake.
 Run `universal mcp --doctor` to launch a local child server and check its handshake and advertised
 tool, resource, resource-template, and prompt catalogs without invoking project operations.
 
@@ -57,8 +60,11 @@ issue any). Terminal task state is also recoverable after a server restart from 
 workspace-scoped job record. When a client supplies a progress token, the server emits
 `notifications/progress` updates as the job moves through planning, conversion, and publishing.
 If `toml` or `output` is missing from `universal_start_conversion` and the client declares form
-elicitation, the server requests the conversion target and output directory interactively
-instead of failing. Elicitation is never used to approve destructive operations.
+elicitation, the server requests the conversion target and output directory through the SEP-2322
+MRTR input-request flow instead of failing. MRTR results require the `2026-07-28` protocol
+revision, so clients on the legacy `initialize` session (which negotiates at most `2025-11-25`)
+receive an explicit error and must pass `toml`/`output` directly. Elicitation is never used to
+approve destructive operations.
 
 Current tools (33):
 

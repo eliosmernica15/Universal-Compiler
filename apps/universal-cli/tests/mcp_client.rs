@@ -13,7 +13,8 @@ use rmcp::model::{
     ProgressToken, RequestParamsMeta, TaskPayload, TaskStatus,
 };
 use rmcp::service::{
-    MaybeSendFuture, NotificationContext, RequestContext, RoleClient, RunningService, ServiceExt,
+    ClientLifecycleMode, ClientServiceExt, MaybeSendFuture, NotificationContext, RequestContext,
+    RoleClient, RunningService, ServiceExt,
 };
 use rmcp::transport::TokioChildProcess;
 use rmcp::ClientHandler;
@@ -26,16 +27,22 @@ const CONVERSION_SPEC: &str = "schema_version = 1\n[project]\nname = \"acceptanc
 
 #[derive(Clone, Default)]
 struct AcceptanceClient {
+    declare_tasks: bool,
     progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
     elicitations: Arc<Mutex<Vec<String>>>,
 }
 
 impl ClientHandler for AcceptanceClient {
     fn get_info(&self) -> ClientConfig {
-        let mut capabilities = ClientCapabilities::builder().enable_tasks().build();
+        let mut capabilities = if self.declare_tasks {
+            ClientCapabilities::builder().enable_tasks().build()
+        } else {
+            ClientCapabilities::default()
+        };
         capabilities.elicitation =
             Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
-        let mut info = ClientConfig::default();
+        let mut info = ClientConfig::default()
+            .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28);
         info.capabilities = capabilities;
         info
     }
@@ -91,7 +98,29 @@ fn state_directory_name() -> &'static str {
     }
 }
 
-async fn spawn_client(root: &Path, state_root: &Path) -> (AcceptanceService, AcceptanceClient) {
+async fn spawn_client(
+    root: &Path,
+    state_root: &Path,
+    declare_tasks: bool,
+) -> (AcceptanceService, AcceptanceClient) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_universal"));
+    command
+        .args(["mcp", "--stdio", "--allow-new-output"])
+        .current_dir(root)
+        .env(state_directory_name(), state_root);
+    let transport = TokioChildProcess::new(command).unwrap();
+    let handler = AcceptanceClient {
+        declare_tasks,
+        ..Default::default()
+    };
+    let service = handler.clone().serve(transport).await.unwrap();
+    (service, handler)
+}
+
+async fn spawn_discover_client(
+    root: &Path,
+    state_root: &Path,
+) -> (AcceptanceService, AcceptanceClient) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_universal"));
     command
         .args(["mcp", "--stdio", "--allow-new-output"])
@@ -99,7 +128,16 @@ async fn spawn_client(root: &Path, state_root: &Path) -> (AcceptanceService, Acc
         .env(state_directory_name(), state_root);
     let transport = TokioChildProcess::new(command).unwrap();
     let handler = AcceptanceClient::default();
-    let service = handler.clone().serve(transport).await.unwrap();
+    let service = handler
+        .clone()
+        .serve_with_lifecycle(
+            transport,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await
+        .unwrap();
     (service, handler)
 }
 
@@ -150,7 +188,7 @@ async fn external_client_runs_a_task_with_progress_and_recovers_it_after_restart
         "export interface AcceptanceModel { id: string; }",
     )
     .unwrap();
-    let (client, handler) = spawn_client(&root, &state_root).await;
+    let (client, handler) = spawn_client(&root, &state_root, true).await;
 
     let server_info = client.peer_info().unwrap();
     assert!(
@@ -238,7 +276,7 @@ async fn external_client_runs_a_task_with_progress_and_recovers_it_after_restart
     }
 
     client.cancel().await.unwrap();
-    let (restarted, _) = spawn_client(&root, &state_root).await;
+    let (restarted, _) = spawn_client(&root, &state_root, true).await;
     let recovered = restarted
         .get_task(GetTaskParams::new(&task_id))
         .await
@@ -271,23 +309,46 @@ async fn external_client_elicits_missing_conversion_parameters() {
         "export interface ElicitedModel { id: string; }",
     )
     .unwrap();
-    let (client, handler) = spawn_client(&root, &state_root).await;
+    let (client, handler) = spawn_discover_client(&root, &state_root).await;
 
-    let task_id = task_id_from(
-        client
-            .call_tool_once(tool(
-                "universal_start_conversion",
-                serde_json::json!({"source":"source"}),
-            ))
-            .await
-            .unwrap(),
-    );
+    let started = client
+        .call_tool(tool(
+            "universal_start_conversion",
+            serde_json::json!({"source":"source"}),
+        ))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
     assert!(
         !handler.elicitations.lock().unwrap().is_empty(),
         "the server should have elicited the missing conversion parameters"
     );
-    let completed = wait_for_task(&client, &task_id).await;
-    assert_eq!(completed.status(), TaskStatus::Completed, "{completed:?}");
+    assert_eq!(started["ok"], true, "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = client
+            .call_tool(tool(
+                "universal_get_job_status",
+                serde_json::json!({"job_id":job_id}),
+            ))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        match status["job"]["status"].as_str() {
+            Some("succeeded") => break,
+            Some("failed" | "cancelled") => panic!("elicited conversion failed: {status}"),
+            _ => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "elicited conversion did not finish: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         root.join("elicited-output/backend/models.rs").is_file(),
         "the elicited output path should contain generated Rust"
@@ -308,7 +369,7 @@ async fn external_client_observes_failures_and_safe_cancellation() {
         "export interface CancelModel { id: string; }",
     )
     .unwrap();
-    let (client, _handler) = spawn_client(&root, &state_root).await;
+    let (client, _handler) = spawn_client(&root, &state_root, true).await;
 
     let failed_task = task_id_from(
         client
