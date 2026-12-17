@@ -938,6 +938,9 @@ async fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         Some(Commands::JobsStatus(job_id, json)) => {
+            if !valid_persisted_job_id(&job_id) {
+                return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
+            }
             let path = std::env::temp_dir()
                 .join(".universal-cache")
                 .join("jobs-v1")
@@ -961,6 +964,9 @@ async fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         Some(Commands::JobsCancel(job_id, json)) => {
+            if !valid_persisted_job_id(&job_id) {
+                return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
+            }
             let path = std::env::temp_dir()
                 .join(".universal-cache")
                 .join("jobs-v1")
@@ -2118,7 +2124,7 @@ fn run_conversion_job(
             return;
         }
     };
-    if cancel_requested.load(Ordering::Acquire) {
+    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&id) {
         complete_mcp_job(
             &registry,
             &id,
@@ -2169,7 +2175,7 @@ fn run_conversion_job(
             job.progress = 30;
         }
     });
-    if cancel_requested.load(Ordering::Acquire) {
+    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&id) {
         complete_mcp_job(
             &registry,
             &id,
@@ -2191,7 +2197,7 @@ fn run_conversion_job(
             &spec,
             &destination,
             &plan.data.source_fingerprint,
-            || cancel_requested.load(Ordering::Acquire),
+            || cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&publish_id),
             || {
                 update_mcp_job(&publish_registry, &publish_id, |job| {
                     job.phase = "publishing".to_string();
@@ -2250,6 +2256,26 @@ fn run_conversion_job(
             Some(mcp_job_error("conversion_failed", &error.to_string())),
         ),
     }
+}
+
+fn read_persisted_mcp_job(id: &str) -> Option<serde_json::Value> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    let root = std::env::temp_dir()
+        .join(".universal-cache")
+        .join("jobs-v1");
+    let canonical_root = root.canonicalize().ok()?;
+    let path = root.join(format!("{id}.json"));
+    let canonical_path = path.canonicalize().ok()?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(canonical_path).ok()?).ok()
 }
 
 fn persist_mcp_job(job: &McpJob) {
@@ -2448,6 +2474,11 @@ impl McpServer {
             }
             jobs.insert(job_id.clone(), job);
         }
+        if let Ok(jobs) = self.jobs.lock() {
+            if let Some(job) = jobs.get(&job_id) {
+                persist_mcp_job(job);
+            }
+        }
 
         let registry = self.jobs.clone();
         let active_jobs = self.active_jobs.clone();
@@ -2501,12 +2532,42 @@ impl McpServer {
             .map(McpJob::status_value)
             .collect::<Result<Vec<_>, _>>();
         match summaries {
-            Ok(jobs) => serde_json::json!({
-                "ok": true,
-                "status": "listed",
-                "schema_version": 1,
-                "jobs": jobs
-            }),
+            Ok(mut summaries) => {
+                let root = std::env::temp_dir()
+                    .join(".universal-cache")
+                    .join("jobs-v1");
+                if let Ok(entries) = std::fs::read_dir(&root) {
+                    for entry in entries.flatten().take(MAX_MCP_JOBS) {
+                        if entry.path().extension().and_then(|value| value.to_str()) != Some("json")
+                        {
+                            continue;
+                        }
+                        if let Ok(bytes) = std::fs::read(entry.path()) {
+                            if let Ok(job) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                                let id = job["job_id"].as_str();
+                                if id.is_some_and(|id| {
+                                    !summaries
+                                        .iter()
+                                        .any(|item| item["job_id"].as_str() == Some(id))
+                                }) {
+                                    summaries.push(job);
+                                }
+                            }
+                        }
+                    }
+                }
+                summaries.sort_by(|left, right| {
+                    right["created_at_unix_ms"]
+                        .as_u64()
+                        .cmp(&left["created_at_unix_ms"].as_u64())
+                });
+                serde_json::json!({
+                    "ok": true,
+                    "status": "listed",
+                    "schema_version": 1,
+                    "jobs": summaries
+                })
+            }
             Err(error) => error_value("job_status_failed", &error),
         }
     }
@@ -2531,7 +2592,15 @@ impl McpServer {
                 }),
                 Err(error) => error_value("job_status_failed", &error),
             },
-            None => error_value("job_not_found", "job ID is unknown or has expired"),
+            None => match read_persisted_mcp_job(id) {
+                Some(job) => serde_json::json!({
+                    "ok": true,
+                    "status": "retrieved",
+                    "schema_version": 1,
+                    "job": job
+                }),
+                None => error_value("job_not_found", "job ID is unknown or has expired"),
+            },
         }
     }
 
@@ -2765,8 +2834,12 @@ impl McpServer {
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
                 if let (Some(challenge_id), Some(approval_token)) = (
-                    arguments.get("challenge_id").and_then(|value| value.as_str()),
-                    arguments.get("approval_token").and_then(|value| value.as_str()),
+                    arguments
+                        .get("challenge_id")
+                        .and_then(|value| value.as_str()),
+                    arguments
+                        .get("approval_token")
+                        .and_then(|value| value.as_str()),
                 ) {
                     return match consume_approval_challenge(challenge_id, approval_token) {
                         Ok(challenge) => serde_json::json!({
@@ -2793,10 +2866,67 @@ impl McpServer {
                 }
             }
             "universal_retry_job" => self.retry_job(arguments),
-            "universal_restore_backup" => error_value(
-                "approval_required",
-                "backup restoration is unavailable through MCP; use the confirmation-gated CLI restore command",
-            ),
+            "universal_restore_backup" => {
+                let Some(backup_id) = arguments.get("backup_id").and_then(|value| value.as_str())
+                else {
+                    return error_value("invalid_arguments", "backup_id is required");
+                };
+                let Some(destination) = arguments
+                    .get("destination")
+                    .and_then(|value| value.as_str())
+                else {
+                    return error_value("invalid_arguments", "destination is required");
+                };
+                let Some(challenge_id) = arguments
+                    .get("challenge_id")
+                    .and_then(|value| value.as_str())
+                else {
+                    return error_value(
+                        "approval_required",
+                        "challenge_id and approval_token are required",
+                    );
+                };
+                let Some(approval_token) = arguments
+                    .get("approval_token")
+                    .and_then(|value| value.as_str())
+                else {
+                    return error_value(
+                        "approval_required",
+                        "challenge_id and approval_token are required",
+                    );
+                };
+                let challenge = match consume_approval_challenge(challenge_id, approval_token) {
+                    Ok(challenge) => challenge,
+                    Err(error) => return error_value("approval_rejected", &error),
+                };
+                if challenge["action"].as_str() != Some("restore-backup") {
+                    return error_value(
+                        "approval_rejected",
+                        "approval challenge is for a different action",
+                    );
+                }
+                let backup = match self.resolve_allowed_path(Some(backup_id)) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                let destination = match self.resolve_allowed_path(Some(destination)) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                let required_phrase = challenge["required_phrase"]
+                    .as_str()
+                    .unwrap_or("UNIVERSAL-RESTORE-CONFIRMED");
+                match UniversalApplication.restore_backup(&backup, &destination, required_phrase) {
+                    Ok(_) => serde_json::json!({
+                        "ok": true,
+                        "status": "restored",
+                        "schema_version": 1,
+                        "backup": backup,
+                        "destination": destination
+                    }),
+                    Err(error) => error_value("restore_failed", &error.to_string()),
+                }
+            }
             "universal_list_dependency_actions" => {
                 let plan = self.call_tool("universal_create_plan", arguments);
                 if plan.get("ok").and_then(|value| value.as_bool()) == Some(true) {
@@ -3140,6 +3270,13 @@ fn approval_cache_root() -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
+fn valid_persisted_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -3442,8 +3579,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_restore_backup",
-            "description":"Fail closed; backup restoration requires the separate confirmation-gated CLI command.",
-            "inputSchema":{"type":"object","properties":{"backup_id":{"type":"string"},"destination":{"type":"string"}},"required":["backup_id","destination"],"additionalProperties":false}
+            "description":"Restore a backup only after consuming a separate human approval challenge.",
+            "inputSchema":{"type":"object","properties":{"backup_id":{"type":"string"},"destination":{"type":"string"},"challenge_id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"approval_token":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"required":["backup_id","destination","challenge_id","approval_token"],"additionalProperties":false}
         },
         {
             "name":"universal_list_dependency_actions",
@@ -4447,6 +4584,47 @@ mod tests {
             &serde_json::json!({"plugin_id":"not-registered"}),
         );
         assert_eq!(missing["code"], "plugin_not_found");
+    }
+
+    #[test]
+    fn mcp_restore_requires_and_validates_a_human_approval_challenge() {
+        let root = temporary_root();
+        let server = McpServer::new(root.clone(), false);
+        let missing = server.call_tool(
+            "universal_restore_backup",
+            &serde_json::json!({
+                "backup_id":"backup",
+                "destination":"destination"
+            }),
+        );
+        assert_eq!(missing["code"], "approval_required");
+
+        let challenge = server.call_tool(
+            "universal_approve_plan",
+            &serde_json::json!({
+                "action":"restore-backup",
+                "exact_target":root.join("backup").to_string_lossy()
+            }),
+        );
+        assert_eq!(challenge["ok"], true);
+        assert_eq!(challenge["requires_approval"], true);
+        let challenge_id = challenge["approval_challenge"]["challenge_id"]
+            .as_str()
+            .unwrap();
+        let token = challenge["approval_challenge"]["approval_token"]
+            .as_str()
+            .unwrap();
+        let consumed = server.call_tool(
+            "universal_approve_plan",
+            &serde_json::json!({
+                "challenge_id":challenge_id,
+                "approval_token":token
+            }),
+        );
+        assert_eq!(consumed["ok"], true);
+        assert_eq!(consumed["status"], "approved");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

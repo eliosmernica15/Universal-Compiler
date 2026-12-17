@@ -71,7 +71,7 @@ Current tools (32):
 - `universal_preview_changes`
 - `universal_approve_plan`
 - `universal_retry_job`
-- `universal_restore_backup` (fail closed; local CLI restore only)
+- `universal_restore_backup` (approval-challenge-gated; validates and executes local backup restoration)
 - `universal_list_dependency_actions`
 - `universal_install_toolchain` (fail closed; installation unavailable)
 
