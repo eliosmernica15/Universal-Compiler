@@ -37,4 +37,5 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `version` / `license-report` | Print version/schema and current license-policy status. |
 
 Exit codes currently distinguish invalid arguments (2), unsupported operation (3), failed
-preflight (4), output conflict (7), and internal error (10).
+preflight (4), missing validation toolchain (5), validation failure (6), output conflict (7), and
+internal error (10).

@@ -76,5 +76,66 @@ fn validate_detects_generated_dtos_and_compiles_shared_rust_after_confirmation()
     assert_eq!(result["toolchains"]["node"], "not-required");
     assert_eq!(result["toolchains"]["python"], "not-required");
 
+    std::fs::write(shared.join("models.rs"), "pub struct Model { pub id: }\n").unwrap();
+    let failed = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "validate",
+            root.to_str().unwrap(),
+            "--run",
+            "--allow-execution",
+            "--confirm",
+            "UNIVERSAL-VALIDATE-CONFIRMED",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(6));
+    let result: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["status"], "validation-failed");
+    assert_eq!(result["build_status"], "failed");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn validate_reports_missing_rust_toolchain_with_a_distinct_exit_code() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        ".universal-validate-missing-toolchain-{}-{nonce}",
+        std::process::id()
+    ));
+    let shared = root.join("shared");
+    let empty_path = root.join("empty-path");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir(&empty_path).unwrap();
+    std::fs::write(
+        shared.join("models.rs"),
+        "pub struct Model { pub id: String }\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "validate",
+            root.to_str().unwrap(),
+            "--run",
+            "--allow-execution",
+            "--confirm",
+            "UNIVERSAL-VALIDATE-CONFIRMED",
+            "--json",
+        ])
+        .env("PATH", empty_path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["status"], "validation-failed");
+    assert_eq!(result["build_status"], "toolchain-missing");
+
     std::fs::remove_dir_all(root).unwrap();
 }

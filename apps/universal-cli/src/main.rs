@@ -17,6 +17,8 @@ use universal_project::{
 const EXIT_INVALID_ARGUMENT: i32 = 2;
 const EXIT_UNSUPPORTED: i32 = 3;
 const EXIT_FAILED_PREFLIGHT: i32 = 4;
+const EXIT_TOOLCHAIN_MISSING: i32 = 5;
+const EXIT_VALIDATION_FAILURE: i32 = 6;
 const EXIT_OUTPUT_CONFLICT: i32 = 7;
 const EXIT_INTERNAL_ERROR: i32 = 10;
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -1634,9 +1636,26 @@ fn run_validate(
         }
     }
     let checks_found = !commands.is_empty();
+    let validation_error = match build_status.as_str() {
+        "failed" => Some((
+            EXIT_VALIDATION_FAILURE,
+            "one or more confirmed validation commands failed".to_string(),
+        )),
+        "toolchain-missing" => Some((
+            EXIT_TOOLCHAIN_MISSING,
+            "a toolchain required for confirmed validation is unavailable".to_string(),
+        )),
+        _ => None,
+    };
     let result = serde_json::json!({
-        "ok": true,
-        "status": "inspected",
+        "ok": validation_error.is_none(),
+        "status": if validation_error.is_some() {
+            "validation-failed"
+        } else if run && checks_found {
+            "validated"
+        } else {
+            "inspected"
+        },
         "schema_version": 1,
         "build_status": build_status,
         "test_status": test_status,
@@ -1672,7 +1691,10 @@ fn run_validate(
                 .unwrap_or_else(|error| { format!("JSON formatting error: {error}") })
         );
     }
-    Ok(())
+    match validation_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 struct OutputValidationTargets {
