@@ -797,7 +797,9 @@ async fn run() -> Result<(), (i32, String)> {
         }
         Some(Commands::Languages) => {
             print_json(&serde_json::json!({
-                "implemented_frontends": [],
+                "implemented_frontends": [
+                    {"id":"typescript","status":"partial","notes":"Exported interfaces, type aliases, enums and typed functions with scope resolution; unsupported constructs block conversion."}
+                ],
                 "recognizable_extensions": ["c", "cpp", "csharp", "go", "java", "javascript", "kotlin", "python", "rust", "swift", "typescript"],
                 "warning": "Extension-based identification is not semantic parsing or conversion support."
             }));

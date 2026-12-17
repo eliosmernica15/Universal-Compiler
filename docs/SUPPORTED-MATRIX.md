@@ -19,8 +19,8 @@
 | Toolchain installation / project scripts | Not implemented | No installs or project scripts are run. |
 | Operation reports/provenance | Implemented for scaffold and DTO operations | Manifest, diagnostics, provenance, and Markdown report are emitted; arbitrary source semantic provenance remains unavailable. |
 | Locked dependency SBOM | Implemented | `universal sbom` emits CycloneDX 1.5 inventory for the locked workspace dependency graph with registry package checksums; it can include target-specific crates and is not a per-platform binary SBOM. License acceptability is verified separately by `cargo-deny`. |
-| Plugin manifest registry | Partial | Lists scaffold generators and both bounded DTO backends; dynamic plugin loading remains unavailable. |
-| MCP | Partial | Analysis/spec/plan/inspection/report tools, static catalogs/prompts, workspace-scoped persisted jobs and results, restart recovery, cross-process cancellation, retry, and backup restoration gated by expiring one-time local interactive approval are implemented. Official SDK elicitation/tasks, external-client acceptance, toolchain installation, and destructive in-place/Git worktree operations remain unavailable. |
+| Plugin manifest registry | Partial | Lists built-in records and installed dynamic plugins; dynamic plugin code runs only as a process-isolated executable, never inside the UNIVERSAL process. |
+| MCP | Partial | Analysis/spec/plan/inspection/report tools, static catalogs/prompts, workspace-scoped persisted jobs and results, restart recovery, cross-process cancellation, retry, SEP-2663 tasks, progress notifications, MRTR elicitation at `2026-07-28`, independent rmcp-client acceptance tests, and backup restoration gated by expiring one-time local interactive approval are implemented. Toolchain installation and destructive in-place/Git worktree operations remain unavailable. |
 
 “Generated” means files were emitted and published to a new directory. It does not mean built,
 tested, or validated.

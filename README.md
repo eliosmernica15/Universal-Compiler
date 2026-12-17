@@ -4,12 +4,14 @@ UNIVERSAL is a local, terminal-first Rust project analysis and deterministic sca
 It does not contain an AI model and does not send source code to hosted services.
 
 > **Current status:** early implementation. Project discovery, versioned TOML spec validation,
-> React + TypeScript and Python + FastAPI scaffolds, a narrow TypeScript interface to Pydantic
-> DTO converter, a narrow TypeScript interface to Rust struct converter, and a bounded MCP stdio
-> adapter are implemented. MCP is read-only by default, with explicitly enabled new-directory DTO
-> jobs. General,
-> semantics-preserving source-to-source conversion is not implemented. An experimental
-> compile-time plugin API exists, but external plugins are not loaded at runtime.
+> React + TypeScript and Python + FastAPI scaffolds, a bounded TypeScript DTO converter with
+> Pydantic and Rust struct backends, a semantic TypeScript module converter with Python
+> dataclass and Rust module backends, an rmcp-based MCP stdio server with SEP-2663 tasks,
+> progress, elicitation and external-client acceptance tests, journaled transactions with
+> recovery, and a process-isolated dynamic plugin runtime are implemented. General,
+> semantics-preserving project-wide source-to-source conversion across languages is not
+> implemented. Languages other than TypeScript are identified from manifests and extensions but
+> have no semantic frontend yet.
 
 ## Build and run
 

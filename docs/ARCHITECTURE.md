@@ -27,6 +27,7 @@ equivalence. The DTO lowering only accepts the documented subset in
 | `universal-config` | Strict schema-versioned TOML parsing and supported target validation. |
 | `universal-application` | Scaffold and DTO generation, plan caching, reports, output staging, replacement, backup, and restore. |
 | `universal-plugin-api` | Experimental compile-time plugin traits, manifests, diagnostic errors, and relative output-path validation. |
+| `universal-plugin-runtime` | Process-isolated dynamic plugin store, manifest validation, install/remove, and the bounded stdio JSON protocol. |
 | `universal-cli` | Command-line interface, interactive scaffold wizard, fixed-command validation, and partial MCP adapter. |
 
 ## Output and process boundaries
@@ -40,12 +41,17 @@ No dependency installation or project lifecycle script is run. Optional validati
 to fixed local compiler commands after explicit flags and confirmation; see
 [`TOOLCHAINS.md`](TOOLCHAINS.md).
 
-The MCP adapter restricts requested paths to its canonical startup directory. New-output DTO
+The MCP adapter restricts requested paths to its canonical startup directory. New-output
 conversion jobs are disabled by default and require an explicit `--allow-new-output` process
-option; arbitrary shell, replacement, and restore tools are unavailable. Jobs use polling rather
-than official-SDK task notifications. The adapter is a bounded first-party protocol subset, not
-the complete official MCP lifecycle.
+option; arbitrary shell and in-place replacement tools are unavailable. Backup restore is
+available only through an expiring, one-time approval that a local interactive CLI user must
+grant. Conversion jobs return SEP-2663 tasks to clients that declare the tasks extension, emit
+progress notifications when a progress token is supplied, and can elicit missing parameters
+through MRTR at protocol `2026-07-28`. The adapter negotiates the official MCP lifecycle with the
+SDK and is tested by an independent rmcp client; features not negotiated are reported
+explicitly rather than approximated.
 
 The Pydantic DTO backend implements the experimental target-backend contract. The TypeScript
 frontend and scaffold generators have not yet been migrated, and registry records remain
-separate from trait manifests. No external code is loaded; see [`PLUGINS.md`](PLUGINS.md).
+separate from trait manifests. Dynamic plugins are separate executables speaking a bounded JSON
+protocol; no external code is linked into the UNIVERSAL process. See [`PLUGINS.md`](PLUGINS.md).

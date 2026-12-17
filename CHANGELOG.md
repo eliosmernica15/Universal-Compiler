@@ -44,5 +44,22 @@
   through scaffold, output validation, and history after license/security audits, with both
   checksums verified before publishing. Release assets and binary/SBOM pairs are configured for
   pinned GitHub attestations.
-- Documented that general semantic conversion, external plugin loading, complete MCP
-  workflows, and dependency installation are not implemented.
+- Added strict semantic IR deserialization with round-trip tests, expanded IR nodes (unions,
+  intersections, generics, unary/index expressions, assignments, C-style and for-each loops,
+  break/continue), and a TypeScript semantic module frontend with real scope resolution.
+- Added Python dataclass and Rust module conversion backends for interfaces, aliases, enums, and
+  typed functions, with generated Python executed and generated Rust compiled by the test suite.
+- Implemented SEP-2663 MCP tasks for conversion jobs, progress notifications, MRTR elicitation
+  at protocol `2026-07-28`, task recovery after restart, and independent rmcp-client acceptance
+  tests covering discovery, planning, tasks, progress, elicitation, failure, cancellation, and
+  restart recovery.
+- Added journaled transactions for replacement and restore with `universal recover`, and a
+  read-only MCP transaction inspection tool.
+- Added the process-isolated dynamic plugin runtime (`universal-plugin-runtime`) with bounded
+  JSON-over-stdio protocol, manifest and path validation, timeouts, atomic install/replace/remove,
+  a conformance runner, and a fixture plugin exercised end-to-end.
+- Added a multi-select conversion wizard with compatibility warnings, explicit dependency
+  mapping, plan preview, confirmation, output inspection, and report paths, plus `watch` mode,
+  parallel parsing/target generation, and a bounded semantic module IR cache.
+- Documented that general multi-language project conversion, toolchain installation, and
+  cross-platform CI verification remain incomplete.
