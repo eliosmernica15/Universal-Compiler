@@ -151,6 +151,20 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
             }
         }
         StatementKind::While { body, .. } => collect_statement_names(body, names),
+        StatementKind::Assignment { .. } => {}
+        StatementKind::For {
+            initializer, body, ..
+        } => {
+            if let Some(initializer) = initializer {
+                collect_statement_names(initializer, names);
+            }
+            collect_statement_names(body, names);
+        }
+        StatementKind::ForEach { binding, body, .. } => {
+            names.insert(binding.id.clone(), binding.name.clone());
+            collect_statement_names(body, names);
+        }
+        StatementKind::Break | StatementKind::Continue => {}
     }
 }
 
@@ -165,7 +179,23 @@ fn python_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String>
         TypeRefKind::Named(id) => names.get(id)?.clone(),
         TypeRefKind::Array(inner) => format!("list[{}]", python_type(inner, names)?),
         TypeRefKind::Optional(inner) => format!("{} | None", python_type(inner, names)?),
-        TypeRefKind::Tuple(_) | TypeRefKind::Function { .. } => return None,
+        TypeRefKind::Union(variants) => variants
+            .iter()
+            .map(|variant| python_type(variant, names))
+            .collect::<Option<Vec<_>>>()?
+            .join(" | "),
+        TypeRefKind::Generic { base, arguments } => format!(
+            "{}[{}]",
+            python_type(base, names)?,
+            arguments
+                .iter()
+                .map(|argument| python_type(argument, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        TypeRefKind::Tuple(_) | TypeRefKind::Intersection(_) | TypeRefKind::Function { .. } => {
+            return None
+        }
     })
 }
 
@@ -188,7 +218,18 @@ fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
-        TypeRefKind::Function { .. } => return None,
+        TypeRefKind::Generic { base, arguments } => format!(
+            "{}<{}>",
+            rust_type(base, names)?,
+            arguments
+                .iter()
+                .map(|argument| rust_type(argument, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        TypeRefKind::Union(_) | TypeRefKind::Intersection(_) | TypeRefKind::Function { .. } => {
+            return None
+        }
     })
 }
 
@@ -236,6 +277,19 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
         ExpressionKind::Member { target, member } => {
             format!("{}.{}", python_expression(target, names)?, member)
         }
+        ExpressionKind::Unary { operator, operand } => format!(
+            "({}{})",
+            match operator {
+                universal_core::UnaryOperator::Negate => "-",
+                universal_core::UnaryOperator::Not => "not ",
+            },
+            python_expression(operand, names)?
+        ),
+        ExpressionKind::Index { target, index } => format!(
+            "{}[{}]",
+            python_expression(target, names)?,
+            python_expression(index, names)?
+        ),
     })
 }
 
@@ -294,6 +348,19 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
         ExpressionKind::Member { target, member } => {
             format!("{}.{}", rust_expression(target, names)?, member)
         }
+        ExpressionKind::Unary { operator, operand } => format!(
+            "({}{})",
+            match operator {
+                universal_core::UnaryOperator::Negate => "-",
+                universal_core::UnaryOperator::Not => "!",
+            },
+            rust_expression(operand, names)?
+        ),
+        ExpressionKind::Index { target, index } => format!(
+            "{}[{}]",
+            rust_expression(target, names)?,
+            rust_expression(index, names)?
+        ),
     })
 }
 
@@ -363,6 +430,52 @@ fn python_block(
                 ));
                 push_lines(body, indent + 1, lines, names)?;
             }
+            StatementKind::Assignment { target, value } => lines.push(format!(
+                "{prefix}{} = {}",
+                python_expression(target, names)?,
+                python_expression(value, names)?
+            )),
+            StatementKind::For {
+                initializer,
+                condition,
+                update,
+                body,
+            } => {
+                if let Some(initializer) = initializer {
+                    push_lines(initializer, indent, lines, names)?;
+                }
+                let condition = match condition
+                    .as_ref()
+                    .map(|condition| python_expression(condition, names))
+                {
+                    Some(Some(condition)) => condition,
+                    Some(None) => return None,
+                    None => "True".to_string(),
+                };
+                lines.push(format!("{prefix}while {condition}:"));
+                push_lines(body, indent + 1, lines, names)?;
+                if let Some(update) = update {
+                    lines.push(format!(
+                        "{}{}",
+                        "    ".repeat(indent + 1),
+                        python_expression(update, names)?
+                    ));
+                }
+            }
+            StatementKind::ForEach {
+                binding,
+                iterable,
+                body,
+            } => {
+                lines.push(format!(
+                    "{prefix}for {} in {}:",
+                    binding.name,
+                    python_expression(iterable, names)?
+                ));
+                push_lines(body, indent + 1, lines, names)?;
+            }
+            StatementKind::Break => lines.push(format!("{prefix}break")),
+            StatementKind::Continue => lines.push(format!("{prefix}continue")),
         }
         Some(())
     }
@@ -370,23 +483,68 @@ fn python_block(
     Some(())
 }
 
+fn collected_assigned_ids(
+    statement: &Statement,
+    assigned: &mut std::collections::BTreeSet<String>,
+) {
+    match &statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                collected_assigned_ids(statement, assigned);
+            }
+        }
+        StatementKind::Assignment { target, .. } => {
+            if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+                assigned.insert(declaration_id.clone());
+            }
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collected_assigned_ids(then_branch, assigned);
+            if let Some(branch) = else_branch {
+                collected_assigned_ids(branch, assigned);
+            }
+        }
+        StatementKind::While { body, .. } => collected_assigned_ids(body, assigned),
+        StatementKind::For {
+            initializer, body, ..
+        } => {
+            if let Some(initializer) = initializer {
+                collected_assigned_ids(initializer, assigned);
+            }
+            collected_assigned_ids(body, assigned);
+        }
+        StatementKind::ForEach { body, .. } => collected_assigned_ids(body, assigned),
+        StatementKind::Let { .. }
+        | StatementKind::Expression { .. }
+        | StatementKind::Return { .. }
+        | StatementKind::Break
+        | StatementKind::Continue => {}
+    }
+}
+
 fn rust_block(
     statement: &Statement,
     indent: usize,
     lines: &mut Vec<String>,
     names: &BTreeMap<String, String>,
+    assigned: &std::collections::BTreeSet<String>,
 ) -> Option<()> {
     fn push_lines(
         statement: &Statement,
         indent: usize,
         lines: &mut Vec<String>,
         names: &BTreeMap<String, String>,
+        assigned: &std::collections::BTreeSet<String>,
     ) -> Option<()> {
         let prefix = "    ".repeat(indent);
         match &statement.kind {
             StatementKind::Block { statements } => {
                 for statement in statements {
-                    push_lines(statement, indent, lines, names)?;
+                    push_lines(statement, indent, lines, names, assigned)?;
                 }
             }
             StatementKind::Let {
@@ -394,14 +552,21 @@ fn rust_block(
                 initializer,
             } => {
                 let ty = rust_type(binding.ty.as_ref()?, names)?;
+                let mutability = if assigned.contains(&binding.id) {
+                    "mut "
+                } else {
+                    ""
+                };
                 match initializer {
                     Some(initializer) => lines.push(format!(
-                        "{prefix}let {}: {} = {};",
+                        "{prefix}let {mutability}{}: {} = {};",
                         binding.name,
                         ty,
                         rust_expression(initializer, names)?
                     )),
-                    None => lines.push(format!("{prefix}let {}: {};", binding.name, ty)),
+                    None => {
+                        lines.push(format!("{prefix}let {mutability}{}: {};", binding.name, ty))
+                    }
                 }
             }
             StatementKind::Expression { expression } => {
@@ -423,11 +588,11 @@ fn rust_block(
                     "{prefix}if {} {{",
                     rust_expression(condition, names)?
                 ));
-                push_lines(then_branch, indent + 1, lines, names)?;
+                push_lines(then_branch, indent + 1, lines, names, assigned)?;
                 lines.push(format!("{prefix}}}"));
                 if let Some(branch) = else_branch {
                     lines.push(format!("{prefix}else {{"));
-                    push_lines(branch, indent + 1, lines, names)?;
+                    push_lines(branch, indent + 1, lines, names, assigned)?;
                     lines.push(format!("{prefix}}}"));
                 }
             }
@@ -436,13 +601,61 @@ fn rust_block(
                     "{prefix}while {} {{",
                     rust_expression(condition, names)?
                 ));
-                push_lines(body, indent + 1, lines, names)?;
+                push_lines(body, indent + 1, lines, names, assigned)?;
                 lines.push(format!("{prefix}}}"));
             }
+            StatementKind::Assignment { target, value } => lines.push(format!(
+                "{prefix}{} = {};",
+                rust_expression(target, names)?,
+                rust_expression(value, names)?
+            )),
+            StatementKind::For {
+                initializer,
+                condition,
+                update,
+                body,
+            } => {
+                if let Some(initializer) = initializer {
+                    push_lines(initializer, indent, lines, names, assigned)?;
+                }
+                let condition = match condition
+                    .as_ref()
+                    .map(|condition| rust_expression(condition, names))
+                {
+                    Some(Some(condition)) => condition,
+                    Some(None) => return None,
+                    None => "true".to_string(),
+                };
+                lines.push(format!("{prefix}while {condition} {{"));
+                push_lines(body, indent + 1, lines, names, assigned)?;
+                if let Some(update) = update {
+                    lines.push(format!(
+                        "{}{};",
+                        "    ".repeat(indent + 1),
+                        rust_expression(update, names)?
+                    ));
+                }
+                lines.push(format!("{prefix}}}"));
+            }
+            StatementKind::ForEach {
+                binding,
+                iterable,
+                body,
+            } => {
+                lines.push(format!(
+                    "{prefix}for {} in {} {{",
+                    binding.name,
+                    rust_expression(iterable, names)?
+                ));
+                push_lines(body, indent + 1, lines, names, assigned)?;
+                lines.push(format!("{prefix}}}"));
+            }
+            StatementKind::Break => lines.push(format!("{prefix}break;")),
+            StatementKind::Continue => lines.push(format!("{prefix}continue;")),
         }
         Some(())
     }
-    push_lines(statement, indent, lines, names)?;
+    push_lines(statement, indent, lines, names, assigned)?;
     Some(())
 }
 
@@ -497,12 +710,22 @@ fn rust_function(
     function: &universal_core::FunctionDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<String, PluginError> {
+    let body = function.body.as_ref().ok_or_else(|| {
+        PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
+    })?;
+    let mut assigned = std::collections::BTreeSet::new();
+    collected_assigned_ids(body, &mut assigned);
     let parameters = function
         .parameters
         .iter()
         .map(|parameter| {
+            let mutability = if assigned.contains(&parameter.id) {
+                "mut "
+            } else {
+                ""
+            };
             rust_type(&parameter.ty, names)
-                .map(|ty| format!("{}: {}", parameter.name, ty))
+                .map(|ty| format!("{mutability}{}: {}", parameter.name, ty))
                 .ok_or_else(|| {
                     PluginError::Unsupported(format!(
                         "no Rust type mapping for parameter `{}` of `{}`",
@@ -527,10 +750,7 @@ fn rust_function(
         )
     };
     let mut lines = vec![signature];
-    let body = function.body.as_ref().ok_or_else(|| {
-        PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
-    })?;
-    rust_block(body, 1, &mut lines, names).ok_or_else(|| {
+    rust_block(body, 1, &mut lines, names, &assigned).ok_or_else(|| {
         PluginError::Unsupported(format!(
             "no Rust statement mapping for the body of `{}`",
             declaration.name
@@ -1135,6 +1355,7 @@ mod tests {
     }
 
     const SOURCE: &str = r#"export interface User { id: number; name: string; active?: boolean; }
+export interface Mixed { value: string; count: number; }
 export enum Direction { Up, Down }
 export type Score = number;
 export function add(a: number, b: number): number {
@@ -1146,6 +1367,16 @@ export function classify(value: number): string {
     return "positive";
   }
   return "other";
+}
+export function sum(values: number[]): number {
+  let total: number = 0;
+  for (const item of values) {
+    total = total + item;
+  }
+  if (!(total > 0)) {
+    return 0 - total;
+  }
+  return total;
 }
 "#;
 
@@ -1162,7 +1393,7 @@ export function classify(value: number): string {
             .unwrap();
 
         assert_eq!(result.data.target, "python-dataclasses,rust-module");
-        assert_eq!(result.data.declaration_count, 5);
+        assert_eq!(result.data.declaration_count, 7);
         for path in [
             "backend/models.py",
             "backend/pyproject.toml",
@@ -1186,7 +1417,7 @@ export function classify(value: number): string {
                 "-I",
                 "-B",
                 "-c",
-                "import sys; sys.path.insert(0, 'backend'); import models; assert models.add(1, 2) == 3; assert models.classify(1) == 'positive'; assert models.classify(-1) == 'other'; assert models.Direction.Up != models.Direction.Down; assert models.User(1, 'x').active is None",
+                "import sys; sys.path.insert(0, 'backend'); import models; assert models.add(1, 2) == 3; assert models.classify(1) == 'positive'; assert models.classify(-1) == 'other'; assert models.sum([1, 2]) == 3; assert models.sum([]) == 0; assert models.Direction.Up != models.Direction.Down; assert models.User(1, 'x').active is None",
             ])
             .current_dir(&output)
             .output()
@@ -1214,6 +1445,59 @@ export function classify(value: number): string {
             "generated Rust did not compile: {}",
             String::from_utf8_lossy(&compile.stderr)
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn python_backend_supports_unions_while_rust_blocks_them() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Mixed { value: string | number; }\n",
+        )
+        .unwrap();
+
+        let python_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "union-app".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "python".to_string(),
+                    framework: Some("dataclasses".to_string()),
+                    platform: Some("server".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let python_output = root.join("python");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &python_spec, &python_output)
+            .unwrap();
+        let generated = fs::read_to_string(python_output.join("backend/models.py")).unwrap();
+        assert!(generated.contains("value: str | float"), "{generated}");
+
+        let rust_spec = ArchitectureSpec {
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            ..python_spec
+        };
+        let rust_output = root.join("rust");
+        let error = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &rust_spec, &rust_output)
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
+        assert!(!rust_output.exists());
 
         fs::remove_dir_all(root).unwrap();
     }

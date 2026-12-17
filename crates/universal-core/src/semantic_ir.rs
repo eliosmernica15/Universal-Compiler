@@ -168,6 +168,19 @@ fn type_json(ty: &TypeRef) -> serde_json::Value {
             "parameters": parameters.iter().map(type_json).collect::<Vec<_>>(),
             "result": type_json(result),
         }),
+        TypeRefKind::Union(variants) => serde_json::json!({
+            "kind": "union",
+            "variants": variants.iter().map(type_json).collect::<Vec<_>>(),
+        }),
+        TypeRefKind::Intersection(variants) => serde_json::json!({
+            "kind": "intersection",
+            "variants": variants.iter().map(type_json).collect::<Vec<_>>(),
+        }),
+        TypeRefKind::Generic { base, arguments } => serde_json::json!({
+            "kind": "generic",
+            "base": type_json(base),
+            "arguments": arguments.iter().map(type_json).collect::<Vec<_>>(),
+        }),
     };
     serde_json::json!({
         "span": span_json(&ty.span),
@@ -230,6 +243,19 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "target": expression_json(target),
             "member": member,
         }),
+        ExpressionKind::Unary { operator, operand } => serde_json::json!({
+            "kind": "unary",
+            "operator": match operator {
+                UnaryOperator::Negate => "negate",
+                UnaryOperator::Not => "not",
+            },
+            "operand": expression_json(operand),
+        }),
+        ExpressionKind::Index { target, index } => serde_json::json!({
+            "kind": "index",
+            "target": expression_json(target),
+            "index": expression_json(index),
+        }),
     };
     serde_json::json!({
         "id": expression.id,
@@ -280,6 +306,40 @@ fn statement_json(statement: &Statement) -> serde_json::Value {
             "condition": expression_json(condition),
             "body": statement_json(body),
         }),
+        StatementKind::Assignment { target, value } => serde_json::json!({
+            "kind": "assignment",
+            "target": expression_json(target),
+            "value": expression_json(value),
+        }),
+        StatementKind::For {
+            initializer,
+            condition,
+            update,
+            body,
+        } => serde_json::json!({
+            "kind": "for",
+            "initializer": initializer.as_ref().map(|statement| statement_json(statement)),
+            "condition": condition.as_ref().map(expression_json),
+            "update": update.as_ref().map(expression_json),
+            "body": statement_json(body),
+        }),
+        StatementKind::ForEach {
+            binding,
+            iterable,
+            body,
+        } => serde_json::json!({
+            "kind": "for-each",
+            "binding": {
+                "id": binding.id,
+                "name": binding.name,
+                "span": span_json(&binding.span),
+                "type": binding.ty.as_ref().map(type_json),
+            },
+            "iterable": expression_json(iterable),
+            "body": statement_json(body),
+        }),
+        StatementKind::Break => serde_json::json!({"kind": "break"}),
+        StatementKind::Continue => serde_json::json!({"kind": "continue"}),
     };
     serde_json::json!({
         "id": statement.id,
@@ -402,6 +462,12 @@ pub enum TypeRefKind {
         parameters: Vec<TypeRef>,
         result: Box<TypeRef>,
     },
+    Union(Vec<TypeRef>),
+    Intersection(Vec<TypeRef>),
+    Generic {
+        base: Box<TypeRef>,
+        arguments: Vec<TypeRef>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,6 +508,14 @@ pub enum ExpressionKind {
         target: Box<Expression>,
         member: String,
     },
+    Unary {
+        operator: UnaryOperator,
+        operand: Box<Expression>,
+    },
+    Index {
+        target: Box<Expression>,
+        index: Box<Expression>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -467,6 +541,12 @@ pub enum BinaryOperator {
     GreaterThanOrEqual,
     And,
     Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOperator {
+    Negate,
+    Not,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,6 +580,23 @@ pub enum StatementKind {
         condition: Expression,
         body: Box<Statement>,
     },
+    Assignment {
+        target: Expression,
+        value: Expression,
+    },
+    For {
+        initializer: Option<Box<Statement>>,
+        condition: Option<Expression>,
+        update: Option<Expression>,
+        body: Box<Statement>,
+    },
+    ForEach {
+        binding: LocalBinding,
+        iterable: Expression,
+        body: Box<Statement>,
+    },
+    Break,
+    Continue,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -745,6 +842,17 @@ impl<'a> Validator<'a> {
                     self.collect_type(item);
                 }
             }
+            TypeRefKind::Union(variants) | TypeRefKind::Intersection(variants) => {
+                for variant in variants {
+                    self.collect_type(variant);
+                }
+            }
+            TypeRefKind::Generic { base, arguments } => {
+                self.collect_type(base);
+                for argument in arguments {
+                    self.collect_type(argument);
+                }
+            }
             TypeRefKind::Function { parameters, result } => {
                 for parameter in parameters {
                     self.collect_type(parameter);
@@ -774,6 +882,11 @@ impl<'a> Validator<'a> {
                 self.collect_expression(right);
             }
             ExpressionKind::Member { target, .. } => self.collect_expression(target),
+            ExpressionKind::Unary { operand, .. } => self.collect_expression(operand),
+            ExpressionKind::Index { target, index } => {
+                self.collect_expression(target);
+                self.collect_expression(index);
+            }
         }
     }
 
@@ -819,6 +932,41 @@ impl<'a> Validator<'a> {
                 self.collect_expression(condition);
                 self.collect_statement(body);
             }
+            StatementKind::Assignment { target, value } => {
+                self.collect_expression(target);
+                self.collect_expression(value);
+            }
+            StatementKind::For {
+                initializer,
+                condition,
+                update,
+                body,
+            } => {
+                if let Some(initializer) = initializer {
+                    self.collect_statement(initializer);
+                }
+                if let Some(condition) = condition {
+                    self.collect_expression(condition);
+                }
+                if let Some(update) = update {
+                    self.collect_expression(update);
+                }
+                self.collect_statement(body);
+            }
+            StatementKind::ForEach {
+                binding,
+                iterable,
+                body,
+            } => {
+                self.register_id(&binding.id, Some(&binding.span));
+                self.declaration_ids.insert(&binding.id);
+                if let Some(ty) = &binding.ty {
+                    self.collect_type(ty);
+                }
+                self.collect_expression(iterable);
+                self.collect_statement(body);
+            }
+            StatementKind::Break | StatementKind::Continue => {}
         }
     }
 
@@ -1244,6 +1392,37 @@ fn ir_type_ref(value: &serde_json::Value, path: &str) -> Result<TypeRef, String>
                 )?),
             }
         }
+        "union" | "intersection" => {
+            ir_reject_unknown(kind_object, &["kind", "variants"], &kind_path)?;
+            let variants = ir_array(kind_object, "variants", &kind_path)?
+                .iter()
+                .enumerate()
+                .map(|(index, variant)| {
+                    ir_type_ref(variant, &format!("{kind_path}.variants[{index}]"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if kind_name == "union" {
+                TypeRefKind::Union(variants)
+            } else {
+                TypeRefKind::Intersection(variants)
+            }
+        }
+        "generic" => {
+            ir_reject_unknown(kind_object, &["kind", "base", "arguments"], &kind_path)?;
+            TypeRefKind::Generic {
+                base: Box::new(ir_type_ref(
+                    ir_required(kind_object, "base", &kind_path)?,
+                    &format!("{kind_path}.base"),
+                )?),
+                arguments: ir_array(kind_object, "arguments", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        ir_type_ref(argument, &format!("{kind_path}.arguments[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
         other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
     };
     Ok(TypeRef {
@@ -1359,6 +1538,39 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                 member: ir_string(kind_object, "member", &kind_path)?,
             }
         }
+        "unary" => {
+            ir_reject_unknown(kind_object, &["kind", "operator", "operand"], &kind_path)?;
+            let operator = ir_string(kind_object, "operator", &kind_path)?;
+            let operator = match operator.as_str() {
+                "negate" => UnaryOperator::Negate,
+                "not" => UnaryOperator::Not,
+                other => {
+                    return Err(format!(
+                        "{kind_path}.operator has unsupported value `{other}`"
+                    ))
+                }
+            };
+            ExpressionKind::Unary {
+                operator,
+                operand: Box::new(ir_expression(
+                    ir_required(kind_object, "operand", &kind_path)?,
+                    &format!("{kind_path}.operand"),
+                )?),
+            }
+        }
+        "index" => {
+            ir_reject_unknown(kind_object, &["kind", "target", "index"], &kind_path)?;
+            ExpressionKind::Index {
+                target: Box::new(ir_expression(
+                    ir_required(kind_object, "target", &kind_path)?,
+                    &format!("{kind_path}.target"),
+                )?),
+                index: Box::new(ir_expression(
+                    ir_required(kind_object, "index", &kind_path)?,
+                    &format!("{kind_path}.index"),
+                )?),
+            }
+        }
         other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
     };
     Ok(Expression {
@@ -1470,6 +1682,89 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
                     &format!("{kind_path}.body"),
                 )?),
             }
+        }
+        "assignment" => {
+            ir_reject_unknown(kind_object, &["kind", "target", "value"], &kind_path)?;
+            StatementKind::Assignment {
+                target: ir_expression(
+                    ir_required(kind_object, "target", &kind_path)?,
+                    &format!("{kind_path}.target"),
+                )?,
+                value: ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?,
+            }
+        }
+        "for" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "initializer", "condition", "update", "body"],
+                &kind_path,
+            )?;
+            StatementKind::For {
+                initializer: match kind_object.get("initializer") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(initializer) => Some(Box::new(ir_statement(
+                        initializer,
+                        &format!("{kind_path}.initializer"),
+                    )?)),
+                },
+                condition: match kind_object.get("condition") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(condition) => {
+                        Some(ir_expression(condition, &format!("{kind_path}.condition"))?)
+                    }
+                },
+                update: match kind_object.get("update") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(update) => Some(ir_expression(update, &format!("{kind_path}.update"))?),
+                },
+                body: Box::new(ir_statement(
+                    ir_required(kind_object, "body", &kind_path)?,
+                    &format!("{kind_path}.body"),
+                )?),
+            }
+        }
+        "for-each" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "binding", "iterable", "body"],
+                &kind_path,
+            )?;
+            let binding_path = format!("{kind_path}.binding");
+            let binding = ir_object(
+                ir_required(kind_object, "binding", &kind_path)?,
+                &binding_path,
+            )?;
+            ir_reject_unknown(binding, &["id", "name", "span", "type"], &binding_path)?;
+            StatementKind::ForEach {
+                binding: LocalBinding {
+                    id: ir_string(binding, "id", &binding_path)?,
+                    name: ir_string(binding, "name", &binding_path)?,
+                    span: ir_span(binding, &binding_path)?,
+                    ty: match binding.get("type") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(ty) => Some(ir_type_ref(ty, &format!("{binding_path}.type"))?),
+                    },
+                },
+                iterable: ir_expression(
+                    ir_required(kind_object, "iterable", &kind_path)?,
+                    &format!("{kind_path}.iterable"),
+                )?,
+                body: Box::new(ir_statement(
+                    ir_required(kind_object, "body", &kind_path)?,
+                    &format!("{kind_path}.body"),
+                )?),
+            }
+        }
+        "break" => {
+            ir_reject_unknown(kind_object, &["kind"], &kind_path)?;
+            StatementKind::Break
+        }
+        "continue" => {
+            ir_reject_unknown(kind_object, &["kind"], &kind_path)?;
+            StatementKind::Continue
         }
         other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
     };
@@ -1665,6 +1960,182 @@ mod tests {
         assert!(codes.contains("missing_source_language"));
         assert!(codes.contains("missing_source_id"));
         assert!(codes.contains("invalid_source_span"));
+    }
+
+    #[test]
+    fn round_trips_extended_type_expression_and_statement_nodes() {
+        fn ty(kind: TypeRefKind) -> TypeRef {
+            TypeRef {
+                span: span(0, 1),
+                kind,
+            }
+        }
+        fn expr(id: &str, kind: ExpressionKind) -> Expression {
+            Expression {
+                id: format!("expr::{id}"),
+                span: span(0, 1),
+                kind,
+            }
+        }
+        fn primitive(kind: PrimitiveType) -> TypeRefKind {
+            TypeRefKind::Primitive(kind)
+        }
+
+        let pair = "module::main.ts::type::Pair".to_string();
+        let parameter = "module::main.ts::function::f::param::0::values".to_string();
+        let ir = SemanticIr {
+            metadata: SemanticIrMetadata {
+                schema_version: SEMANTIC_IR_SCHEMA_VERSION,
+                ir_version: SEMANTIC_IR_VERSION.to_owned(),
+                source_language: "typescript".to_owned(),
+                required_features: vec!["modules".to_owned(), "types".to_owned()],
+            },
+            modules: vec![SemanticModule {
+                id: "module::main.ts".to_owned(),
+                name: "main.ts".to_owned(),
+                span: span(0, 100),
+                declarations: vec![
+                    Declaration {
+                        id: pair.clone(),
+                        name: "Pair".to_owned(),
+                        span: span(0, 10),
+                        kind: DeclarationKind::Type(TypeDeclaration {
+                            definition: TypeDefinition::Alias {
+                                target: ty(primitive(PrimitiveType::String)),
+                            },
+                        }),
+                    },
+                    Declaration {
+                        id: "module::main.ts::function::f".to_owned(),
+                        name: "f".to_owned(),
+                        span: span(10, 99),
+                        kind: DeclarationKind::Function(Box::new(FunctionDeclaration {
+                            parameters: vec![Parameter {
+                                id: parameter.clone(),
+                                name: "values".to_owned(),
+                                span: span(11, 12),
+                                ty: ty(TypeRefKind::Generic {
+                                    base: Box::new(ty(TypeRefKind::Named(pair))),
+                                    arguments: vec![ty(TypeRefKind::Union(vec![
+                                        ty(TypeRefKind::Intersection(vec![
+                                            ty(primitive(PrimitiveType::String)),
+                                            ty(primitive(PrimitiveType::Float)),
+                                        ])),
+                                        ty(primitive(PrimitiveType::Boolean)),
+                                    ]))],
+                                }),
+                            }],
+                            return_type: ty(primitive(PrimitiveType::Boolean)),
+                            body: Some(Statement {
+                                id: "stmt::body".to_owned(),
+                                span: span(20, 98),
+                                kind: StatementKind::Block {
+                                    statements: vec![
+                                        Statement {
+                                            id: "stmt::for".to_owned(),
+                                            span: span(21, 50),
+                                            kind: StatementKind::For {
+                                                initializer: None,
+                                                condition: Some(expr(
+                                                    "condition",
+                                                    ExpressionKind::Unary {
+                                                        operator: UnaryOperator::Not,
+                                                        operand: Box::new(expr(
+                                                            "flag",
+                                                            ExpressionKind::Identifier {
+                                                                declaration_id: parameter.clone(),
+                                                            },
+                                                        )),
+                                                    },
+                                                )),
+                                                update: None,
+                                                body: Box::new(Statement {
+                                                    id: "stmt::for::body".to_owned(),
+                                                    span: span(22, 50),
+                                                    kind: StatementKind::Block {
+                                                        statements: vec![Statement {
+                                                            id: "stmt::assign".to_owned(),
+                                                            span: span(23, 40),
+                                                            kind: StatementKind::Assignment {
+                                                                target: expr(
+                                                                    "index",
+                                                                    ExpressionKind::Index {
+                                                                        target: Box::new(expr(
+                                                                            "values",
+                                                                            ExpressionKind::Identifier {
+                                                                                declaration_id: parameter.clone(),
+                                                                            },
+                                                                        )),
+                                                                        index: Box::new(expr(
+                                                                            "zero",
+                                                                            ExpressionKind::Literal {
+                                                                                value: LiteralValue::Float("0".to_owned()),
+                                                                            },
+                                                                        )),
+                                                                    },
+                                                                ),
+                                                                value: expr(
+                                                                    "one",
+                                                                    ExpressionKind::Literal {
+                                                                        value: LiteralValue::Float("1".to_owned()),
+                                                                    },
+                                                                ),
+                                                            },
+                                                        }],
+                                                    },
+                                                }),
+                                            },
+                                        },
+                                        Statement {
+                                            id: "stmt::foreach".to_owned(),
+                                            span: span(51, 80),
+                                            kind: StatementKind::ForEach {
+                                                binding: LocalBinding {
+                                                    id: "stmt::foreach::binding::item".to_owned(),
+                                                    name: "item".to_owned(),
+                                                    span: span(52, 56),
+                                                    ty: None,
+                                                },
+                                                iterable: expr(
+                                                    "iterable",
+                                                    ExpressionKind::Identifier {
+                                                        declaration_id: parameter.clone(),
+                                                    },
+                                                ),
+                                                body: Box::new(Statement {
+                                                    id: "stmt::foreach::body".to_owned(),
+                                                    span: span(57, 80),
+                                                    kind: StatementKind::Block {
+                                                        statements: vec![
+                                                            Statement {
+                                                                id: "stmt::break".to_owned(),
+                                                                span: span(58, 63),
+                                                                kind: StatementKind::Break,
+                                                            },
+                                                            Statement {
+                                                                id: "stmt::continue".to_owned(),
+                                                                span: span(64, 70),
+                                                                kind: StatementKind::Continue,
+                                                            },
+                                                        ],
+                                                    },
+                                                }),
+                                            },
+                                        },
+                                    ],
+                                },
+                            }),
+                        })),
+                    },
+                ],
+            }],
+        };
+
+        assert!(ir.validate().is_valid(), "{:?}", ir.validate().diagnostics);
+        let serialized = serde_json::to_value(&ir).unwrap();
+        let restored = SemanticIr::from_json_value(&serialized).unwrap();
+        assert_eq!(restored, ir);
+        assert_eq!(serde_json::to_value(&restored).unwrap(), serialized);
     }
 
     #[test]

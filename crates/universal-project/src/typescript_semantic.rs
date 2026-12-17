@@ -18,7 +18,8 @@ use universal_core::{
     BinaryOperator, Declaration, DeclarationKind, Expression, ExpressionKind, Field,
     FunctionDeclaration, LiteralValue, LocalBinding, Parameter, PrimitiveType, SemanticIr,
     SemanticIrMetadata, SemanticModule, SourceSpan, Statement, StatementKind, TypeDeclaration,
-    TypeDefinition, TypeRef, TypeRefKind, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
+    TypeDefinition, TypeRef, TypeRefKind, UnaryOperator, SEMANTIC_IR_SCHEMA_VERSION,
+    SEMANTIC_IR_VERSION,
 };
 
 use crate::ProjectError;
@@ -340,49 +341,58 @@ fn lower_type(
             let arguments = node
                 .child_by_field_name("type_arguments")
                 .ok_or_else(|| location(file, node, "generic type has no arguments"))?;
-            if text(file, name).trim() != "Array" {
-                return Err(location(
-                    file,
-                    node,
-                    format!("unsupported generic type `{}`", text(file, name).trim()),
-                ));
-            }
             let mut cursor = arguments.walk();
             let mut lowered = Vec::new();
             for argument in arguments.named_children(&mut cursor) {
                 lowered.push(lower_type(file, argument, types, imports, global_types)?);
             }
-            if lowered.len() != 1 {
-                return Err(location(
-                    file,
-                    node,
-                    "Array<> requires exactly one type argument",
-                ));
+            if text(file, name).trim() == "Array" {
+                if lowered.len() != 1 {
+                    return Err(location(
+                        file,
+                        node,
+                        "Array<> requires exactly one type argument",
+                    ));
+                }
+                TypeRefKind::Array(Box::new(lowered.remove(0)))
+            } else {
+                TypeRefKind::Generic {
+                    base: Box::new(lower_type(file, name, types, imports, global_types)?),
+                    arguments: lowered,
+                }
             }
-            TypeRefKind::Array(Box::new(lowered.remove(0)))
         }
         "union_type" => {
             let mut members = Vec::new();
+            let mut nullable = false;
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                if text(file, child).trim() == "null" || text(file, child).trim() == "undefined" {
-                    members.push(None);
+                let member_text = text(file, child).trim();
+                if member_text == "null" || member_text == "undefined" {
+                    nullable = true;
                 } else {
-                    members.push(Some(lower_type(file, child, types, imports, global_types)?));
+                    members.push(lower_type(file, child, types, imports, global_types)?);
                 }
             }
-            let mut supported = members.into_iter().flatten();
-            let first = supported
-                .next()
-                .ok_or_else(|| location(file, node, "union has no supported member"))?;
-            if supported.next().is_some() {
-                return Err(location(
-                    file,
-                    node,
-                    "unions with more than one non-null member are unsupported",
-                ));
+            if members.is_empty() {
+                return Err(location(file, node, "union has no supported member"));
             }
-            TypeRefKind::Optional(Box::new(first))
+            let value = if members.len() == 1 {
+                members.remove(0)
+            } else {
+                TypeRef {
+                    span: span.clone(),
+                    kind: TypeRefKind::Union(members),
+                }
+            };
+            return Ok(if nullable {
+                TypeRef {
+                    span,
+                    kind: TypeRefKind::Optional(Box::new(value)),
+                }
+            } else {
+                value
+            });
         }
         "type_identifier" => {
             let name = text(file, node).trim();
@@ -489,23 +499,34 @@ impl<'a> FunctionLowering<'a> {
                 ExpressionKind::Identifier { declaration_id }
             }
             "unary_expression" => {
-                let operator = node
+                let operator_node = node
                     .child_by_field_name("operator")
-                    .map(|operator| operator.kind().to_string());
+                    .ok_or_else(|| location(self.file, node, "unary expression has no operator"))?;
                 let argument = node
                     .child_by_field_name("argument")
                     .ok_or_else(|| location(self.file, node, "unary expression has no argument"))?;
-                if operator.as_deref() == Some("-") && argument.kind() == "number" {
-                    let value = format!("-{}", text(self.file, argument).trim());
-                    ExpressionKind::Literal {
-                        value: LiteralValue::Float(value),
+                match (operator_node.kind(), argument.kind()) {
+                    ("-", "number") => {
+                        let value = format!("-{}", text(self.file, argument).trim());
+                        ExpressionKind::Literal {
+                            value: LiteralValue::Float(value),
+                        }
                     }
-                } else {
-                    return Err(location(
-                        self.file,
-                        node,
-                        "only negative numeric unary expressions are supported",
-                    ));
+                    ("-", _) => ExpressionKind::Unary {
+                        operator: UnaryOperator::Negate,
+                        operand: Box::new(self.lower_expression(argument)?),
+                    },
+                    ("!", _) => ExpressionKind::Unary {
+                        operator: UnaryOperator::Not,
+                        operand: Box::new(self.lower_expression(argument)?),
+                    },
+                    (other, _) => {
+                        return Err(location(
+                            self.file,
+                            operator_node,
+                            format!("unsupported unary operator `{other}`"),
+                        ))
+                    }
                 }
             }
             "binary_expression" => {
@@ -555,6 +576,25 @@ impl<'a> FunctionLowering<'a> {
                 ExpressionKind::Member {
                     target: Box::new(self.lower_expression(target)?),
                     member: text(self.file, member).trim().to_string(),
+                }
+            }
+            "subscript_expression" => {
+                if node.child_by_field_name("optional_chain").is_some() {
+                    return Err(location(
+                        self.file,
+                        node,
+                        "optional indexing is unsupported",
+                    ));
+                }
+                let target = node
+                    .child_by_field_name("object")
+                    .ok_or_else(|| location(self.file, node, "subscript has no object"))?;
+                let index = node
+                    .child_by_field_name("index")
+                    .ok_or_else(|| location(self.file, node, "subscript has no index"))?;
+                ExpressionKind::Index {
+                    target: Box::new(self.lower_expression(target)?),
+                    index: Box::new(self.lower_expression(index)?),
                 }
             }
             "call_expression" => {
@@ -724,19 +764,130 @@ impl<'a> FunctionLowering<'a> {
                     body: Box::new(body),
                 }
             }
+            "for_in_statement" => {
+                let operator = node
+                    .child_by_field_name("operator")
+                    .map(|operator| operator.kind().to_string());
+                if operator.as_deref() != Some("of") {
+                    return Err(location(
+                        self.file,
+                        node,
+                        "only `for ... of` iteration is supported",
+                    ));
+                }
+                let left = node
+                    .child_by_field_name("left")
+                    .ok_or_else(|| location(self.file, node, "for-of has no binding"))?;
+                let right = node
+                    .child_by_field_name("right")
+                    .ok_or_else(|| location(self.file, node, "for-of has no iterable"))?;
+                let body = node
+                    .child_by_field_name("body")
+                    .ok_or_else(|| location(self.file, node, "for-of has no body"))?;
+                let name_node = match left.kind() {
+                    "identifier" => left,
+                    "lexical_declaration" | "variable_declaration" => {
+                        let declarator = left.named_child(0).ok_or_else(|| {
+                            location(self.file, left, "for-of declaration has no declarator")
+                        })?;
+                        declarator.child_by_field_name("name").ok_or_else(|| {
+                            location(self.file, declarator, "for-of declarator has no name")
+                        })?
+                    }
+                    _ => {
+                        return Err(location(
+                            self.file,
+                            left,
+                            "only simple identifier for-of bindings are supported",
+                        ))
+                    }
+                };
+                if name_node.kind() != "identifier" {
+                    return Err(location(
+                        self.file,
+                        name_node,
+                        "only simple identifier for-of bindings are supported",
+                    ));
+                }
+                let name = text(self.file, name_node).trim().to_string();
+                let iterable = self.lower_expression(right)?;
+                let element_type = match &iterable.kind {
+                    ExpressionKind::Identifier { declaration_id } => self
+                        .scopes
+                        .iter()
+                        .rev()
+                        .find_map(|scope| {
+                            scope
+                                .values()
+                                .find(|(id, _)| id == declaration_id)
+                                .map(|(_, ty)| ty.clone())
+                        })
+                        .and_then(|ty| match ty.kind {
+                            TypeRefKind::Array(element) => Some(*element),
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                let binding_id = format!("{}::foreach::{name}", self.function_id);
+                self.scopes.push(BTreeMap::new());
+                self.scopes
+                    .last_mut()
+                    .expect("function scope exists")
+                    .insert(
+                        name.clone(),
+                        (
+                            binding_id.clone(),
+                            element_type.clone().unwrap_or(TypeRef {
+                                span: source_span(&self.file.path, node),
+                                kind: TypeRefKind::Primitive(PrimitiveType::Unit),
+                            }),
+                        ),
+                    );
+                let body = self.lower_statement(body)?;
+                self.scopes.pop();
+                StatementKind::ForEach {
+                    binding: LocalBinding {
+                        id: binding_id,
+                        name,
+                        span: source_span(&self.file.path, name_node),
+                        ty: element_type,
+                    },
+                    iterable,
+                    body: Box::new(body),
+                }
+            }
             "expression_statement" => {
                 let child = node
                     .named_child(0)
                     .ok_or_else(|| location(self.file, node, "empty expression statement"))?;
-                if child.kind() != "call_expression" {
+                if child.kind() == "assignment_expression" {
+                    let target = child
+                        .child_by_field_name("left")
+                        .ok_or_else(|| location(self.file, child, "assignment has no target"))?;
+                    if target.kind() != "identifier" {
+                        return Err(location(
+                            self.file,
+                            target,
+                            "only assignment to a named binding is supported",
+                        ));
+                    }
+                    let value = child
+                        .child_by_field_name("right")
+                        .ok_or_else(|| location(self.file, child, "assignment has no value"))?;
+                    StatementKind::Assignment {
+                        target: self.lower_expression(target)?,
+                        value: self.lower_expression(value)?,
+                    }
+                } else if child.kind() == "call_expression" {
+                    StatementKind::Expression {
+                        expression: self.lower_expression(child)?,
+                    }
+                } else {
                     return Err(location(
                         self.file,
                         child,
-                        "only call expression statements are supported",
+                        "only call or assignment expression statements are supported",
                     ));
-                }
-                StatementKind::Expression {
-                    expression: self.lower_expression(child)?,
                 }
             }
             other => {
@@ -1344,5 +1495,58 @@ export function greet(user: User, times: number): string {
             "{error}"
         );
         assert!(error.contains("loop.ts:"), "{error}");
+    }
+
+    #[test]
+    fn lowers_unions_for_each_assignment_unary_and_indexing() {
+        let ir = extract_typescript_semantic_ir(&sources(&[(
+            "extended.ts",
+            r#"export interface Mixed { value: string | number; }
+export function total(values: number[]): number {
+  let sum: number = 0;
+  for (const item of values) {
+    sum = sum + item;
+  }
+  if (!(sum > 0)) {
+    return 0 - sum;
+  }
+  return values[0];
+}
+"#,
+        )]))
+        .unwrap();
+
+        assert!(ir.validate().is_valid());
+        let declarations = &ir.modules[0].declarations;
+        let mixed = declarations
+            .iter()
+            .find(|item| item.name == "Mixed")
+            .unwrap();
+        match &mixed.kind {
+            DeclarationKind::Type(TypeDeclaration {
+                definition: TypeDefinition::Struct { fields },
+            }) => assert!(matches!(fields[0].ty.kind, TypeRefKind::Union(_))),
+            other => panic!("unexpected Mixed declaration: {other:?}"),
+        }
+        let total = declarations
+            .iter()
+            .find(|item| item.name == "total")
+            .unwrap();
+        let DeclarationKind::Function(function) = &total.kind else {
+            panic!("total should be a function");
+        };
+        let body = function.body.as_ref().unwrap();
+        let StatementKind::Block { statements } = &body.kind else {
+            panic!("function body should be a block");
+        };
+        assert!(statements
+            .iter()
+            .any(|statement| matches!(statement.kind, StatementKind::ForEach { .. })));
+        assert!(statements
+            .iter()
+            .any(|statement| matches!(statement.kind, StatementKind::If { .. })));
+
+        let json = serde_json::to_value(&ir).unwrap();
+        assert_eq!(SemanticIr::from_json_value(&json).unwrap(), ir);
     }
 }

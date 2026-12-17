@@ -709,6 +709,17 @@ fn collect_named_type_ids(ty: &TypeRef, ids: &mut BTreeSet<String>) {
                 collect_named_type_ids(item, ids);
             }
         }
+        TypeRefKind::Union(variants) | TypeRefKind::Intersection(variants) => {
+            for variant in variants {
+                collect_named_type_ids(variant, ids);
+            }
+        }
+        TypeRefKind::Generic { base, arguments } => {
+            collect_named_type_ids(base, ids);
+            for argument in arguments {
+                collect_named_type_ids(argument, ids);
+            }
+        }
         TypeRefKind::Function { parameters, result } => {
             for parameter in parameters {
                 collect_named_type_ids(parameter, ids);
