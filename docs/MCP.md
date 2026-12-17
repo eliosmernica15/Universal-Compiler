@@ -18,8 +18,12 @@ startup root. It does not permit replacement, backup restore, dependency install
 arbitrary command execution. A job registry holds at most 64 recent jobs and runs at most two
 conversions concurrently. Jobs expose phase/progress through polling; cancellation is accepted
 only before the atomic publish phase, and staged output is discarded when cancellation is observed
-at a safe boundary. On stdio disconnect, active jobs are asked to cancel before publishing and the
-server waits for their safe completion before exiting.
+at a safe boundary. Job records are retained in the current user's state directory and keyed by
+the canonical MCP startup workspace. Job status, errors, and final results can be retrieved after a
+server restart; interrupted active jobs are marked `recovered` and are not automatically rerun.
+Raw conversion specifications are kept in process memory for retry, not persisted in job records.
+On stdio disconnect, active jobs are asked to cancel before publishing and the server waits for
+their safe completion before exiting.
 
 The stdio adapter responds using MCP protocol version `2025-11-25`; an unsupported requested
 version is answered with this version rather than being echoed as if supported. Requests are
@@ -71,7 +75,7 @@ Current tools (33):
 - `universal_preview_changes`
 - `universal_approve_plan`
 - `universal_retry_job`
-- `universal_restore_backup` (approval-challenge-gated; validates and executes local backup restoration)
+- `universal_restore_backup` (requires a matching, unexpired, one-time local approval)
 - `universal_list_dependency_actions`
 - `universal_install_toolchain` (fail closed; installation unavailable)
 
@@ -100,13 +104,20 @@ The prior `universal://security` URI remains as a compatibility alias. Workflow 
 `universal_migrate_existing_project`, `universal_create_project_from_spec`,
 `universal_compare_conversion_targets`, `universal_review_conversion_report`, and
 `universal_recover_failed_conversion`, plus the original prompt names for compatibility.
-The `universal://jobs/{job_id}` resource template exposes status metadata only for jobs retained
-by the current server process; it does not persist or expose jobs from another workspace.
+The `universal://jobs/{job_id}` resource template exposes status metadata only for the current
+workspace. The approval flow supports backup restoration only: the MCP tool issues a challenge
+without a token or confirmation phrase, and the user must run `universal approve <challenge-id>`
+from the same workspace in a local interactive terminal. The CLI displays the exact action and
+target and requires the user to type the challenge phrase. Piped/non-interactive approval and
+agent-supplied `--confirm` are rejected. The challenge is workspace-scoped, expires after five
+minutes, is bound to the exact canonical backup and destination, and can be consumed only once.
+The MCP restore handler passes the application API's required restore confirmation only after this
+separate approval has been recorded.
 
 This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
 support only the narrow DTO conversion pair and use persisted polling records rather than official-SDK
-tasks or progress notifications. Approval challenges and approval-gated backup restore are
-implemented without agent self-approval. Official elicitation/tasks, toolchain installation,
+tasks or progress notifications. Approval challenges and approval-gated backup restore use a
+separate interactive local confirmation interface. Official elicitation/tasks, toolchain installation,
 in-place writes, and Git worktree operations remain unavailable. Resources are read-only catalogs
 (toolchain versions are probed locally); prompts are static templates. No shell or replacement tool
 is available.

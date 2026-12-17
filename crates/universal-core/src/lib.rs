@@ -1,6 +1,9 @@
 use serde::{ser::SerializeStruct, Serialize, Serializer};
 use std::collections::BTreeMap;
 
+pub mod semantic_ir;
+pub use semantic_ir::*;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

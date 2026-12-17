@@ -1,7 +1,7 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ const MAX_MCP_JOBS: usize = 64;
 const MAX_ACTIVE_MCP_JOBS: usize = 2;
 const MAX_MCP_PLAN_BYTES: u64 = 1024 * 1024;
 static MCP_JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
+static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum McpLifecycle {
@@ -111,7 +112,7 @@ fn print_help() {
            jobs list [--json]             List MCP jobs retained for this server process\n\
            jobs status <job-id> [--json]  Get MCP job status\n\
            jobs cancel <job-id> [--json]  Request safe MCP job cancellation\n\
-           approve <challenge-id> --confirm <exact-phrase> [--json]\n\
+           approve <challenge-id> [--json]  Confirm a pending request in the local interactive terminal\n\
            restore <backup-path> --destination <path> --allow-destructive --confirm <text>\n\
            doctor [--json]\n\
            toolchains list | toolchains doctor\n\
@@ -974,24 +975,27 @@ async fn run() -> Result<(), (i32, String)> {
             approve_challenge_from_cli(&challenge_id, confirmation.as_deref(), json)
         }
         Some(Commands::JobsList(json)) => {
-            let root = std::env::temp_dir()
-                .join(".universal-cache")
-                .join("jobs-v1");
+            let workspace = std::env::current_dir()
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            let root = workspace_storage_root("jobs-v1", &workspace)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
             let mut jobs = Vec::new();
-            if root.is_dir() {
-                for entry in std::fs::read_dir(&root)
-                    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?
-                    .flatten()
-                {
-                    if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-                        continue;
-                    }
-                    if let Ok(bytes) = std::fs::read(entry.path()) {
-                        if let Ok(job) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                            jobs.push(job);
-                        }
-                    }
+            for entry in std::fs::read_dir(&root)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?
+            {
+                let entry = entry.map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+                if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+                    continue;
                 }
+                let bytes = std::fs::read(entry.path())
+                    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+                let job = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|error| {
+                    (
+                        EXIT_FAILED_PREFLIGHT,
+                        format!("job record malformed: {error}"),
+                    )
+                })?;
+                jobs.push(job);
             }
             jobs.sort_by(|left, right| {
                 right["created_at_unix_ms"]
@@ -1023,9 +1027,10 @@ async fn run() -> Result<(), (i32, String)> {
             if !valid_persisted_job_id(&job_id) {
                 return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
             }
-            let path = std::env::temp_dir()
-                .join(".universal-cache")
-                .join("jobs-v1")
+            let workspace = std::env::current_dir()
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            let path = workspace_storage_root("jobs-v1", &workspace)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?
                 .join(format!("{job_id}.json"));
             let bytes = std::fs::read(&path)
                 .map_err(|error| (EXIT_FAILED_PREFLIGHT, format!("job unavailable: {error}")))?;
@@ -1049,9 +1054,10 @@ async fn run() -> Result<(), (i32, String)> {
             if !valid_persisted_job_id(&job_id) {
                 return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
             }
-            let path = std::env::temp_dir()
-                .join(".universal-cache")
-                .join("jobs-v1")
+            let workspace = std::env::current_dir()
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            let path = workspace_storage_root("jobs-v1", &workspace)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?
                 .join(format!("{job_id}.json"));
             let mut job: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).map_err(|error| {
@@ -1065,18 +1071,17 @@ async fn run() -> Result<(), (i32, String)> {
                 })?;
             if matches!(
                 job["status"].as_str(),
-                Some("succeeded" | "failed" | "cancelled")
+                Some("succeeded" | "failed" | "cancelled" | "recovered")
             ) {
                 return Err((EXIT_OUTPUT_CONFLICT, "job is already terminal".to_string()));
             }
+            request_mcp_job_cancellation(&workspace, &job_id)
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
             job["status"] = serde_json::json!("cancelling");
             job["cancellation_requested"] = serde_json::json!(true);
-            std::fs::write(
-                &path,
-                serde_json::to_vec_pretty(&job)
-                    .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?,
-            )
-            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+            let bytes = serde_json::to_vec_pretty(&job)
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+            write_private_file(&path, &bytes).map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
             if json {
                 print_json(&job);
             } else {
@@ -2002,6 +2007,8 @@ struct McpJob {
     id: String,
     plan_id: Option<String>,
     spec_toml: String,
+    workspace: PathBuf,
+    owner_process_id: u32,
     source: PathBuf,
     destination: PathBuf,
     status: String,
@@ -2014,6 +2021,7 @@ struct McpJob {
     cancel_requested: Arc<AtomicBool>,
     result: Option<serde_json::Value>,
     error: Option<serde_json::Value>,
+    persistence_error: Option<String>,
 }
 
 impl McpJob {
@@ -2031,7 +2039,7 @@ impl McpJob {
         Ok(serde_json::json!({
             "job_id": self.id,
             "plan_id": self.plan_id,
-            "spec_toml": self.spec_toml,
+            "owner_process_id": self.owner_process_id,
             "source": self.source.to_string_lossy(),
             "destination": self.destination.to_string_lossy(),
             "status": self.status,
@@ -2044,7 +2052,9 @@ impl McpJob {
             "source_fingerprint": self.source_fingerprint,
             "cancellation_requested": self.cancel_requested.load(Ordering::Acquire),
             "result_available": self.result.is_some(),
-            "error": self.error
+            "result": self.result,
+            "error": self.error,
+            "persistence_error": self.persistence_error
         }))
     }
 
@@ -2062,6 +2072,13 @@ struct ActiveMcpJobGuard {
     active_jobs: Arc<AtomicUsize>,
     registry: McpJobRegistry,
     job_id: String,
+}
+
+struct McpJobExecution {
+    registry: McpJobRegistry,
+    active_jobs: Arc<AtomicUsize>,
+    id: String,
+    workspace: PathBuf,
 }
 
 impl Drop for ActiveMcpJobGuard {
@@ -2136,30 +2153,106 @@ fn mcp_job_error(code: &str, message: &str) -> serde_json::Value {
     error_value(code, &format!("{}...[truncated]", &message[..end]))
 }
 
-fn mcp_job_cache_cancelled(id: &str) -> bool {
-    let path = std::env::temp_dir()
-        .join(".universal-cache")
-        .join("jobs-v1")
-        .join(format!("{id}.json"));
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|job| {
-            job.get("status")
-                .and_then(|value| value.as_str())
-                .map(|status| status == "cancelling")
-        })
-        .unwrap_or(false)
+fn mcp_job_cache_cancelled(workspace: &Path, id: &str) -> bool {
+    let root = match workspace_storage_root("jobs-v1", workspace) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("MCP job {id} cannot check cancellation state: {error}");
+            return true;
+        }
+    };
+    if root.join(format!("{id}.cancel")).exists() {
+        return true;
+    }
+    let path = root.join(format!("{id}.json"));
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(job) => job["status"].as_str() == Some("cancelling"),
+            Err(error) => {
+                eprintln!("MCP job {id} cancellation record is malformed: {error}");
+                true
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            eprintln!("MCP job {id} cannot read cancellation state: {error}");
+            true
+        }
+    }
 }
+
+#[cfg(unix)]
+fn process_is_alive(process_id: u32) -> bool {
+    if process_id == 0 || process_id > i32::MAX as u32 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(process_id: i32, signal: i32) -> i32;
+    }
+    let result = unsafe { kill(process_id as i32, 0) };
+    result == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(windows)]
+fn process_is_alive(process_id: u32) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "Kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const STILL_ACTIVE: u32 = 259;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if process.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let mut exit_code = 0;
+    let succeeded = unsafe { GetExitCodeProcess(process, &mut exit_code) };
+    unsafe {
+        CloseHandle(process);
+    }
+    succeeded != 0 && exit_code == STILL_ACTIVE
+}
+
+fn request_mcp_job_cancellation(workspace: &Path, id: &str) -> Result<(), String> {
+    let root = workspace_storage_root("jobs-v1", workspace)?;
+    let path = root.join(format!("{id}.cancel"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => file
+            .write_all(b"cancel\n")
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("could not persist job cancellation request: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(format!("could not request job cancellation: {error}")),
+    }
+}
+
 fn run_conversion_job(
-    registry: McpJobRegistry,
-    active_jobs: Arc<AtomicUsize>,
-    id: String,
+    execution: McpJobExecution,
     source: PathBuf,
     spec: universal_core::ArchitectureSpec,
     destination: PathBuf,
     cancel_requested: Arc<AtomicBool>,
 ) {
+    let McpJobExecution {
+        registry,
+        active_jobs,
+        id,
+        workspace,
+    } = execution;
     let _active_guard = ActiveMcpJobGuard {
         active_jobs,
         registry: registry.clone(),
@@ -2186,7 +2279,7 @@ fn run_conversion_job(
         job.progress = 5;
         job.started_at_unix_ms = Some(started_at);
     });
-    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&id) {
+    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&workspace, &id) {
         complete_mcp_job(
             &registry,
             &id,
@@ -2212,7 +2305,7 @@ fn run_conversion_job(
             return;
         }
     };
-    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&id) {
+    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&workspace, &id) {
         complete_mcp_job(
             &registry,
             &id,
@@ -2263,7 +2356,7 @@ fn run_conversion_job(
             job.progress = 30;
         }
     });
-    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&id) {
+    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&workspace, &id) {
         complete_mcp_job(
             &registry,
             &id,
@@ -2285,7 +2378,10 @@ fn run_conversion_job(
             &spec,
             &destination,
             &plan.data.source_fingerprint,
-            || cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&publish_id),
+            || {
+                cancel_requested.load(Ordering::Acquire)
+                    || mcp_job_cache_cancelled(&workspace, &publish_id)
+            },
             || {
                 update_mcp_job(&publish_registry, &publish_id, |job| {
                     job.phase = "publishing".to_string();
@@ -2346,40 +2442,110 @@ fn run_conversion_job(
     }
 }
 
-fn read_persisted_mcp_job(id: &str) -> Option<serde_json::Value> {
+fn read_persisted_mcp_job(workspace: &Path, id: &str) -> Result<Option<serde_json::Value>, String> {
     if id.is_empty()
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     {
-        return None;
+        return Ok(None);
     }
-    let root = std::env::temp_dir()
-        .join(".universal-cache")
-        .join("jobs-v1");
-    let canonical_root = root.canonicalize().ok()?;
+    let root = workspace_storage_root("jobs-v1", workspace)?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|error| format!("job storage is unavailable: {error}"))?;
     let path = root.join(format!("{id}.json"));
-    let canonical_path = path.canonicalize().ok()?;
+    let canonical_path = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("job record is unavailable: {error}")),
+    };
     if !canonical_path.starts_with(&canonical_root) {
-        return None;
+        return Err("job record resolves outside its workspace state".to_string());
     }
-    serde_json::from_slice(&std::fs::read(canonical_path).ok()?).ok()
+    let bytes = std::fs::read(canonical_path)
+        .map_err(|error| format!("could not read job record: {error}"))?;
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("job record is malformed: {error}"))?;
+    Ok(Some(value))
 }
 
-fn persist_mcp_job(job: &McpJob) {
-    let root = std::env::temp_dir()
-        .join(".universal-cache")
-        .join("jobs-v1");
-    if std::fs::create_dir_all(&root).is_err() {
-        return;
+fn persist_mcp_job(job: &McpJob) -> Result<(), String> {
+    let root = workspace_storage_root("jobs-v1", &job.workspace)?;
+    let value = job.status_value()?;
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
+    let path = root.join(format!("{}.json", job.id));
+    write_private_file(&path, &bytes).map_err(|error| {
+        format!(
+            "could not persist job {} in workspace state: {error}",
+            job.id
+        )
+    })
+}
+
+fn prune_persisted_mcp_jobs(workspace: &Path) -> Result<(), String> {
+    let root = workspace_storage_root("jobs-v1", workspace)?;
+    let mut records = Vec::new();
+    let entries =
+        std::fs::read_dir(&root).map_err(|error| format!("could not read job storage: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("could not read job storage entry: {error}"))?;
+        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let path = entry
+            .path()
+            .canonicalize()
+            .map_err(|error| format!("could not resolve persisted job record: {error}"))?;
+        if !path.starts_with(&root) {
+            return Err("persisted job record resolves outside its workspace state".to_string());
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("could not read persisted job record: {error}"))?;
+        let job: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("persisted job record is malformed: {error}"))?;
+        let id = job["job_id"]
+            .as_str()
+            .filter(|id| valid_persisted_job_id(id))
+            .ok_or_else(|| "persisted job record has an invalid ID".to_string())?;
+        records.push((
+            id.to_string(),
+            job["status"].as_str().unwrap_or("unknown").to_string(),
+            job["created_at_unix_ms"].as_u64().unwrap_or_default(),
+            path,
+        ));
     }
-    if let Ok(value) = job.status_value() {
-        let path = root.join(format!("{}.json", job.id));
-        let _ = std::fs::write(
-            &path,
-            serde_json::to_vec_pretty(&value).unwrap_or_else(|_| b"{}".to_vec()),
-        );
+
+    while records.len() >= MAX_MCP_JOBS {
+        let oldest_terminal = records
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, status, _, _))| {
+                matches!(
+                    status.as_str(),
+                    "succeeded" | "failed" | "cancelled" | "recovered"
+                )
+            })
+            .min_by_key(|(_, (_, _, created, _))| *created)
+            .map(|(index, _)| index);
+        let Some(index) = oldest_terminal else {
+            return Err("workspace job storage is full of active jobs".to_string());
+        };
+        let (id, _, _, path) = records.remove(index);
+        std::fs::remove_file(path)
+            .map_err(|error| format!("could not remove expired job {id}: {error}"))?;
+        let cancel_path = root.join(format!("{id}.cancel"));
+        match std::fs::remove_file(cancel_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not remove cancellation marker for {id}: {error}"
+                ))
+            }
+        }
     }
+    Ok(())
 }
 
 fn update_mcp_job(registry: &McpJobRegistry, id: &str, update: impl FnOnce(&mut McpJob)) {
@@ -2387,13 +2553,68 @@ fn update_mcp_job(registry: &McpJobRegistry, id: &str, update: impl FnOnce(&mut 
         Ok(mut jobs) => {
             if let Some(job) = jobs.get_mut(id) {
                 update(job);
-                persist_mcp_job(job);
+                job.persistence_error = None;
+                if let Err(error) = persist_mcp_job(job) {
+                    eprintln!("MCP job {id} persistence failed: {error}");
+                    job.persistence_error = Some(error);
+                }
             } else {
                 eprintln!("MCP job registry lost active job {id}");
             }
         }
         Err(_) => eprintln!("MCP job registry lock was poisoned while updating {id}"),
     }
+}
+
+fn recover_persisted_mcp_jobs(workspace: &Path) -> Result<(), String> {
+    let root = workspace_storage_root("jobs-v1", workspace)?;
+    let entries =
+        std::fs::read_dir(&root).map_err(|error| format!("could not read job storage: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("could not read job storage entry: {error}"))?;
+        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let path = entry.path();
+        let canonical_path = path
+            .canonicalize()
+            .map_err(|error| format!("could not resolve persisted job record: {error}"))?;
+        if !canonical_path.starts_with(&root) {
+            return Err("persisted job record resolves outside its workspace state".to_string());
+        }
+        let bytes = std::fs::read(&canonical_path)
+            .map_err(|error| format!("could not read persisted job record: {error}"))?;
+        let mut job: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("persisted job record is malformed: {error}"))?;
+        if !matches!(
+            job["status"].as_str(),
+            Some("queued" | "running" | "cancelling")
+        ) {
+            continue;
+        }
+        if job["owner_process_id"]
+            .as_u64()
+            .and_then(|process_id| u32::try_from(process_id).ok())
+            .is_some_and(process_is_alive)
+        {
+            continue;
+        }
+        let now = unix_time_ms()?;
+        job["status"] = serde_json::json!("recovered");
+        job["phase"] = serde_json::json!("complete");
+        job["completed_at_unix_ms"] = serde_json::json!(now);
+        job["cancellation_requested"] = serde_json::json!(false);
+        job["result"] = serde_json::Value::Null;
+        job["result_available"] = serde_json::json!(false);
+        job["error"] = error_value(
+            "server_restarted",
+            "the MCP server restarted before this job reached a final state; review the destination before retrying",
+        );
+        let bytes = serde_json::to_vec_pretty(&job).map_err(|error| error.to_string())?;
+        write_private_file(&canonical_path, &bytes)
+            .map_err(|error| format!("could not recover persisted job record: {error}"))?;
+    }
+    Ok(())
 }
 
 struct McpServer {
@@ -2405,6 +2626,9 @@ struct McpServer {
 
 impl McpServer {
     fn new(allowed_root: PathBuf, allow_new_output: bool) -> Self {
+        if let Err(error) = recover_persisted_mcp_jobs(&allowed_root) {
+            eprintln!("MCP job recovery failed: {error}");
+        }
         Self {
             allowed_root,
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2504,9 +2728,14 @@ impl McpServer {
                 "the maximum number of concurrent MCP jobs is already running",
             );
         }
+        if let Err(error) = prune_persisted_mcp_jobs(&self.allowed_root) {
+            self.active_jobs.fetch_sub(1, Ordering::AcqRel);
+            return error_value("job_storage_failed", &error);
+        }
         let job_id = format!(
-            "mcp-{}-{}",
+            "mcp-{}-{}-{}",
             std::process::id(),
+            unix_time_ms().unwrap_or_default(),
             MCP_JOB_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let created_at = match unix_time_ms() {
@@ -2521,6 +2750,8 @@ impl McpServer {
             id: job_id.clone(),
             plan_id: None,
             spec_toml: toml.to_string(),
+            workspace: self.allowed_root.clone(),
+            owner_process_id: std::process::id(),
             source: source.clone(),
             destination: destination.clone(),
             status: "queued".to_string(),
@@ -2533,6 +2764,7 @@ impl McpServer {
             cancel_requested: cancel_requested.clone(),
             result: None,
             error: None,
+            persistence_error: None,
         };
         {
             let mut jobs = match self.jobs.lock() {
@@ -2562,14 +2794,24 @@ impl McpServer {
             }
             jobs.insert(job_id.clone(), job);
         }
-        if let Ok(jobs) = self.jobs.lock() {
-            if let Some(job) = jobs.get(&job_id) {
-                persist_mcp_job(job);
+        let persistence = match self.jobs.lock() {
+            Ok(jobs) => jobs
+                .get(&job_id)
+                .ok_or_else(|| "queued job disappeared before persistence".to_string())
+                .and_then(persist_mcp_job),
+            Err(_) => Err("MCP job registry lock was poisoned".to_string()),
+        };
+        if let Err(error) = persistence {
+            if let Ok(mut jobs) = self.jobs.lock() {
+                jobs.remove(&job_id);
             }
+            self.active_jobs.fetch_sub(1, Ordering::AcqRel);
+            return error_value("job_persistence_failed", &error);
         }
 
         let registry = self.jobs.clone();
         let active_jobs = self.active_jobs.clone();
+        let worker_workspace = self.allowed_root.clone();
         let worker_id = job_id.clone();
         let worker_cancel = cancel_requested.clone();
         let worker_destination = destination.clone();
@@ -2578,9 +2820,12 @@ impl McpServer {
             .name(format!("universal-{job_id}"))
             .spawn(move || {
                 run_conversion_job(
-                    registry,
-                    active_jobs,
-                    worker_id,
+                    McpJobExecution {
+                        registry,
+                        active_jobs,
+                        id: worker_id,
+                        workspace: worker_workspace,
+                    },
                     source,
                     spec,
                     worker_destination,
@@ -2621,27 +2866,37 @@ impl McpServer {
             .collect::<Result<Vec<_>, _>>();
         match summaries {
             Ok(mut summaries) => {
-                let root = std::env::temp_dir()
-                    .join(".universal-cache")
-                    .join("jobs-v1");
-                if let Ok(entries) = std::fs::read_dir(&root) {
-                    for entry in entries.flatten().take(MAX_MCP_JOBS) {
-                        if entry.path().extension().and_then(|value| value.to_str()) != Some("json")
-                        {
-                            continue;
-                        }
-                        if let Ok(bytes) = std::fs::read(entry.path()) {
-                            if let Ok(job) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                                let id = job["job_id"].as_str();
-                                if id.is_some_and(|id| {
-                                    !summaries
-                                        .iter()
-                                        .any(|item| item["job_id"].as_str() == Some(id))
-                                }) {
-                                    summaries.push(job);
-                                }
-                            }
-                        }
+                let root = match workspace_storage_root("jobs-v1", &self.allowed_root) {
+                    Ok(root) => root,
+                    Err(error) => return error_value("job_storage_failed", &error),
+                };
+                let entries = match std::fs::read_dir(&root) {
+                    Ok(entries) => entries,
+                    Err(error) => return error_value("job_storage_failed", &error.to_string()),
+                };
+                for entry in entries.take(MAX_MCP_JOBS) {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => return error_value("job_storage_failed", &error.to_string()),
+                    };
+                    if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let bytes = match std::fs::read(entry.path()) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return error_value("job_storage_failed", &error.to_string()),
+                    };
+                    let job = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(job) => job,
+                        Err(error) => return error_value("job_record_invalid", &error.to_string()),
+                    };
+                    let id = job["job_id"].as_str();
+                    if id.is_some_and(|id| {
+                        !summaries
+                            .iter()
+                            .any(|item| item["job_id"].as_str() == Some(id))
+                    }) {
+                        summaries.push(job);
                     }
                 }
                 summaries.sort_by(|left, right| {
@@ -2680,14 +2935,15 @@ impl McpServer {
                 }),
                 Err(error) => error_value("job_status_failed", &error),
             },
-            None => match read_persisted_mcp_job(id) {
-                Some(job) => serde_json::json!({
+            None => match read_persisted_mcp_job(&self.allowed_root, id) {
+                Ok(Some(job)) => serde_json::json!({
                     "ok": true,
                     "status": "retrieved",
                     "schema_version": 1,
                     "job": job
                 }),
-                None => error_value("job_not_found", "job ID is unknown or has expired"),
+                Ok(None) => error_value("job_not_found", "job ID is unknown or has expired"),
+                Err(error) => error_value("job_storage_failed", &error),
             },
         }
     }
@@ -2702,23 +2958,52 @@ impl McpServer {
                 return error_value("job_registry_failed", "MCP job registry lock was poisoned")
             }
         };
-        let Some(job) = jobs.get(id) else {
-            return error_value("job_not_found", "job ID is unknown or has expired");
+        let persisted;
+        let job = match jobs.get(id) {
+            Some(job) => {
+                return match job.status.as_str() {
+                    "succeeded" => serde_json::json!({
+                        "ok": true,
+                        "status": "succeeded",
+                        "schema_version": 1,
+                        "job_id": id,
+                        "result": job.result
+                    }),
+                    "failed" | "cancelled" | "recovered" => serde_json::json!({
+                        "ok": false,
+                        "status": job.status,
+                        "schema_version": 1,
+                        "job_id": id,
+                        "error": job.error
+                    }),
+                    _ => error_value("job_incomplete", "job has no final result yet"),
+                };
+            }
+            None => {
+                persisted = match read_persisted_mcp_job(&self.allowed_root, id) {
+                    Ok(Some(job)) => job,
+                    Ok(None) => {
+                        return error_value("job_not_found", "job ID is unknown or has expired")
+                    }
+                    Err(error) => return error_value("job_storage_failed", &error),
+                };
+                &persisted
+            }
         };
-        match job.status.as_str() {
+        match job["status"].as_str().unwrap_or("unknown") {
             "succeeded" => serde_json::json!({
                 "ok": true,
                 "status": "succeeded",
                 "schema_version": 1,
                 "job_id": id,
-                "result": job.result
+                "result": job["result"]
             }),
-            "failed" | "cancelled" => serde_json::json!({
+            "failed" | "cancelled" | "recovered" => serde_json::json!({
                 "ok": false,
-                "status": job.status,
+                "status": job["status"],
                 "schema_version": 1,
                 "job_id": id,
-                "error": job.error
+                "error": job["error"]
             }),
             _ => error_value("job_incomplete", "job has no final result yet"),
         }
@@ -2781,8 +3066,16 @@ impl McpServer {
                 "job reached its atomic publish phase and can no longer be cancelled safely",
             );
         }
+        if let Err(error) = request_mcp_job_cancellation(&job.workspace, id) {
+            return error_value("job_persistence_failed", &error);
+        }
         job.cancel_requested.store(true, Ordering::Release);
         job.status = "cancelling".to_string();
+        job.persistence_error = None;
+        if let Err(error) = persist_mcp_job(job) {
+            job.persistence_error = Some(error.clone());
+            return error_value("job_persistence_failed", &error);
+        }
         serde_json::json!({
             "ok": true,
             "status": "cancelling",
@@ -2796,8 +3089,19 @@ impl McpServer {
             Ok(mut jobs) => {
                 for job in jobs.values_mut() {
                     if !job.is_terminal() && job.phase != "publishing" {
+                        if let Err(error) = request_mcp_job_cancellation(&job.workspace, &job.id) {
+                            eprintln!("MCP job {} shutdown cancellation failed: {error}", job.id);
+                        }
                         job.cancel_requested.store(true, Ordering::Release);
                         job.status = "cancelling".to_string();
+                        job.persistence_error = None;
+                        if let Err(error) = persist_mcp_job(job) {
+                            job.persistence_error = Some(error.clone());
+                            eprintln!(
+                                "MCP job {} cancellation persistence failed: {error}",
+                                job.id
+                            );
+                        }
                     }
                 }
             }
@@ -2921,28 +3225,48 @@ impl McpServer {
                     .get("exact_target")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                if let (Some(challenge_id), Some(approval_token)) = (
-                    arguments
-                        .get("challenge_id")
-                        .and_then(|value| value.as_str()),
-                    arguments
-                        .get("approval_token")
-                        .and_then(|value| value.as_str()),
-                ) {
-                    return match consume_approval_challenge(challenge_id, approval_token) {
-                        Ok(challenge) => serde_json::json!({
-                            "ok": true,
-                            "status": "approved",
-                            "schema_version": 1,
-                            "approval_challenge": challenge
-                        }),
-                        Err(error) => error_value("approval_rejected", &error),
+                if let Some(challenge_id) = arguments
+                    .get("challenge_id")
+                    .and_then(|value| value.as_str())
+                {
+                    if !valid_plan_id(challenge_id) {
+                        return error_value("invalid_arguments", "challenge_id is invalid");
+                    }
+                    let root = match workspace_storage_root("approvals-v1", &self.allowed_root) {
+                        Ok(root) => root,
+                        Err(error) => return error_value("approval_storage_failed", &error),
                     };
+                    let path = root.join(format!("{challenge_id}.json"));
+                    let challenge = match read_approval_challenge(&root, &path) {
+                        Ok(challenge) => challenge,
+                        Err(error) => return error_value("approval_not_found", &error),
+                    };
+                    if let Err(error) = validate_approval_challenge(
+                        &challenge,
+                        challenge["action"].as_str().unwrap_or(""),
+                        challenge["exact_target"].as_str().unwrap_or(""),
+                    ) {
+                        return error_value("approval_rejected", &error);
+                    }
+                    let approved =
+                        approval_marker_is_valid(&root.join(format!("{challenge_id}.approved")));
+                    let consumed = root.join(format!("{challenge_id}.consumed")).is_file();
+                    return serde_json::json!({
+                        "ok": true,
+                        "status": if consumed { "consumed" } else if approved { "approved" } else { "pending" },
+                        "schema_version": 1,
+                        "approval_challenge": {
+                            "challenge_id": challenge_id,
+                            "action": challenge["action"],
+                            "exact_target": challenge["exact_target"],
+                            "expires_at_unix_ms": challenge["expires_at_unix_ms"]
+                        }
+                    });
                 }
                 if target.is_empty() {
                     return error_value("invalid_arguments", "exact_target is required");
                 }
-                match create_approval_challenge(action, target) {
+                match create_approval_challenge(&self.allowed_root, action, target) {
                     Ok(challenge) => serde_json::json!({
                         "ok": true,
                         "status": "approval-required",
@@ -2969,30 +3293,8 @@ impl McpServer {
                     .get("challenge_id")
                     .and_then(|value| value.as_str())
                 else {
-                    return error_value(
-                        "approval_required",
-                        "challenge_id and approval_token are required",
-                    );
+                    return error_value("approval_required", "challenge_id is required");
                 };
-                let Some(approval_token) = arguments
-                    .get("approval_token")
-                    .and_then(|value| value.as_str())
-                else {
-                    return error_value(
-                        "approval_required",
-                        "challenge_id and approval_token are required",
-                    );
-                };
-                let challenge = match consume_approval_challenge(challenge_id, approval_token) {
-                    Ok(challenge) => challenge,
-                    Err(error) => return error_value("approval_rejected", &error),
-                };
-                if challenge["action"].as_str() != Some("restore-backup") {
-                    return error_value(
-                        "approval_rejected",
-                        "approval challenge is for a different action",
-                    );
-                }
                 let backup = match self.resolve_allowed_path(Some(backup_id)) {
                     Ok(path) => path,
                     Err(error) => return error_value("path_denied", &error),
@@ -3001,10 +3303,20 @@ impl McpServer {
                     Ok(path) => path,
                     Err(error) => return error_value("path_denied", &error),
                 };
-                let required_phrase = challenge["required_phrase"]
-                    .as_str()
-                    .unwrap_or("UNIVERSAL-RESTORE-CONFIRMED");
-                match UniversalApplication.restore_backup(&backup, &destination, required_phrase) {
+                let exact_target = restore_approval_target(&backup, &destination);
+                if let Err(error) = consume_approval_challenge(
+                    &self.allowed_root,
+                    challenge_id,
+                    "restore-backup",
+                    &exact_target,
+                ) {
+                    return error_value("approval_rejected", &error);
+                }
+                match UniversalApplication.restore_backup(
+                    &backup,
+                    &destination,
+                    "UNIVERSAL-RESTORE-CONFIRMED",
+                ) {
                     Ok(_) => serde_json::json!({
                         "ok": true,
                         "status": "restored",
@@ -3350,12 +3662,62 @@ fn error_value(code: &str, message: &str) -> serde_json::Value {
     serde_json::json!({"ok":false,"status":"failed","code":code,"error":message})
 }
 
-fn approval_cache_root() -> std::io::Result<PathBuf> {
-    let root = std::env::temp_dir()
-        .join(".universal-cache")
-        .join("approvals-v1");
-    std::fs::create_dir_all(&root)?;
-    Ok(root)
+fn restore_approval_target(backup: &Path, destination: &Path) -> String {
+    format!(
+        "backup={}\ndestination={}",
+        backup.to_string_lossy(),
+        destination.to_string_lossy()
+    )
+}
+
+fn workspace_storage_root(namespace: &str, workspace: &Path) -> Result<PathBuf, String> {
+    let workspace = workspace
+        .canonicalize()
+        .map_err(|error| format!("workspace is unavailable: {error}"))?;
+    let mut identity = workspace.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        identity = identity.to_lowercase();
+    }
+    let workspace_id = sha256_hex(identity.as_bytes());
+    let state_base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .map(|home| home.join("AppData").join("Local"))
+            })
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("Library").join("Application Support"))
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".local").join("state"))
+            })
+    }
+    .ok_or_else(|| "could not determine the current user's state directory".to_string())?;
+    if !state_base.is_absolute() {
+        return Err("the current user's state directory must be an absolute path".to_string());
+    }
+    let root = state_base
+        .join("universal")
+        .join(namespace)
+        .join(workspace_id);
+    std::fs::create_dir_all(&root)
+        .map_err(|error| format!("could not create workspace state directory: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("could not restrict workspace state permissions: {error}"))?;
+    }
+    root.canonicalize()
+        .map_err(|error| format!("could not resolve workspace state directory: {error}"))
 }
 
 fn valid_persisted_job_id(job_id: &str) -> bool {
@@ -3373,83 +3735,82 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn create_approval_challenge(
+    workspace: &Path,
     action: &str,
     exact_target: &str,
 ) -> Result<serde_json::Value, String> {
-    const MAX_APPROVAL_CHALLENGES: usize = 256;
-    let root = approval_cache_root().map_err(|error| error.to_string())?;
+    const APPROVAL_LIFETIME_MS: u64 = 5 * 60 * 1000;
+    if action != "restore-backup" {
+        return Err(format!("approval action `{action}` is not implemented"));
+    }
+    if exact_target.is_empty() || exact_target.len() > 4096 {
+        return Err("exact_target must contain between 1 and 4096 bytes".to_string());
+    }
+    let root = workspace_storage_root("approvals-v1", workspace)?;
     let entries = std::fs::read_dir(&root)
-        .map(|read| read.count())
-        .unwrap_or(MAX_APPROVAL_CHALLENGES);
-    if entries >= MAX_APPROVAL_CHALLENGES {
+        .map_err(|error| format!("could not inspect approval storage: {error}"))?
+        .count();
+    if entries >= 512 {
         return Err("approval challenge capacity is exhausted".to_string());
     }
+    let created_at_unix_ms = unix_time_ms()?;
     let nonce = format!(
-        "{}\0{}\0{}\0{}\0",
-        unix_time_ms().unwrap_or(0),
+        "{}\0{}\0{}\0{}\0{}\0{}",
+        created_at_unix_ms,
         std::process::id(),
+        root.display(),
         action,
-        exact_target
+        exact_target,
+        APPROVAL_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let challenge_id = sha256_hex(nonce.as_bytes());
     let phrase = format!("UNIVERSAL-APPROVE-{challenge_id}");
-    let token = sha256_hex(format!("{challenge_id}\0{phrase}").as_bytes());
     let challenge = serde_json::json!({
         "schema_version": 1,
         "challenge_id": challenge_id,
         "action": action,
         "exact_target": exact_target,
         "required_phrase": phrase,
-        "approval_token": token,
-        "used": false,
-        "created_at_unix_ms": unix_time_ms().unwrap_or(0)
+        "created_at_unix_ms": created_at_unix_ms,
+        "expires_at_unix_ms": created_at_unix_ms.saturating_add(APPROVAL_LIFETIME_MS)
     });
     let path = root.join(format!("{challenge_id}.json"));
-    std::fs::write(
+    write_new_private_file(
         &path,
-        serde_json::to_vec_pretty(&challenge).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(challenge)
+        &serde_json::to_vec_pretty(&challenge).map_err(|error| error.to_string())?,
+    )?;
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "challenge_id": challenge_id,
+        "action": action,
+        "exact_target": exact_target,
+        "created_at_unix_ms": created_at_unix_ms,
+        "expires_at_unix_ms": challenge["expires_at_unix_ms"],
+        "status": "pending",
+        "approval_instructions": "A user must run `universal approve <challenge-id>` in this workspace and confirm the displayed action and target in the local terminal."
+    }))
 }
 
 fn consume_approval_challenge(
+    workspace: &Path,
     challenge_id: &str,
-    approval_token: &str,
+    action: &str,
+    exact_target: &str,
 ) -> Result<serde_json::Value, String> {
     if !valid_plan_id(challenge_id) {
         return Err("challenge_id must be 64 lowercase hexadecimal characters".to_string());
     }
-    let root = approval_cache_root().map_err(|error| error.to_string())?;
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|error| format!("approval cache is unavailable: {error}"))?;
+    let root = workspace_storage_root("approvals-v1", workspace)?;
     let path = root.join(format!("{challenge_id}.json"));
-    let canonical_path = path
-        .canonicalize()
-        .map_err(|error| format!("approval challenge is unavailable: {error}"))?;
-    if !canonical_path.starts_with(&canonical_root) {
-        return Err("approval challenge resolves outside the approval cache".to_string());
+    let challenge = read_approval_challenge(&root, &path)?;
+    validate_approval_challenge(&challenge, action, exact_target)?;
+    let approved_path = root.join(format!("{challenge_id}.approved"));
+    if !approval_marker_is_valid(&approved_path) {
+        return Err("approval has not been granted through the local CLI".to_string());
     }
-    let mut challenge: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&canonical_path).map_err(|error| error.to_string())?)
-            .map_err(|error| format!("approval challenge is malformed: {error}"))?;
-    if challenge.get("used").and_then(|value| value.as_bool()) == Some(true) {
-        return Err("approval challenge has already been consumed".to_string());
-    }
-    if challenge
-        .get("approval_token")
-        .and_then(|value| value.as_str())
-        != Some(approval_token)
-    {
-        return Err("approval token is invalid".to_string());
-    }
-    challenge["used"] = serde_json::json!(true);
-    std::fs::write(
-        &canonical_path,
-        serde_json::to_vec_pretty(&challenge).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+    let consumed_path = root.join(format!("{challenge_id}.consumed"));
+    write_new_private_file(&consumed_path, b"consumed\n")
+        .map_err(|error| format!("approval challenge has already been consumed: {error}"))?;
     Ok(challenge)
 }
 
@@ -3464,65 +3825,211 @@ fn approve_challenge_from_cli(
             "challenge_id must be 64 lowercase hexadecimal characters".to_string(),
         ));
     }
-    let root = approval_cache_root().map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
-    let path = root.join(format!("{challenge_id}.json"));
-    let mut challenge: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).map_err(|error| {
-            (
-                EXIT_FAILED_PREFLIGHT,
-                format!("challenge unavailable: {error}"),
-            )
-        })?)
-        .map_err(|error| {
-            (
-                EXIT_FAILED_PREFLIGHT,
-                format!("challenge malformed: {error}"),
-            )
-        })?;
-    if challenge.get("used").and_then(|value| value.as_bool()) == Some(true) {
-        return Err((
-            EXIT_OUTPUT_CONFLICT,
-            "challenge already consumed".to_string(),
-        ));
-    }
-    let required_phrase = challenge
-        .get("required_phrase")
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    if confirmation != Some(required_phrase) {
+    if confirmation.is_some() {
         return Err((
             EXIT_INVALID_ARGUMENT,
-            format!("--confirm {required_phrase} is required"),
+            "approval cannot use --confirm; it requires an interactive local terminal".to_string(),
         ));
     }
-    let token = challenge
-        .get("approval_token")
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
-        .to_string();
-    challenge["used"] = serde_json::json!(true);
-    std::fs::write(
-        &path,
-        serde_json::to_vec_pretty(&challenge)
-            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?,
+    if !io::stdin().is_terminal() {
+        return Err((
+            EXIT_INVALID_ARGUMENT,
+            "approval requires an interactive local terminal; MCP clients cannot approve challenges"
+                .to_string(),
+        ));
+    }
+    let workspace =
+        std::env::current_dir().map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    let root = workspace_storage_root("approvals-v1", &workspace)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+    let path = root.join(format!("{challenge_id}.json"));
+    let challenge =
+        read_approval_challenge(&root, &path).map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+    validate_approval_challenge(
+        &challenge,
+        "restore-backup",
+        challenge["exact_target"].as_str().unwrap_or(""),
     )
-    .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+    let required_phrase = challenge["required_phrase"].as_str().ok_or_else(|| {
+        (
+            EXIT_FAILED_PREFLIGHT,
+            "challenge phrase is missing".to_string(),
+        )
+    })?;
+    eprintln!(
+        "Requested local approval:\n  Action: {}\n  Target: {}\n",
+        challenge["action"].as_str().unwrap_or("unknown"),
+        challenge["exact_target"].as_str().unwrap_or("unknown")
+    );
+    eprint!("Type {required_phrase} to approve, or press Enter to cancel: ");
+    io::stderr()
+        .flush()
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+    let mut response = String::new();
+    io::stdin()
+        .read_line(&mut response)
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+    if response.trim() != required_phrase {
+        return Err((
+            EXIT_INVALID_ARGUMENT,
+            "approval was not confirmed".to_string(),
+        ));
+    }
+    let approved_path = root.join(format!("{challenge_id}.approved"));
+    write_new_private_file(&approved_path, b"approved\n")
+        .map_err(|error| (EXIT_OUTPUT_CONFLICT, error))?;
     let result = serde_json::json!({
         "ok": true,
         "status": "approved",
         "schema_version": 1,
         "challenge_id": challenge_id,
-        "approval_token": token,
         "action": challenge["action"],
         "exact_target": challenge["exact_target"]
     });
     if json_output {
         print_json(&result);
     } else {
-        println!("Approval granted for {}.", challenge["exact_target"]);
-        println!("approval_token={token}");
+        println!("Approval recorded. Return to the requesting local MCP client.");
     }
     Ok(())
+}
+
+fn read_approval_challenge(root: &Path, path: &Path) -> Result<serde_json::Value, String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|error| format!("approval storage is unavailable: {error}"))?;
+    let canonical_path = path
+        .canonicalize()
+        .map_err(|error| format!("approval challenge is unavailable: {error}"))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(
+            "approval challenge resolves outside its workspace state directory".to_string(),
+        );
+    }
+    let challenge: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(canonical_path).map_err(|error| error.to_string())?)
+            .map_err(|error| format!("approval challenge is malformed: {error}"))?;
+    if challenge["schema_version"].as_u64() != Some(1)
+        || challenge["challenge_id"].as_str() != path.file_stem().and_then(|value| value.to_str())
+    {
+        return Err("approval challenge metadata does not match its stored ID".to_string());
+    }
+    Ok(challenge)
+}
+
+fn validate_approval_challenge(
+    challenge: &serde_json::Value,
+    action: &str,
+    exact_target: &str,
+) -> Result<(), String> {
+    if challenge["action"].as_str() != Some(action)
+        || challenge["exact_target"].as_str() != Some(exact_target)
+    {
+        return Err(
+            "approval challenge does not match the requested action and exact target".to_string(),
+        );
+    }
+    if exact_target.is_empty()
+        || challenge["required_phrase"].as_str()
+            != challenge["challenge_id"]
+                .as_str()
+                .map(|id| format!("UNIVERSAL-APPROVE-{id}"))
+                .as_deref()
+    {
+        return Err("approval challenge metadata is invalid".to_string());
+    }
+    let expires_at = challenge["expires_at_unix_ms"]
+        .as_u64()
+        .ok_or_else(|| "approval challenge expiry is missing".to_string())?;
+    if unix_time_ms()? >= expires_at {
+        return Err("approval challenge has expired".to_string());
+    }
+    Ok(())
+}
+
+fn write_new_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("could not create private state file: {error}"))?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("could not persist private state file: {error}"))
+}
+
+fn approval_marker_is_valid(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|contents| contents == b"approved\n")
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "private state file has no parent directory".to_string())?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "private state file has no name".to_string())?
+        .to_string_lossy();
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        MCP_JOB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    write_new_private_file(&temporary, contents)?;
+    if let Err(error) = replace_private_file(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!(
+            "could not atomically update private state file: {error}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn replace_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "Kernel32")]
+    extern "system" {
+        #[link_name = "MoveFileExW"]
+        fn move_file_ex_w(source: *const u16, destination: *const u16, flags: u32) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let destination = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let succeeded = unsafe {
+        move_file_ex_w(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if succeeded == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn read_cached_plan(plan_id: &str) -> Result<serde_json::Value, String> {
@@ -3637,7 +4144,7 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_list_jobs",
-            "description":"List bounded in-process conversion job metadata.",
+            "description":"List bounded persisted conversion job metadata scoped to the current workspace.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
         },
         {
@@ -3662,8 +4169,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_approve_plan",
-            "description":"Create a separate human approval challenge for destructive operations; the tool never approves it itself.",
-            "inputSchema":{"type":"object","properties":{"action":{"type":"string"},"exact_target":{"type":"string","maxLength":4096},"challenge_id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"approval_token":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"additionalProperties":false}
+            "description":"Create or inspect a restore approval request. Use exact_target `backup=<canonical absolute path>\\ndestination=<canonical absolute path>`. Approval can only be granted by a user in the interactive local CLI; this tool never receives a token or approves the request.",
+            "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["restore-backup"]},"exact_target":{"type":"string","minLength":1,"maxLength":4096},"challenge_id":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"additionalProperties":false}
         },
         {
             "name":"universal_retry_job",
@@ -3672,8 +4179,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_restore_backup",
-            "description":"Restore a backup only after consuming a separate human approval challenge.",
-            "inputSchema":{"type":"object","properties":{"backup_id":{"type":"string"},"destination":{"type":"string"},"challenge_id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"approval_token":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"required":["backup_id","destination","challenge_id","approval_token"],"additionalProperties":false}
+            "description":"Restore a backup only after a user approves the exact backup and destination through `universal approve <challenge-id>` in the local interactive CLI.",
+            "inputSchema":{"type":"object","properties":{"backup_id":{"type":"string","minLength":1,"maxLength":4096},"destination":{"type":"string","minLength":1,"maxLength":4096},"challenge_id":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"required":["backup_id","destination","challenge_id"],"additionalProperties":false}
         },
         {
             "name":"universal_list_dependency_actions",
@@ -4321,7 +4828,7 @@ async fn run_mcp(allow_new_output: bool) -> Result<(), (i32, String)> {
                 "jsonrpc":"2.0",
                 "id":id,
                 "result":{"resourceTemplates":[
-                    {"uriTemplate":"universal://jobs/{job_id}","name":"UNIVERSAL job status","mimeType":"application/json","description":"Read-only metadata for a job retained by this MCP server process."}
+                    {"uriTemplate":"universal://jobs/{job_id}","name":"UNIVERSAL job status","mimeType":"application/json","description":"Read-only job metadata scoped to the MCP startup workspace and recoverable after server restart."}
                 ]}
             }),
             "resources/read" => {
@@ -4469,6 +4976,13 @@ mod tests {
         root.canonicalize().unwrap()
     }
 
+    fn cleanup_workspace_state(namespace: &str, workspace: &Path) {
+        let state = workspace_storage_root(namespace, workspace).unwrap();
+        if state.exists() {
+            std::fs::remove_dir_all(state).unwrap();
+        }
+    }
+
     #[test]
     fn mcp_plans_rust_dto_conversion_and_reports_partial_pair() {
         let root = temporary_root();
@@ -4514,6 +5028,7 @@ mod tests {
             &serde_json::json!({"plan_id":"../escape"}),
         );
         assert_eq!(invalid["code"], "invalid_arguments");
+        cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4531,6 +5046,7 @@ mod tests {
         assert!(server
             .resolve_new_output_path(outside.join("generated").to_str().unwrap())
             .is_err_and(|error| error.contains("outside")));
+        cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
     }
@@ -4549,6 +5065,7 @@ mod tests {
         assert!(server
             .read_report(Some("output"))
             .is_err_and(|error| error.contains("1 MiB limit")));
+        cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4581,6 +5098,7 @@ mod tests {
             comparison["file_changes"]["modified_paths"][0],
             "changed.txt"
         );
+        cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4657,12 +5175,15 @@ mod tests {
                 std::fs::remove_dir_all(cache).unwrap();
             }
         }
+        let job_state = workspace_storage_root("jobs-v1", &root).unwrap();
+        std::fs::remove_dir_all(job_state).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn mcp_plugin_info_returns_registered_plugin_metadata() {
-        let server = McpServer::new(PathBuf::from("."), false);
+        let root = temporary_root();
+        let server = McpServer::new(root.clone(), false);
         let result = server.call_tool(
             "universal_get_plugin_info",
             &serde_json::json!({"plugin_id":"universal-typescript-dto-rust"}),
@@ -4677,17 +5198,29 @@ mod tests {
             &serde_json::json!({"plugin_id":"not-registered"}),
         );
         assert_eq!(missing["code"], "plugin_not_found");
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn mcp_restore_requires_and_validates_a_human_approval_challenge() {
+    fn mcp_restore_requires_out_of_band_approval_and_restores_the_real_backup() {
         let root = temporary_root();
         let server = McpServer::new(root.clone(), false);
+        let backup = root.join(".universal-backup-fixture");
+        let destination = root.join("destination");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(backup.join("restored.txt"), "backup-content").unwrap();
+        std::fs::write(destination.join("restored.txt"), "current-content").unwrap();
+        let backup = backup.canonicalize().unwrap();
+        let destination = destination.canonicalize().unwrap();
+        let exact_target = restore_approval_target(&backup, &destination);
+
         let missing = server.call_tool(
             "universal_restore_backup",
             &serde_json::json!({
-                "backup_id":"backup",
-                "destination":"destination"
+                "backup_id":backup,
+                "destination":destination
             }),
         );
         assert_eq!(missing["code"], "approval_required");
@@ -4696,37 +5229,93 @@ mod tests {
             "universal_approve_plan",
             &serde_json::json!({
                 "action":"restore-backup",
-                "exact_target":root.join("backup").to_string_lossy()
+                "exact_target":exact_target
             }),
         );
         assert_eq!(challenge["ok"], true);
         assert_eq!(challenge["requires_approval"], true);
         let challenge_id = challenge["approval_challenge"]["challenge_id"]
             .as_str()
-            .unwrap();
-        let token = challenge["approval_challenge"]["approval_token"]
-            .as_str()
-            .unwrap();
-        let consumed = server.call_tool(
+            .unwrap()
+            .to_string();
+        assert!(challenge["approval_challenge"]
+            .get("approval_token")
+            .is_none());
+        assert!(challenge["approval_challenge"]
+            .get("required_phrase")
+            .is_none());
+
+        let pending = server.call_tool(
             "universal_approve_plan",
+            &serde_json::json!({"challenge_id":challenge_id}),
+        );
+        assert_eq!(pending["status"], "pending");
+        let denied = server.call_tool(
+            "universal_restore_backup",
             &serde_json::json!({
-                "challenge_id":challenge_id,
-                "approval_token":token
+                "backup_id":backup,
+                "destination":destination,
+                "challenge_id":challenge_id
             }),
         );
-        assert_eq!(consumed["ok"], true);
-        assert_eq!(consumed["status"], "approved");
+        assert_eq!(denied["code"], "approval_rejected", "{denied}");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("restored.txt")).unwrap(),
+            "current-content"
+        );
 
+        let approval_root = workspace_storage_root("approvals-v1", &root).unwrap();
+        write_new_private_file(
+            &approval_root.join(format!("{challenge_id}.approved")),
+            b"approved\n",
+        )
+        .unwrap();
+        let approved = server.call_tool(
+            "universal_approve_plan",
+            &serde_json::json!({"challenge_id":challenge_id}),
+        );
+        assert_eq!(approved["status"], "approved");
+        let restored = server.call_tool(
+            "universal_restore_backup",
+            &serde_json::json!({
+                "backup_id":backup,
+                "destination":destination,
+                "challenge_id":challenge_id
+            }),
+        );
+        assert_eq!(restored["ok"], true, "{restored}");
+        assert_eq!(
+            std::fs::read_to_string(destination.join("restored.txt")).unwrap(),
+            "backup-content"
+        );
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("restored.txt"), "replayed-content").unwrap();
+        let replay = server.call_tool(
+            "universal_restore_backup",
+            &serde_json::json!({
+                "backup_id":backup,
+                "destination":destination,
+                "challenge_id":challenge_id
+            }),
+        );
+        assert_eq!(replay["code"], "approval_rejected");
+
+        let approval_state = workspace_storage_root("approvals-v1", &root).unwrap();
+        std::fs::remove_dir_all(approval_state).unwrap();
+        cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn active_job_guard_fails_unfinished_job_and_releases_capacity() {
+        let root = temporary_root();
         let job_id = "job-interrupted".to_string();
         let job = McpJob {
             id: job_id.clone(),
             plan_id: None,
             spec_toml: String::new(),
+            workspace: root.clone(),
+            owner_process_id: std::process::id(),
             source: PathBuf::from("source"),
             destination: PathBuf::from("output"),
             status: "running".to_string(),
@@ -4739,12 +5328,13 @@ mod tests {
             cancel_requested: Arc::new(AtomicBool::new(false)),
             result: None,
             error: None,
+            persistence_error: None,
         };
         let registry = Arc::new(Mutex::new(BTreeMap::from([(job_id.clone(), job)])));
         let active_jobs = Arc::new(AtomicUsize::new(1));
         let job_resource = read_mcp_resource(
             &McpServer {
-                allowed_root: PathBuf::from("."),
+                allowed_root: root.clone(),
                 jobs: registry.clone(),
                 active_jobs: active_jobs.clone(),
                 allow_new_output: false,
@@ -4767,6 +5357,104 @@ mod tests {
         assert_eq!(job.phase, "complete");
         assert_eq!(job.error.as_ref().unwrap()["code"], "job_worker_terminated");
         assert_eq!(active_jobs.load(Ordering::Acquire), 0);
+        let job_state = workspace_storage_root("jobs-v1", &root).unwrap();
+        std::fs::remove_dir_all(job_state).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn persisted_jobs_are_workspace_scoped_and_recover_interrupted_work() {
+        let workspace = temporary_root();
+        let other_workspace = temporary_root();
+        let job_id = "mcp-test-1";
+        let job = McpJob {
+            id: job_id.to_string(),
+            plan_id: Some("plan-id".to_string()),
+            spec_toml: "private conversion config".to_string(),
+            workspace: workspace.clone(),
+            owner_process_id: 0,
+            source: workspace.join("source"),
+            destination: workspace.join("output"),
+            status: "running".to_string(),
+            phase: "conversion".to_string(),
+            progress: 35,
+            created_at_unix_ms: 1,
+            started_at_unix_ms: Some(2),
+            completed_at_unix_ms: None,
+            source_fingerprint: Some("fingerprint".to_string()),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            result: None,
+            error: None,
+            persistence_error: None,
+        };
+        persist_mcp_job(&job).unwrap();
+        let stored = read_persisted_mcp_job(&workspace, job_id).unwrap().unwrap();
+        assert!(stored.get("spec_toml").is_none());
+        assert!(!stored.to_string().contains("private conversion config"));
+        assert!(read_persisted_mcp_job(&other_workspace, job_id)
+            .unwrap()
+            .is_none());
+
+        request_mcp_job_cancellation(&workspace, job_id).unwrap();
+        assert!(mcp_job_cache_cancelled(&workspace, job_id));
+        assert!(!mcp_job_cache_cancelled(&other_workspace, job_id));
+
+        let job_path = workspace_storage_root("jobs-v1", &workspace)
+            .unwrap()
+            .join(format!("{job_id}.json"));
+        let mut cancellation = stored;
+        cancellation["status"] = serde_json::json!("cancelling");
+        write_private_file(
+            &job_path,
+            &serde_json::to_vec_pretty(&cancellation).unwrap(),
+        )
+        .unwrap();
+        assert!(mcp_job_cache_cancelled(&workspace, job_id));
+        assert!(!mcp_job_cache_cancelled(&other_workspace, job_id));
+
+        assert!(recover_persisted_mcp_jobs(&workspace).is_ok());
+        let recovered = McpServer::new(workspace.clone(), false);
+        let status = recovered.get_job_status(&serde_json::json!({"job_id":job_id}));
+        assert_eq!(status["job"]["status"], "recovered");
+        let result = recovered.get_job_result(&serde_json::json!({"job_id":job_id}));
+        assert_eq!(result["status"], "recovered");
+        assert_eq!(result["error"]["code"], "server_restarted");
+
+        let live_job = McpJob {
+            id: "mcp-live-job".to_string(),
+            plan_id: None,
+            spec_toml: String::new(),
+            workspace: workspace.clone(),
+            owner_process_id: std::process::id(),
+            source: workspace.join("source"),
+            destination: workspace.join("live-output"),
+            status: "running".to_string(),
+            phase: "conversion".to_string(),
+            progress: 10,
+            created_at_unix_ms: 3,
+            started_at_unix_ms: Some(4),
+            completed_at_unix_ms: None,
+            source_fingerprint: None,
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            result: None,
+            error: None,
+            persistence_error: None,
+        };
+        persist_mcp_job(&live_job).unwrap();
+        assert!(recover_persisted_mcp_jobs(&workspace).is_ok());
+        assert_eq!(
+            read_persisted_mcp_job(&workspace, "mcp-live-job")
+                .unwrap()
+                .unwrap()["status"],
+            "running"
+        );
+
+        let workspace_state = workspace_storage_root("jobs-v1", &workspace).unwrap();
+        let other_workspace_state = workspace_storage_root("jobs-v1", &other_workspace).unwrap();
+        std::fs::remove_dir_all(workspace_state).unwrap();
+        std::fs::remove_dir_all(other_workspace_state).unwrap();
+        std::fs::remove_dir_all(workspace).unwrap();
+        std::fs::remove_dir_all(other_workspace).unwrap();
     }
 
     #[test]
@@ -4783,6 +5471,8 @@ mod tests {
                     id: "queued-job".to_string(),
                     plan_id: None,
                     spec_toml: String::new(),
+                    workspace: root.clone(),
+                    owner_process_id: std::process::id(),
                     source: root.join("source"),
                     destination: root.join("output"),
                     status: "queued".to_string(),
@@ -4795,6 +5485,7 @@ mod tests {
                     cancel_requested: cancel_requested.clone(),
                     result: None,
                     error: None,
+                    persistence_error: None,
                 },
             );
         }
@@ -4820,6 +5511,8 @@ mod tests {
         );
         assert_eq!(rejected["code"], "job_not_cancellable");
         assert!(!publish_cancel.load(Ordering::Acquire));
+        let job_state = workspace_storage_root("jobs-v1", &root).unwrap();
+        std::fs::remove_dir_all(job_state).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
