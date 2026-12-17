@@ -8,7 +8,8 @@ fingerprinting identifies file contents but does not verify a publisher signatur
 vendor identity. Human-readable output is the default; `doctor --json` returns the structured
 report. On Windows, npm is probed through the adjacent `npm-cli.js` entry point using the
 resolved Node executable rather than launching a `.cmd` shim through a shell; both files are
-fingerprinted. These commands do not change the environment.
+fingerprinted. `xcodebuild` is reported as platform-unavailable outside macOS and is not
+invoked there. These commands do not change the environment.
 
 The confirmed `validate` execution path is intentionally limited:
 

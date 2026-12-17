@@ -1806,6 +1806,9 @@ fn format_toolchain_report(value: &serde_json::Value) -> Result<String, (i32, St
                     lines.push(format!("    identity: unavailable - {diagnostic}"));
                 }
             }
+            if let Some(reason) = command.get("reason").and_then(serde_json::Value::as_str) {
+                lines.push(format!("    note: {reason}"));
+            }
             if let Some(entry_point) = command.get("tool_entry_point") {
                 if let Some(path) = entry_point.get("path").and_then(serde_json::Value::as_str) {
                     lines.push(format!("    tool entry point: {path}"));
@@ -1848,6 +1851,8 @@ fn probe_toolchain(commands: &[(&str, &str)]) -> serde_json::Value {
         .map(|(name, argument)| {
             let result = if *name == "npm" {
                 probe_npm_version(argument)
+            } else if *name == "xcodebuild" {
+                probe_xcodebuild(argument)
             } else {
                 probe_version(name, argument)
             };
@@ -1993,6 +1998,22 @@ fn probe_npm_version(argument: &str) -> serde_json::Value {
     #[cfg(not(windows))]
     {
         direct
+    }
+}
+
+fn probe_xcodebuild(argument: &str) -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    {
+        probe_version("xcodebuild", argument)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = argument;
+        serde_json::json!({
+            "status":"platform-unavailable",
+            "version":null,
+            "reason":"Xcode is available only on macOS through Apple's distribution channels."
+        })
     }
 }
 
@@ -5466,6 +5487,17 @@ mod tests {
         assert_eq!(missing["sha256"], serde_json::Value::Null);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn xcode_probe_reports_platform_requirement_without_running_a_command() {
+        let report = probe_xcodebuild("-version");
+        assert_eq!(report["status"], "platform-unavailable");
+        assert_eq!(report["version"], serde_json::Value::Null);
+        assert!(report["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("macOS")));
     }
 
     #[cfg(windows)]
