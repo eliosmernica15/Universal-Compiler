@@ -14,9 +14,18 @@ uses a sibling staging directory, the existing destination is renamed to a sibli
 the staged replacement is renamed into place. A failed swap restores the backup. Git worktree
 transactions remain unimplemented.
 
+Replacement, restore, and other destructive publishes are journaled. A private
+`.universal-transaction-<id>.json` file beside the output records the operation, destination,
+staging and backup paths, and the phase (`staged`, `destination-moved`, `published`) before each
+filesystem step. `universal recover [directory]` reports interrupted transactions without
+changing anything; `universal recover <dir> --run --confirm UNIVERSAL-RECOVER-CONFIRMED` rolls
+them back or completes them. Journals whose paths are not siblings of the journal, or whose
+state is inconsistent, are reported for manual review and left untouched. The MCP server can
+inspect transactions read-only; it has no recovery write tool.
+
 `backups [directory]` lists sibling `.universal-backup-*` directories. `restore` requires
 `--allow-destructive` plus `UNIVERSAL-RESTORE-CONFIRMED` and replaces the destination with the
-selected backup. MCP exposes no replacement or restore tool.
+selected backup.
 
 The TypeScript DTO converter also writes only to a new destination and stages its generated
 directory before publishing. It does not modify the source project.

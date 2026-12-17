@@ -27,6 +27,9 @@ use universal_project::{
 mod module_conversion;
 pub use module_conversion::{is_module_spec, module_targets, ModuleConversionResult, ModuleTarget};
 
+mod transactions;
+pub use transactions::{RecoveryRecord, RecoveryReport, TransactionJournal, RECOVERY_CONFIRMATION};
+
 const MAX_HISTORY_SCAN_ENTRIES: usize = 100_000;
 const MAX_HISTORY_DEPTH: usize = 64;
 const MAX_HISTORY_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -2241,18 +2244,31 @@ impl UniversalApplication {
         let backup = parent.join(format!(".universal-backup-{}-{nonce}", std::process::id()));
 
         let generated = self.scaffold(spec, &candidate)?;
+        let journal = TransactionJournal::begin(
+            parent,
+            "replace-scaffold",
+            &destination,
+            Some(&candidate),
+            Some(&backup),
+        )?;
         if let Err(error) = fs::rename(&destination, &backup) {
             let _ = fs::remove_dir_all(&candidate);
+            journal.commit()?;
             return Err(ApplicationError::Io(error));
         }
+        journal.advance("destination-moved")?;
         if let Err(error) = fs::rename(&candidate, &destination) {
             if let Err(restore_error) = fs::rename(&backup, &destination) {
+                // The journal remains so `recover` can retry the rollback.
                 return Err(ApplicationError::UnsafeOutput(format!(
                     "replacement failed: {error}; backup restore failed: {restore_error}"
                 )));
             }
+            journal.commit()?;
             return Err(ApplicationError::Io(error));
         }
+        journal.advance("published")?;
+        journal.commit()?;
 
         let mut envelope = generated;
         envelope.data.destination = destination.to_string_lossy().to_string();
@@ -2476,23 +2492,43 @@ impl UniversalApplication {
             ApplicationError::UnsafeOutput("destination must have a name".to_string())
         })?;
         let destination = parent.join(destination_name);
-        if destination.exists() {
+        let removed = if destination.exists() {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
                 .as_nanos();
-            let removed = parent.join(format!(
+            Some(parent.join(format!(
                 ".universal-restore-replaced-{}-{nonce}",
                 std::process::id()
-            ));
-            fs::rename(&destination, &removed)?;
+            )))
+        } else {
+            None
+        };
+        let journal = TransactionJournal::begin(
+            &parent,
+            "restore-backup",
+            &destination,
+            removed.as_deref(),
+            Some(&backup),
+        )?;
+        if let Some(removed) = &removed {
+            fs::rename(&destination, removed)?;
+            journal.advance("destination-moved")?;
             if let Err(error) = fs::rename(&backup, &destination) {
-                let _ = fs::rename(&removed, &destination);
+                let _ = fs::rename(removed, &destination);
+                journal.commit()?;
                 return Err(ApplicationError::Io(error));
             }
-            let _ = fs::remove_dir_all(&removed);
-        } else if let Err(error) = fs::rename(&backup, &destination) {
-            return Err(ApplicationError::Io(error));
+            journal.advance("published")?;
+            journal.commit()?;
+            let _ = fs::remove_dir_all(removed);
+        } else {
+            if let Err(error) = fs::rename(&backup, &destination) {
+                journal.commit()?;
+                return Err(ApplicationError::Io(error));
+            }
+            journal.advance("published")?;
+            journal.commit()?;
         }
         Ok(())
     }

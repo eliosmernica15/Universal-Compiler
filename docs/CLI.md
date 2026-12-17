@@ -25,6 +25,7 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED` | Run fixed local TypeScript, Python syntax, or standalone Rust compile checks only after explicit confirmation; no shell or installs. Application test status remains `not-run`. |
 | `replace <output-path> --spec <file> --allow-destructive --confirm UNIVERSAL-REPLACE-CONFIRMED` | Replace an existing output with a staged scaffold and retain a sibling backup. |
 | `backups [directory]` | List UNIVERSAL sibling backup directories. |
+| `recover [directory] [--run --confirm UNIVERSAL-RECOVER-CONFIRMED] [--json]` | Inspect interrupted journaled transactions, or roll them back/complete them after the exact confirmation. |
 | `approve <challenge-id> [--json]` | Confirm a pending restore request in a local interactive terminal. Displays the bound action and target, requires typing the displayed phrase, and rejects piped/non-interactive confirmation. |
 | `jobs list|status|cancel` | Retrieve or cancel persisted MCP jobs for the current canonical workspace. Records are stored under the current user's state directory; conversion TOML is not persisted. |
 | `history [directory]` | List persisted scaffold/conversion manifests under a bounded scan (100,000 directory entries, 64 levels, 10,000 manifests, 32 MiB total manifest data); ignores build/dependency/cache directories. |

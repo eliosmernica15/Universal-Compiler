@@ -10,7 +10,7 @@ universal-core = { path = "../universal-core" }
 universal-project = { path = "../universal-project" }
 universal-config = { path = "../universal-config" }
 universal-plugin-api = { path = "../universal-plugin-api" }
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true

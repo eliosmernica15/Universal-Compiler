@@ -73,6 +73,7 @@ enum Commands {
     Validate(PathBuf, bool, bool, bool, Option<String>),
     Replace(PathBuf, PathBuf, bool, Option<String>),
     Backups(Option<PathBuf>),
+    Recover(Option<PathBuf>, bool, bool, Option<String>),
     History(Option<PathBuf>),
     Report(Option<PathBuf>, bool),
     JobsList(bool),
@@ -132,6 +133,7 @@ fn print_help() {
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
            backups [directory]\n\
+           recover [directory] [--run --confirm UNIVERSAL-RECOVER-CONFIRMED] [--json]\n\
            history [directory]            List persisted UNIVERSAL reports under a directory\n\
            report [path] [--json]          Read one bounded output report bundle\n\
            jobs list [--json]             List MCP jobs retained for this server process\n\
@@ -317,6 +319,12 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         "backups" if positionals.len() <= 1 => {
             Commands::Backups(one_or_zero_positionals(&positionals, "backups")?)
         }
+        "recover" if positionals.len() <= 1 => Commands::Recover(
+            one_or_zero_positionals(&positionals, "recover")?,
+            json,
+            run_validation,
+            confirmation.clone(),
+        ),
         "history" if positionals.len() <= 1 => {
             Commands::History(one_or_zero_positionals(&positionals, "history")?)
         }
@@ -1077,6 +1085,44 @@ async fn run() -> Result<(), (i32, String)> {
                 "schema_version": 1,
                 "backups": backups
             }));
+            Ok(())
+        }
+        Some(Commands::Recover(path, json, run, confirmation)) => {
+            let root = resolve_path(path);
+            let report = app
+                .recover_transactions(&root, run, confirmation.as_deref())
+                .map_err(|error| match error {
+                    universal_application::ApplicationError::UnsafeOutput(_) => {
+                        (EXIT_OUTPUT_CONFLICT, error.to_string())
+                    }
+                    _ => (EXIT_FAILED_PREFLIGHT, error.to_string()),
+                })?;
+            if json {
+                print_json(&report);
+            } else {
+                println!(
+                    "{} transaction journal(s) scanned under {}.",
+                    report.data.scanned_journals,
+                    root.display()
+                );
+                for record in &report.data.recovered {
+                    println!(
+                        "  - {} {} ({})",
+                        record.transaction_id, record.action, record.phase
+                    );
+                }
+                for record in &report.data.incomplete {
+                    println!(
+                        "  ! {} requires manual review ({})",
+                        record.transaction_id, record.phase
+                    );
+                }
+                if report.data.dry_run {
+                    println!(
+                        "No changes were made. Re-run with --run --confirm UNIVERSAL-RECOVER-CONFIRMED to recover."
+                    );
+                }
+            }
             Ok(())
         }
         Some(Commands::Report(path, json)) => {
@@ -4582,6 +4628,20 @@ impl McpServer {
                     Err(error) => error_value("history_list_failed", &error.to_string()),
                 }
             }
+            "universal_inspect_transactions" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                let path = match self.resolve_allowed_path(requested_path) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                match UniversalApplication.recover_transactions(&path, false, None) {
+                    Ok(report) => match serde_json::to_value(report) {
+                        Ok(value) => value,
+                        Err(error) => error_value("serialization_error", &error.to_string()),
+                    },
+                    Err(error) => error_value("transaction_inspection_failed", &error.to_string()),
+                }
+            }
             "universal_create_plan" | "universal_create_conversion_plan" => {
                 let text = arguments.get("toml").and_then(|value| value.as_str());
                 let requested_path = arguments.get("path").and_then(|value| value.as_str());
@@ -5274,6 +5334,11 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_history",
             "description":"List bounded persistent scaffold/conversion report history under the MCP startup directory.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_inspect_transactions",
+            "description":"Inspect interrupted output transactions under the MCP startup directory without modifying anything. Recovery itself runs in the local CLI with an explicit confirmation.",
             "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
         }
     ])
@@ -6594,6 +6659,46 @@ mod tests {
 
         let approval_state = workspace_storage_root("approvals-v1", &root).unwrap();
         std::fs::remove_dir_all(approval_state).unwrap();
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_inspects_interrupted_transactions_without_modifying_them() {
+        let root = temporary_root();
+        let destination = root.join("output");
+        std::fs::create_dir(&destination).unwrap();
+        let staging = root.join(".stage");
+        std::fs::create_dir(&staging).unwrap();
+        let journal = root.join(".universal-transaction-tx-1.json");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":1,
+                "transaction_id":"tx-1",
+                "operation":"replace-scaffold",
+                "destination":destination,
+                "staging":staging,
+                "backup":null,
+                "phase":"staged",
+                "process_id":1,
+                "created_at_unix_ms":1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), false);
+
+        let report = server.call_tool("universal_inspect_transactions", &serde_json::json!({}));
+
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["data"]["dry_run"], true);
+        assert_eq!(
+            report["data"]["recovered"][0]["action"],
+            "discarded-staging"
+        );
+        assert!(staging.exists(), "inspection must not modify the output");
+        assert!(journal.exists(), "inspection must keep the journal");
         cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }

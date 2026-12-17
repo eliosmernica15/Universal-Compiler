@@ -555,7 +555,7 @@ fn mcp_doctor_probes_the_stdio_protocol() {
     assert_eq!(report["status"], "healthy");
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["protocol_version"], "2025-11-25");
-    assert_eq!(report["tools"], 33);
+    assert_eq!(report["tools"], 34);
     assert_eq!(report["resources"], 14);
     assert_eq!(report["prompts"], 9);
     assert_eq!(report["resource_templates"], 1);

@@ -66,7 +66,7 @@ revision, so clients on the legacy `initialize` session (which negotiates at mos
 receive an explicit error and must pass `toml`/`output` directly. Elicitation is never used to
 approve destructive operations.
 
-Current tools (33):
+Current tools (34):
 
 - `universal_get_capabilities`
 - `universal_list_projects`
@@ -94,6 +94,7 @@ Current tools (33):
 - `universal_parse_typescript`
 - `universal_list_backups`
 - `universal_history` (read-only; bounded report-manifest scan under the startup root)
+- `universal_inspect_transactions` (read-only; lists interrupted output transactions and their recoverability)
 - `universal_preview_changes`
 - `universal_approve_plan`
 - `universal_retry_job`
