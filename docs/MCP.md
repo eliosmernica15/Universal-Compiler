@@ -40,7 +40,7 @@ startup directory. Analysis does not follow symlinks outside the project. The
 `--allow-new-output` option is an explicit local process-level write policy; tools cannot enable
 it themselves.
 
-Current tools (32):
+Current tools (33):
 
 - `universal_get_capabilities`
 - `universal_list_projects`

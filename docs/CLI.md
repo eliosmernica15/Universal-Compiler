@@ -23,6 +23,7 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `replace <output-path> --spec <file> --allow-destructive --confirm UNIVERSAL-REPLACE-CONFIRMED` | Replace an existing output with a staged scaffold and retain a sibling backup. |
 | `backups [directory]` | List UNIVERSAL sibling backup directories. |
 | `history [directory]` | List persisted scaffold/conversion manifests under a bounded scan (100,000 directory entries, 64 levels, 10,000 manifests, 32 MiB total manifest data); ignores build/dependency/cache directories. |
+| `report [path] [--json]` | Read the four bounded report artifacts from one generated output directory and enforce the startup/output path boundary. |
 | `restore <backup-path> --destination <path> --allow-destructive --confirm UNIVERSAL-RESTORE-CONFIRMED` | Restore a retained backup. |
 | `doctor [--json]` | Probe local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, and Dart commands; distinguishes detected, missing, and failed probes without installing anything. Flutter version probing is skipped to avoid implicit SDK bootstrap. |
 | `toolchains list` / `toolchains doctor` | Same local toolchain inventory as `doctor`. |

@@ -51,6 +51,7 @@ enum Commands {
     Replace(PathBuf, PathBuf, bool, Option<String>),
     Backups(Option<PathBuf>),
     History(Option<PathBuf>),
+    Report(Option<PathBuf>, bool),
     JobsList(bool),
     JobsStatus(String, bool),
     JobsCancel(String, bool),
@@ -105,6 +106,7 @@ fn print_help() {
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
            backups [directory]\n\
            history [directory]            List persisted UNIVERSAL reports under a directory\n\
+           report [path] [--json]          Read one bounded output report bundle\n\
            jobs list [--json]             List MCP jobs retained for this server process\n\
            jobs status <job-id> [--json]  Get MCP job status\n\
            jobs cancel <job-id> [--json]  Request safe MCP job cancellation\n\
@@ -272,6 +274,9 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         }
         "history" if positionals.len() <= 1 => {
             Commands::History(one_or_zero_positionals(&positionals, "history")?)
+        }
+        "report" if positionals.len() <= 1 => {
+            Commands::Report(one_or_zero_positionals(&positionals, "report")?, json)
         }
         "jobs" if positionals.as_slice() == ["list"] => Commands::JobsList(json),
         "jobs" if positionals.len() == 2 && positionals[0] == "status" => {
@@ -873,6 +878,77 @@ async fn run() -> Result<(), (i32, String)> {
                 "schema_version": 1,
                 "backups": backups
             }));
+            Ok(())
+        }
+        Some(Commands::Report(path, json)) => {
+            let root = resolve_path(path);
+            let canonical = root.canonicalize().map_err(|error| {
+                (
+                    EXIT_FAILED_PREFLIGHT,
+                    format!("report path unavailable: {error}"),
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err((
+                    EXIT_FAILED_PREFLIGHT,
+                    "report path must be an existing directory".to_string(),
+                ));
+            }
+            let mut artifacts = serde_json::Map::new();
+            for name in [
+                "universal.manifest.json",
+                "diagnostics.json",
+                "provenance.json",
+                "universal-report.md",
+            ] {
+                let file = canonical.join(name).canonicalize().map_err(|error| {
+                    (
+                        EXIT_FAILED_PREFLIGHT,
+                        format!("report artifact {name} unavailable: {error}"),
+                    )
+                })?;
+                if !file.starts_with(&canonical) {
+                    return Err((
+                        EXIT_OUTPUT_CONFLICT,
+                        format!("report artifact {name} resolves outside the output"),
+                    ));
+                }
+                let bytes = std::fs::read(&file).map_err(|error| {
+                    (
+                        EXIT_FAILED_PREFLIGHT,
+                        format!("failed to read report artifact {name}: {error}"),
+                    )
+                })?;
+                if bytes.len() > 1024 * 1024 {
+                    return Err((
+                        EXIT_FAILED_PREFLIGHT,
+                        format!("report artifact {name} exceeds the 1 MiB limit"),
+                    ));
+                }
+                let value = if name.ends_with(".json") {
+                    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                        serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+                    })
+                } else {
+                    serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+                };
+                artifacts.insert(name.to_string(), value);
+            }
+            let output = serde_json::json!({
+                "ok": true,
+                "status": "retrieved",
+                "schema_version": 1,
+                "path": canonical,
+                "artifacts": artifacts
+            });
+            if json {
+                print_json(&output);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string())
+                );
+            }
             Ok(())
         }
         Some(Commands::History(path)) => {
@@ -3184,7 +3260,7 @@ impl McpServer {
                     Err(error) => error_value("history_list_failed", &error.to_string()),
                 }
             }
-            "universal_create_plan" => {
+            "universal_create_plan" | "universal_create_conversion_plan" => {
                 let text = arguments.get("toml").and_then(|value| value.as_str());
                 let requested_path = arguments.get("path").and_then(|value| value.as_str());
                 let path = match self.resolve_allowed_path(requested_path) {
@@ -3525,6 +3601,11 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_create_plan",
             "description":"Create a deterministic read-only plan for supported scaffolds or partial TypeScript DTO conversions.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"toml":{"type":"string","maxLength":1048576}},"required":["toml"],"additionalProperties":false}
+        },
+        {
+            "name":"universal_create_conversion_plan",
+            "description":"Stable alias for creating an immutable supported conversion plan.",
             "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"toml":{"type":"string","maxLength":1048576}},"required":["toml"],"additionalProperties":false}
         },
         {
