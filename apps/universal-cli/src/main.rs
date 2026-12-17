@@ -1806,6 +1806,25 @@ fn format_toolchain_report(value: &serde_json::Value) -> Result<String, (i32, St
                     lines.push(format!("    identity: unavailable - {diagnostic}"));
                 }
             }
+            if let Some(entry_point) = command.get("tool_entry_point") {
+                if let Some(path) = entry_point.get("path").and_then(serde_json::Value::as_str) {
+                    lines.push(format!("    tool entry point: {path}"));
+                }
+                if let Some(sha256) = entry_point
+                    .get("sha256")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    lines.push(format!("    entry point SHA-256: {sha256}"));
+                }
+                if let Some(diagnostic) = entry_point
+                    .get("diagnostic")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    lines.push(format!(
+                        "    entry point identity: unavailable - {diagnostic}"
+                    ));
+                }
+            }
         }
     }
     Ok(lines.join("\n"))
@@ -1826,7 +1845,14 @@ fn toolchains_value() -> serde_json::Value {
 fn probe_toolchain(commands: &[(&str, &str)]) -> serde_json::Value {
     let commands = commands
         .iter()
-        .map(|(name, argument)| ((*name).to_string(), probe_version(name, argument)))
+        .map(|(name, argument)| {
+            let result = if *name == "npm" {
+                probe_npm_version(argument)
+            } else {
+                probe_version(name, argument)
+            };
+            ((*name).to_string(), result)
+        })
         .collect::<BTreeMap<_, _>>();
     let status = if commands
         .values()
@@ -1952,6 +1978,103 @@ fn probe_version(program: &str, argument: &str) -> serde_json::Value {
             "executable_identity":executable_identity(executable.as_deref())
         })
     }
+}
+
+fn probe_npm_version(argument: &str) -> serde_json::Value {
+    let direct = probe_version("npm", argument);
+    if direct["status"] != "not-detected" {
+        return direct;
+    }
+
+    #[cfg(windows)]
+    {
+        probe_npm_via_node(argument, direct)
+    }
+    #[cfg(not(windows))]
+    {
+        direct
+    }
+}
+
+#[cfg(windows)]
+fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json::Value {
+    let Some(node_executable) = resolve_executable("node") else {
+        return fallback;
+    };
+    let Some(npm_cli) = npm_cli_script(&node_executable) else {
+        return serde_json::json!({
+            "status":"not-detected",
+            "version":null,
+            "diagnostic":"npm CLI entry point was not found beside the resolved Node.js executable",
+            "executable_identity":executable_identity(Some(&node_executable))
+        });
+    };
+
+    let output = match std::process::Command::new(&node_executable)
+        .arg(&npm_cli)
+        .arg(argument)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return serde_json::json!({
+                "status":"probe-failed",
+                "version":null,
+                "diagnostic":error.to_string(),
+                "executable_identity":executable_identity(Some(&node_executable)),
+                "tool_entry_point":executable_identity(Some(&npm_cli))
+            })
+        }
+    };
+    let runtime_identity = executable_identity(Some(&node_executable));
+    let entry_point_identity = executable_identity(Some(&npm_cli));
+    if !output.status.success() {
+        let detail = if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout)
+        } else {
+            String::from_utf8_lossy(&output.stderr)
+        };
+        return serde_json::json!({
+            "status":"probe-failed",
+            "version":null,
+            "exit_code":output.status.code(),
+            "diagnostic":detail.trim().chars().take(256).collect::<String>(),
+            "executable_identity":runtime_identity,
+            "tool_entry_point":entry_point_identity
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&output.stderr)
+    } else {
+        stdout
+    }
+    .trim()
+    .chars()
+    .take(512)
+    .collect::<String>();
+    let status = if version.is_empty() {
+        "version-unavailable"
+    } else {
+        "detected"
+    };
+    serde_json::json!({
+        "status":status,
+        "version":if version.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(version) },
+        "executable_identity":runtime_identity,
+        "tool_entry_point":entry_point_identity
+    })
+}
+
+fn npm_cli_script(node_executable: &Path) -> Option<PathBuf> {
+    let path = node_executable
+        .parent()?
+        .join("node_modules")
+        .join("npm")
+        .join("bin")
+        .join("npm-cli.js");
+    path.canonicalize().ok().filter(|path| path.is_file())
 }
 
 fn resolve_executable(program: &str) -> Option<PathBuf> {
@@ -5360,6 +5483,52 @@ mod tests {
         .is_none());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn npm_cli_entry_point_is_resolved_relative_to_node() {
+        let root = temporary_root();
+        let npm_cli = root
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        std::fs::write(root.join("node.exe"), b"node executable").unwrap();
+        std::fs::write(&npm_cli, b"npm cli").unwrap();
+
+        assert_eq!(
+            npm_cli_script(&root.join("node.exe")),
+            Some(npm_cli.canonicalize().unwrap())
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn npm_is_probed_through_node_without_a_shell() {
+        let Some(node_executable) = resolve_executable("node") else {
+            return;
+        };
+        let Some(npm_cli) = npm_cli_script(&node_executable) else {
+            return;
+        };
+
+        let report = probe_npm_version("--version");
+        assert_eq!(report["status"], "detected");
+        assert_eq!(
+            report["executable_identity"]["path"],
+            node_executable.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            report["tool_entry_point"]["path"],
+            npm_cli.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            report["tool_entry_point"]["sha256"].as_str().map(str::len),
+            Some(64)
+        );
     }
 
     #[test]

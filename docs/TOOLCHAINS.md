@@ -6,7 +6,9 @@ report includes the resolved executable path and a SHA-256 fingerprint when the 
 and no larger than 256 MiB. Missing or un-fingerprintable executables are reported explicitly;
 fingerprinting identifies file contents but does not verify a publisher signature or trusted
 vendor identity. Human-readable output is the default; `doctor --json` returns the structured
-report. These commands do not change the environment.
+report. On Windows, npm is probed through the adjacent `npm-cli.js` entry point using the
+resolved Node executable rather than launching a `.cmd` shim through a shell; both files are
+fingerprinted. These commands do not change the environment.
 
 The confirmed `validate` execution path is intentionally limited:
 
