@@ -13,9 +13,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use universal_core::{
-    ArchitectureSpec, BinaryOperator, Declaration, DeclarationKind, Envelope, Expression,
-    ExpressionKind, LiteralValue, PrimitiveType, SemanticIr, Statement, StatementKind, TargetSpec,
-    TypeDefinition, TypeRef, TypeRefKind, SCHEMA_VERSION,
+    ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind, Envelope,
+    Expression, ExpressionKind, LiteralValue, PrimitiveType, SemanticIr, Statement, StatementKind,
+    TargetSpec, TypeDefinition, TypeRef, TypeRefKind, SCHEMA_VERSION,
 };
 use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
 use universal_project::{extract_typescript_semantic_ir, read_typescript_sources};
@@ -169,7 +169,14 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
             match &declaration.kind {
                 DeclarationKind::Function(function) => {
                     for parameter in &function.parameters {
-                        names.insert(parameter.id.clone(), parameter.name.clone());
+                        names.insert(
+                            parameter.id.clone(),
+                            if parameter.name == "this" {
+                                "self".to_string()
+                            } else {
+                                parameter.name.clone()
+                            },
+                        );
                     }
                     if let Some(body) = &function.body {
                         collect_statement_names(body, &mut names);
@@ -190,6 +197,30 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                     }
                     TypeDefinition::Alias { .. } => {}
                 },
+                DeclarationKind::Class(class) => {
+                    for member in &class.members {
+                        names.insert(member.id.clone(), member.name.clone());
+                        match &member.kind {
+                            ClassMemberKind::Field { .. } => {}
+                            ClassMemberKind::Method(function)
+                            | ClassMemberKind::Constructor(function) => {
+                                for parameter in &function.parameters {
+                                    names.insert(
+                                        parameter.id.clone(),
+                                        if parameter.name == "this" {
+                                            "self".to_string()
+                                        } else {
+                                            parameter.name.clone()
+                                        },
+                                    );
+                                }
+                                if let Some(body) = &function.body {
+                                    collect_statement_names(body, &mut names);
+                                }
+                            }
+                        }
+                    }
+                }
                 DeclarationKind::Variable(_) => {}
             }
         }
@@ -231,6 +262,30 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
         StatementKind::ForEach { binding, body, .. } => {
             names.insert(binding.id.clone(), binding.name.clone());
             collect_statement_names(body, names);
+        }
+        StatementKind::Throw { .. } => {}
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            collect_statement_names(body, names);
+            if let Some(catch) = catch {
+                if let Some(binding) = &catch.binding {
+                    names.insert(binding.id.clone(), binding.name.clone());
+                }
+                collect_statement_names(&catch.body, names);
+            }
+            if let Some(finally) = finally {
+                collect_statement_names(finally, names);
+            }
+        }
+        StatementKind::Switch { cases, .. } => {
+            for case in cases {
+                for statement in &case.statements {
+                    collect_statement_names(statement, names);
+                }
+            }
         }
         StatementKind::Break | StatementKind::Continue => {}
     }
@@ -358,6 +413,57 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
             python_expression(target, names)?,
             python_expression(index, names)?
         ),
+        ExpressionKind::Await { value } => {
+            format!("(await {})", python_expression(value, names)?)
+        }
+        ExpressionKind::Array { elements } => format!(
+            "[{}]",
+            elements
+                .iter()
+                .map(|element| python_expression(element, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::Object { entries } => format!(
+            "{{{}}}",
+            entries
+                .iter()
+                .map(|entry| Some(format!(
+                    "{}: {}",
+                    serde_json::to_string(&entry.key).ok()?,
+                    python_expression(&entry.value, names)?
+                )))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::New { callee, arguments } => format!(
+            "{}({})",
+            python_expression(callee, names)?,
+            arguments
+                .iter()
+                .map(|argument| python_expression(argument, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => format!(
+            "({} if {} else {})",
+            python_expression(then_value, names)?,
+            python_expression(condition, names)?,
+            python_expression(else_value, names)?
+        ),
+        ExpressionKind::Lambda { parameters, body } => format!(
+            "lambda {}: {}",
+            parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            python_expression(body, names)?
+        ),
     })
 }
 
@@ -429,6 +535,47 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             rust_expression(target, names)?,
             rust_expression(index, names)?
         ),
+        ExpressionKind::Await { value } => {
+            format!("{}.await", rust_expression(value, names)?)
+        }
+        ExpressionKind::Array { elements } => format!(
+            "vec![{}]",
+            elements
+                .iter()
+                .map(|element| rust_expression(element, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::New { callee, arguments } => format!(
+            "{}::new({})",
+            rust_expression(callee, names)?,
+            arguments
+                .iter()
+                .map(|argument| rust_expression(argument, names))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => format!(
+            "if {} {{ {} }} else {{ {} }}",
+            rust_expression(condition, names)?,
+            rust_expression(then_value, names)?,
+            rust_expression(else_value, names)?
+        ),
+        ExpressionKind::Lambda { parameters, body } => format!(
+            "|{}| {}",
+            parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            rust_expression(body, names)?
+        ),
+        // Object literals need a declared target type to construct a Rust value.
+        ExpressionKind::Object { .. } => return None,
     })
 }
 
@@ -544,6 +691,80 @@ fn python_block(
             }
             StatementKind::Break => lines.push(format!("{prefix}break")),
             StatementKind::Continue => lines.push(format!("{prefix}continue")),
+            StatementKind::Throw { value } => lines.push(format!(
+                "{prefix}raise {}",
+                python_expression(value, names)?
+            )),
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                lines.push(format!("{prefix}try:"));
+                push_lines(body, indent + 1, lines, names)?;
+                if let Some(catch) = catch {
+                    match &catch.binding {
+                        Some(binding) => {
+                            lines.push(format!("{prefix}except Exception as {}:", binding.name))
+                        }
+                        None => lines.push(format!("{prefix}except Exception:")),
+                    }
+                    push_lines(&catch.body, indent + 1, lines, names)?;
+                }
+                if let Some(finally) = finally {
+                    lines.push(format!("{prefix}finally:"));
+                    push_lines(finally, indent + 1, lines, names)?;
+                }
+            }
+            StatementKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                if !matches!(
+                    discriminant.kind,
+                    ExpressionKind::Identifier { .. } | ExpressionKind::Literal { .. }
+                ) {
+                    return None;
+                }
+                let discriminant = python_expression(discriminant, names)?;
+                let mut first = true;
+                for (index, case) in cases.iter().enumerate() {
+                    let is_default = case.test.is_none();
+                    if is_default && index + 1 != cases.len() {
+                        return None;
+                    }
+                    let last = case.statements.last().map(|statement| &statement.kind);
+                    let ends_with_break = matches!(last, Some(StatementKind::Break));
+                    let ends_with_return = matches!(last, Some(StatementKind::Return { .. }));
+                    if !is_default && !ends_with_break && !ends_with_return {
+                        return None;
+                    }
+                    if is_default {
+                        lines.push(format!("{prefix}else:"));
+                    } else if first {
+                        lines.push(format!(
+                            "{prefix}if {} == {}:",
+                            discriminant,
+                            python_expression(case.test.as_ref()?, names)?
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "{prefix}elif {} == {}:",
+                            discriminant,
+                            python_expression(case.test.as_ref()?, names)?
+                        ));
+                    }
+                    first = false;
+                    let count = if ends_with_break {
+                        case.statements.len() - 1
+                    } else {
+                        case.statements.len()
+                    };
+                    for statement in &case.statements[..count] {
+                        push_lines(statement, indent + 1, lines, names)?;
+                    }
+                }
+            }
         }
         Some(())
     }
@@ -586,6 +807,27 @@ fn collected_assigned_ids(
             collected_assigned_ids(body, assigned);
         }
         StatementKind::ForEach { body, .. } => collected_assigned_ids(body, assigned),
+        StatementKind::Throw { .. } => {}
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            collected_assigned_ids(body, assigned);
+            if let Some(catch) = catch {
+                collected_assigned_ids(&catch.body, assigned);
+            }
+            if let Some(finally) = finally {
+                collected_assigned_ids(finally, assigned);
+            }
+        }
+        StatementKind::Switch { cases, .. } => {
+            for case in cases {
+                for statement in &case.statements {
+                    collected_assigned_ids(statement, assigned);
+                }
+            }
+        }
         StatementKind::Let { .. }
         | StatementKind::Expression { .. }
         | StatementKind::Return { .. }
@@ -720,6 +962,61 @@ fn rust_block(
             }
             StatementKind::Break => lines.push(format!("{prefix}break;")),
             StatementKind::Continue => lines.push(format!("{prefix}continue;")),
+            // Rust has no exceptions; try/throw would change the function's
+            // return type and are explicitly unsupported instead of approximated.
+            StatementKind::Throw { .. } | StatementKind::Try { .. } => return None,
+            StatementKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                if !matches!(
+                    discriminant.kind,
+                    ExpressionKind::Identifier { .. } | ExpressionKind::Literal { .. }
+                ) {
+                    return None;
+                }
+                let discriminant = rust_expression(discriminant, names)?;
+                let mut first = true;
+                for (index, case) in cases.iter().enumerate() {
+                    let is_default = case.test.is_none();
+                    if is_default && index + 1 != cases.len() {
+                        return None;
+                    }
+                    let last = case.statements.last().map(|statement| &statement.kind);
+                    let ends_with_break = matches!(last, Some(StatementKind::Break));
+                    if !is_default
+                        && !ends_with_break
+                        && !matches!(last, Some(StatementKind::Return { .. }))
+                    {
+                        return None;
+                    }
+                    if is_default {
+                        lines.push(format!("{prefix}else {{"));
+                    } else if first {
+                        lines.push(format!(
+                            "{prefix}if {} == {} {{",
+                            discriminant,
+                            rust_expression(case.test.as_ref()?, names)?
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "{prefix}else if {} == {} {{",
+                            discriminant,
+                            rust_expression(case.test.as_ref()?, names)?
+                        ));
+                    }
+                    first = false;
+                    let count = if ends_with_break {
+                        case.statements.len() - 1
+                    } else {
+                        case.statements.len()
+                    };
+                    for statement in &case.statements[..count] {
+                        push_lines(statement, indent + 1, lines, names, assigned)?;
+                    }
+                    lines.push(format!("{prefix}}}"));
+                }
+            }
         }
         Some(())
     }
@@ -754,7 +1051,8 @@ fn python_function(
         ))
     })?;
     let mut lines = vec![format!(
-        "def {}({parameters}) -> {return_type}:",
+        "{}def {}({parameters}) -> {return_type}:",
+        if function.async_ { "async " } else { "" },
         declaration.name
     )];
     let body = function.body.as_ref().ok_or_else(|| {
@@ -810,10 +1108,15 @@ fn rust_function(
         ))
     })?;
     let signature = if return_type == "()" {
-        format!("pub fn {}({parameters}) {{", declaration.name)
+        format!(
+            "pub {}fn {}({parameters}) {{",
+            if function.async_ { "async " } else { "" },
+            declaration.name
+        )
     } else {
         format!(
-            "pub fn {}({parameters}) -> {return_type} {{",
+            "pub {}fn {}({parameters}) -> {return_type} {{",
+            if function.async_ { "async " } else { "" },
             declaration.name
         )
     };
@@ -826,6 +1129,347 @@ fn rust_function(
     })?;
     lines.push("}".to_string());
     Ok(lines.join("\n"))
+}
+
+fn python_method(
+    name: &str,
+    function: &universal_core::FunctionDeclaration,
+    names: &BTreeMap<String, String>,
+    indent: usize,
+    is_constructor: bool,
+) -> Result<Vec<String>, PluginError> {
+    let prefix = "    ".repeat(indent);
+    let mut parameters = vec!["self".to_string()];
+    for parameter in &function.parameters {
+        if parameter.name == "this" {
+            continue;
+        }
+        let ty = python_type(&parameter.ty, names).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "no Python type mapping for parameter `{}` of `{name}`",
+                parameter.name
+            ))
+        })?;
+        parameters.push(format!("{}: {}", parameter.name, ty));
+    }
+    let return_type = if is_constructor {
+        "None".to_string()
+    } else {
+        python_type(&function.return_type, names).ok_or_else(|| {
+            PluginError::Unsupported(format!("no Python return type mapping for `{name}`"))
+        })?
+    };
+    let mut lines = vec![format!(
+        "{prefix}{}def {name}({}) -> {return_type}:",
+        if function.async_ { "async " } else { "" },
+        parameters.join(", ")
+    )];
+    let body = function
+        .body
+        .as_ref()
+        .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
+    let before = lines.len();
+    python_block(body, indent + 1, &mut lines, names).ok_or_else(|| {
+        PluginError::Unsupported(format!("no Python statement mapping for method `{name}`"))
+    })?;
+    if lines.len() == before {
+        lines.push(format!("{}pass", "    ".repeat(indent + 1)));
+    }
+    Ok(lines)
+}
+
+fn python_class(
+    declaration: &Declaration,
+    class: &universal_core::ClassDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    let bases = class
+        .extends
+        .iter()
+        .map(|id| {
+            names.get(id).cloned().ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "unresolved Python base type for `{}`",
+                    declaration.name
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let constructor = class.members.iter().find_map(|member| match &member.kind {
+        ClassMemberKind::Constructor(function) => Some(function),
+        _ => None,
+    });
+    let fields = class
+        .members
+        .iter()
+        .filter_map(|member| match &member.kind {
+            ClassMemberKind::Field { ty, optional } => Some((member.name.as_str(), ty, *optional)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    let mut lines = Vec::new();
+    if constructor.is_none() && bases.is_empty() {
+        lines.push("@dataclass".to_string());
+    }
+    let mut header = format!("class {}", declaration.name);
+    if !bases.is_empty() {
+        header.push_str(&format!("({})", bases.join(", ")));
+    }
+    lines.push(format!("{header}:"));
+    let mut has_body = false;
+    for (name, ty, optional) in &fields {
+        let ty = python_type(ty, names).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "no Python type mapping for {}.{name}",
+                declaration.name
+            ))
+        })?;
+        has_body = true;
+        if *optional {
+            lines.push(format!("    {name}: {ty} | None = None"));
+        } else {
+            lines.push(format!("    {name}: {ty}"));
+        }
+    }
+    if let Some(function) = constructor {
+        has_body = true;
+        let mut method = python_method("__init__", function, names, 1, true)?;
+        let assignments = function
+            .parameters
+            .iter()
+            .filter(|parameter| fields.iter().any(|(name, _, _)| *name == parameter.name))
+            .map(|parameter| format!("        self.{0} = {0}", parameter.name))
+            .collect::<Vec<_>>();
+        if !assignments.is_empty() {
+            if method.last().map(String::as_str) == Some("        pass") {
+                method.pop();
+            }
+            // Parameter properties are initialized before the constructor body.
+            for (offset, assignment) in assignments.into_iter().enumerate() {
+                method.insert(1 + offset, assignment);
+            }
+        }
+        lines.extend(method);
+    }
+    for member in &class.members {
+        if let ClassMemberKind::Method(function) = &member.kind {
+            has_body = true;
+            lines.extend(python_method(&member.name, function, names, 1, false)?);
+        }
+    }
+    if !has_body {
+        lines.push("    pass".to_string());
+    }
+    Ok(lines)
+}
+
+fn rust_method(
+    name: &str,
+    function: &universal_core::FunctionDeclaration,
+    names: &BTreeMap<String, String>,
+    indent: usize,
+) -> Result<Vec<String>, PluginError> {
+    let prefix = "    ".repeat(indent);
+    let mut parameters = vec!["&self".to_string()];
+    for parameter in &function.parameters {
+        if parameter.name == "this" {
+            continue;
+        }
+        let ty = rust_type(&parameter.ty, names).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "no Rust type mapping for parameter `{}` of `{name}`",
+                parameter.name
+            ))
+        })?;
+        parameters.push(format!("{}: {}", parameter.name, ty));
+    }
+    let return_type = rust_type(&function.return_type, names).ok_or_else(|| {
+        PluginError::Unsupported(format!("no Rust return type mapping for `{name}`"))
+    })?;
+    let async_prefix = if function.async_ { "async " } else { "" };
+    let mut lines = if return_type == "()" {
+        vec![format!(
+            "{prefix}pub {async_prefix}fn {name}({}) {{",
+            parameters.join(", ")
+        )]
+    } else {
+        vec![format!(
+            "{prefix}pub {async_prefix}fn {name}({}) -> {return_type} {{",
+            parameters.join(", ")
+        )]
+    };
+    let body = function
+        .body
+        .as_ref()
+        .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
+    let mut assigned = std::collections::BTreeSet::new();
+    collected_assigned_ids(body, &mut assigned);
+    rust_block(body, indent + 1, &mut lines, names, &assigned).ok_or_else(|| {
+        PluginError::Unsupported(format!("no Rust statement mapping for method `{name}`"))
+    })?;
+    lines.push(format!("{prefix}}}"));
+    Ok(lines)
+}
+
+fn rust_class(
+    declaration: &Declaration,
+    class: &universal_core::ClassDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    if !class.extends.is_empty() || !class.implements.is_empty() {
+        return Err(PluginError::Unsupported(format!(
+            "Rust backend cannot preserve class inheritance or interface implementation for `{}`",
+            declaration.name
+        )));
+    }
+    let fields = class
+        .members
+        .iter()
+        .filter_map(|member| match &member.kind {
+            ClassMemberKind::Field { ty, optional } => Some((member.name.as_str(), ty, *optional)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let constructor = class.members.iter().find_map(|member| match &member.kind {
+        ClassMemberKind::Constructor(function) => Some(function),
+        _ => None,
+    });
+    if let Some(function) = constructor {
+        if function
+            .body
+            .as_ref()
+            .is_some_and(|body| !matches!(&body.kind, StatementKind::Block { statements } if statements.is_empty()))
+        {
+            return Err(PluginError::Unsupported(format!(
+                "Rust backend cannot preserve the constructor body of `{}`",
+                declaration.name
+            )));
+        }
+        let parameters = function
+            .parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect::<Vec<_>>();
+        if fields.iter().any(|(name, _, _)| !parameters.contains(name)) {
+            return Err(PluginError::Unsupported(format!(
+                "Rust backend requires constructor parameters to match the fields of `{}`",
+                declaration.name
+            )));
+        }
+    }
+
+    let mut lines = vec![
+        "#[derive(Debug, Clone, PartialEq)]".to_string(),
+        format!("pub struct {} {{", declaration.name),
+    ];
+    for (name, ty, optional) in &fields {
+        let ty = rust_type(ty, names).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "no Rust type mapping for {}.{name}",
+                declaration.name
+            ))
+        })?;
+        if *optional {
+            lines.push(format!("    pub {name}: Option<{ty}>,"));
+        } else {
+            lines.push(format!("    pub {name}: {ty},"));
+        }
+    }
+    lines.push("}".to_string());
+    lines.push(String::new());
+    lines.push(format!("impl {} {{", declaration.name));
+
+    let parameters = match constructor {
+        Some(function) => function
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let ty = rust_type(&parameter.ty, names).ok_or_else(|| {
+                    PluginError::Unsupported(format!(
+                        "no Rust type mapping for constructor parameter `{}`",
+                        parameter.name
+                    ))
+                })?;
+                Ok(format!("{}: {}", parameter.name, ty))
+            })
+            .collect::<Result<Vec<_>, PluginError>>()?,
+        None => fields
+            .iter()
+            .map(|(name, ty, optional)| {
+                let ty = rust_type(ty, names).ok_or_else(|| {
+                    PluginError::Unsupported(format!("no Rust type mapping for field `{name}`"))
+                })?;
+                Ok(if *optional {
+                    format!("{name}: Option<{ty}>")
+                } else {
+                    format!("{name}: {ty}")
+                })
+            })
+            .collect::<Result<Vec<_>, PluginError>>()?,
+    };
+    lines.push(format!(
+        "    pub fn new({}) -> Self {{",
+        parameters.join(", ")
+    ));
+    if fields.is_empty() {
+        lines.push("        Self {}".to_string());
+    } else {
+        lines.push("        Self {".to_string());
+        for (name, _, _) in &fields {
+            lines.push(format!("            {name},"));
+        }
+        lines.push("        }".to_string());
+    }
+    lines.push("    }".to_string());
+    for member in &class.members {
+        if let ClassMemberKind::Method(function) = &member.kind {
+            lines.extend(rust_method(&member.name, function, names, 1)?);
+        }
+    }
+    lines.push("}".to_string());
+    Ok(lines)
+}
+
+fn order_python_declarations(
+    declarations: &mut Vec<&Declaration>,
+    names: &BTreeMap<String, String>,
+) -> Result<(), PluginError> {
+    let mut bases = BTreeMap::<&str, Vec<&str>>::new();
+    for declaration in declarations.iter() {
+        if let DeclarationKind::Class(class) = &declaration.kind {
+            for base in &class.extends {
+                if let Some(base_name) = names.get(base) {
+                    bases
+                        .entry(declaration.name.as_str())
+                        .or_default()
+                        .push(base_name);
+                }
+            }
+        }
+    }
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut remaining = declarations.clone();
+    let mut ordered = Vec::with_capacity(declarations.len());
+    while !remaining.is_empty() {
+        let position = remaining
+            .iter()
+            .position(|declaration| {
+                bases
+                    .get(declaration.name.as_str())
+                    .is_none_or(|bases| bases.iter().all(|base| emitted.contains(*base)))
+            })
+            .ok_or_else(|| {
+                PluginError::Unsupported(
+                    "cyclic class inheritance cannot be emitted as Python classes".to_string(),
+                )
+            })?;
+        let declaration = remaining.remove(position);
+        emitted.insert(declaration.name.clone());
+        ordered.push(declaration);
+    }
+    *declarations = ordered;
+    Ok(())
 }
 
 fn generate_python_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
@@ -843,6 +1487,7 @@ fn generate_python_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginE
         .flat_map(|module| module.declarations.iter())
         .collect::<Vec<_>>();
     declarations.sort_by(|left, right| left.name.cmp(&right.name));
+    order_python_declarations(&mut declarations, &names)?;
     for declaration in declarations {
         if !emitted.insert(declaration.name.clone()) {
             return Err(PluginError::Unsupported(format!(
@@ -900,6 +1545,9 @@ fn generate_python_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginE
             },
             DeclarationKind::Function(function) => {
                 lines.push(python_function(declaration, function, &names)?);
+            }
+            DeclarationKind::Class(class) => {
+                lines.extend(python_class(declaration, class, &names)?);
             }
             DeclarationKind::Variable(_) => {
                 return Err(PluginError::Unsupported(format!(
@@ -980,6 +1628,9 @@ fn generate_rust_module(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginErr
             },
             DeclarationKind::Function(function) => {
                 lines.push(rust_function(declaration, function, &names)?);
+            }
+            DeclarationKind::Class(class) => {
+                lines.extend(rust_class(declaration, class, &names)?);
             }
             DeclarationKind::Variable(_) => {
                 return Err(PluginError::Unsupported(format!(
@@ -1646,6 +2297,160 @@ export function sum(values: number[]): number {
 
         assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
         assert!(!output.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn converts_classes_and_member_access_to_python_and_rust() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            r#"export class Counter {
+  constructor(public value: number) {
+  }
+  public increment(amount: number): number {
+    const next: number = this.value + amount;
+    return next;
+  }
+}
+export function describe(count: Counter): string {
+  if (count.value > 0) {
+    return "positive";
+  }
+  return "other";
+}
+"#,
+        )
+        .unwrap();
+        let output = root.join("generated");
+
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &output)
+            .unwrap();
+
+        assert_eq!(result.data.declaration_count, 2);
+        let python = fs::read_to_string(output.join("backend/models.py")).unwrap();
+        assert!(python.contains("class Counter:"), "{python}");
+        assert!(python.contains("self.value = value"), "{python}");
+        assert!(
+            python.contains("def increment(self, amount: float) -> float:"),
+            "{python}"
+        );
+
+        let python_run = std::process::Command::new("python")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, 'backend'); import models; assert models.Counter(2).increment(3) == 5; assert models.describe(models.Counter(1)) == 'positive'; assert models.describe(models.Counter(0)) == 'other'",
+            ])
+            .current_dir(&output)
+            .output()
+            .unwrap();
+        assert!(
+            python_run.status.success(),
+            "generated Python failed: {}",
+            String::from_utf8_lossy(&python_run.stderr)
+        );
+
+        let compile = std::process::Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--crate-name=universal_class_validation",
+                "--out-dir",
+            ])
+            .arg(&root)
+            .arg(output.join("shared/models.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preserves_python_inheritance_order_and_exception_flow() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            r#"export class Base {
+  constructor(public value: number) {
+  }
+}
+export class Derived extends Base {
+  public doubled(): number {
+    return this.value * 2;
+  }
+}
+export function classify(value: number): string {
+  try {
+    switch (value) {
+      case 1:
+        return "one";
+      default:
+        return "many";
+    }
+  } catch (error) {
+    return "error";
+  }
+}
+"#,
+        )
+        .unwrap();
+        let output = root.join("generated");
+        let python_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "inheritance".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "python".to_string(),
+                    framework: Some("dataclasses".to_string()),
+                    platform: Some("server".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &python_spec, &output)
+            .unwrap();
+
+        let python = fs::read_to_string(output.join("backend/models.py")).unwrap();
+        let base = python.find("class Base").unwrap();
+        let derived = python.find("class Derived(Base)").unwrap();
+        assert!(
+            base < derived,
+            "base class must be emitted first:\n{python}"
+        );
+        assert!(python.contains("except Exception as error:"), "{python}");
+        let python_run = std::process::Command::new("python")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, 'backend'); import models; assert models.Derived(3).doubled() == 6; assert models.classify(1) == 'one'; assert models.classify(2) == 'many'",
+            ])
+            .current_dir(&output)
+            .output()
+            .unwrap();
+        assert!(
+            python_run.status.success(),
+            "generated Python failed: {}",
+            String::from_utf8_lossy(&python_run.stderr)
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

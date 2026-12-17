@@ -15,10 +15,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use universal_core::{
-    BinaryOperator, Declaration, DeclarationKind, Expression, ExpressionKind, Field,
-    FunctionDeclaration, LiteralValue, LocalBinding, Parameter, PrimitiveType, SemanticIr,
-    SemanticIrMetadata, SemanticModule, SourceSpan, Statement, StatementKind, TypeDeclaration,
-    TypeDefinition, TypeRef, TypeRefKind, UnaryOperator, SEMANTIC_IR_SCHEMA_VERSION,
+    BinaryOperator, CatchClause, ClassDeclaration, ClassMember, ClassMemberKind, Declaration,
+    DeclarationKind, Expression, ExpressionKind, Field, FunctionDeclaration, LiteralValue,
+    LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr, SemanticIrMetadata,
+    SemanticModule, SourceSpan, Statement, StatementKind, SwitchCase, TypeDeclaration,
+    TypeDefinition, TypeRef, TypeRefKind, UnaryOperator, Visibility, SEMANTIC_IR_SCHEMA_VERSION,
     SEMANTIC_IR_VERSION,
 };
 
@@ -58,6 +59,7 @@ enum DeclarationPlan<'a> {
     Alias(tree_sitter::Node<'a>),
     Enum(tree_sitter::Node<'a>),
     Function(tree_sitter::Node<'a>),
+    Class(tree_sitter::Node<'a>),
 }
 
 fn source_span(source_id: &str, node: tree_sitter::Node<'_>) -> SourceSpan {
@@ -110,6 +112,7 @@ fn exports<'a>(root: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
                     | "type_alias_declaration"
                     | "enum_declaration"
                     | "function_declaration"
+                    | "class_declaration"
             ) {
                 declarations.push(candidate);
             }
@@ -338,6 +341,7 @@ fn plan_declarations<'a>(
                 "type_alias_declaration" => DeclarationPlan::Alias(declaration),
                 "enum_declaration" => DeclarationPlan::Enum(declaration),
                 "function_declaration" => DeclarationPlan::Function(declaration),
+                "class_declaration" => DeclarationPlan::Class(declaration),
                 _ => continue,
             };
             entries.insert(name, plan);
@@ -479,6 +483,14 @@ fn resolve_type_symbol(
             .cloned();
     }
     types.get(name).cloned()
+}
+
+#[derive(Clone, Copy)]
+struct LoweringContext<'a> {
+    types: &'a BTreeMap<String, TypeSymbol>,
+    imports: &'a BTreeMap<String, ImportSymbol>,
+    global_types: &'a BTreeMap<(String, String), TypeSymbol>,
+    functions: &'a BTreeMap<String, FunctionSymbol>,
 }
 
 struct FunctionLowering<'a> {
@@ -681,6 +693,254 @@ impl<'a> FunctionLowering<'a> {
                     }),
                     arguments: lowered,
                 }
+            }
+            "await_expression" => {
+                let value = node
+                    .named_child(0)
+                    .ok_or_else(|| location(self.file, node, "await has no operand"))?;
+                ExpressionKind::Await {
+                    value: Box::new(self.lower_expression(value)?),
+                }
+            }
+            "array" => {
+                let mut elements = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    if child.kind() == "comment" {
+                        continue;
+                    }
+                    if child.kind() == "spread_element" {
+                        return Err(location(
+                            self.file,
+                            child,
+                            "spread elements are unsupported",
+                        ));
+                    }
+                    elements.push(self.lower_expression(child)?);
+                }
+                ExpressionKind::Array { elements }
+            }
+            "object" => {
+                let mut entries = Vec::new();
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "pair" => {
+                            let key = child.child_by_field_name("key").ok_or_else(|| {
+                                location(self.file, child, "object entry has no key")
+                            })?;
+                            let key = match key.kind() {
+                                "property_identifier" | "identifier" => {
+                                    text(self.file, key).trim().to_string()
+                                }
+                                "string" => {
+                                    serde_json::from_str::<String>(text(self.file, key).trim())
+                                        .map_err(|error| {
+                                            location(self.file, key, error.to_string())
+                                        })?
+                                }
+                                other => {
+                                    return Err(location(
+                                        self.file,
+                                        key,
+                                        format!("unsupported object key `{other}`"),
+                                    ))
+                                }
+                            };
+                            let value = child.child_by_field_name("value").ok_or_else(|| {
+                                location(self.file, child, "object entry has no value")
+                            })?;
+                            entries.push(ObjectEntry {
+                                key,
+                                value: self.lower_expression(value)?,
+                            });
+                        }
+                        "shorthand_property_identifier" => {
+                            let name = text(self.file, child).trim().to_string();
+                            let (declaration_id, _) =
+                                self.resolve_value(&name).ok_or_else(|| {
+                                    location(
+                                        self.file,
+                                        child,
+                                        format!("unresolved identifier `{name}`"),
+                                    )
+                                })?;
+                            entries.push(ObjectEntry {
+                                key: name,
+                                value: Expression {
+                                    id: format!(
+                                        "{:?}::shorthand",
+                                        source_span(&self.file.path, child)
+                                    ),
+                                    span: source_span(&self.file.path, child),
+                                    kind: ExpressionKind::Identifier { declaration_id },
+                                },
+                            });
+                        }
+                        other => {
+                            return Err(location(
+                                self.file,
+                                child,
+                                format!("unsupported object member `{other}`"),
+                            ))
+                        }
+                    }
+                }
+                ExpressionKind::Object { entries }
+            }
+            "new_expression" => {
+                let callee = node.child_by_field_name("constructor").ok_or_else(|| {
+                    location(self.file, node, "new expression has no constructor")
+                })?;
+                if callee.kind() != "identifier" {
+                    return Err(location(
+                        self.file,
+                        callee,
+                        "only named constructors are supported",
+                    ));
+                }
+                let name = text(self.file, callee).trim();
+                let declaration_id = self
+                    .resolve_value(name)
+                    .map(|(id, _)| id)
+                    .or_else(|| {
+                        resolve_type_symbol(name, self.types, self.imports, self.global_types)
+                            .map(|symbol| symbol.declaration_id)
+                    })
+                    .ok_or_else(|| {
+                        location(
+                            self.file,
+                            callee,
+                            format!("unresolved constructor `{name}`"),
+                        )
+                    })?;
+                let arguments_node = node
+                    .child_by_field_name("arguments")
+                    .ok_or_else(|| location(self.file, node, "new expression has no arguments"))?;
+                let mut cursor = arguments_node.walk();
+                let mut arguments = Vec::new();
+                for argument in arguments_node.named_children(&mut cursor) {
+                    arguments.push(self.lower_expression(argument)?);
+                }
+                ExpressionKind::New {
+                    callee: Box::new(Expression {
+                        id: format!("{:?}::callee", source_span(&self.file.path, callee)),
+                        span: source_span(&self.file.path, callee),
+                        kind: ExpressionKind::Identifier { declaration_id },
+                    }),
+                    arguments,
+                }
+            }
+            "ternary_expression" => {
+                let condition = node
+                    .child_by_field_name("condition")
+                    .ok_or_else(|| location(self.file, node, "ternary has no condition"))?;
+                let consequence = node
+                    .child_by_field_name("consequence")
+                    .ok_or_else(|| location(self.file, node, "ternary has no consequence"))?;
+                let alternative = node
+                    .child_by_field_name("alternative")
+                    .ok_or_else(|| location(self.file, node, "ternary has no alternative"))?;
+                ExpressionKind::Conditional {
+                    condition: Box::new(self.lower_expression(condition)?),
+                    then_value: Box::new(self.lower_expression(consequence)?),
+                    else_value: Box::new(self.lower_expression(alternative)?),
+                }
+            }
+            "as_expression" | "satisfies_expression" | "non_null_expression" => {
+                let inner = node
+                    .named_child(0)
+                    .ok_or_else(|| location(self.file, node, "type assertion has no expression"))?;
+                return self.lower_expression(inner);
+            }
+            "arrow_function" => {
+                let mut parameters = Vec::new();
+                let mut scope = BTreeMap::new();
+                if let Some(parameters_node) = node.child_by_field_name("parameters") {
+                    let mut cursor = parameters_node.walk();
+                    for (index, parameter) in
+                        parameters_node.named_children(&mut cursor).enumerate()
+                    {
+                        if parameter.kind() == "optional_parameter" {
+                            return Err(location(
+                                self.file,
+                                parameter,
+                                "optional arrow parameters are unsupported",
+                            ));
+                        }
+                        if parameter.kind() != "required_parameter" {
+                            return Err(location(
+                                self.file,
+                                parameter,
+                                "only typed arrow parameters are supported",
+                            ));
+                        }
+                        let pattern =
+                            parameter.child_by_field_name("pattern").ok_or_else(|| {
+                                location(self.file, parameter, "arrow parameter has no name")
+                            })?;
+                        if pattern.kind() != "identifier" {
+                            return Err(location(
+                                self.file,
+                                pattern,
+                                "only simple arrow parameters are supported",
+                            ));
+                        }
+                        let name = text(self.file, pattern).trim().to_string();
+                        let ty = parameter.child_by_field_name("type").ok_or_else(|| {
+                            location(
+                                self.file,
+                                parameter,
+                                format!(
+                                    "arrow parameter `{name}` requires an explicit type annotation"
+                                ),
+                            )
+                        })?;
+                        let ty =
+                            lower_type(self.file, ty, self.types, self.imports, self.global_types)?;
+                        let id = format!("{}::lambda::{index}::{name}", self.function_id);
+                        scope.insert(name.clone(), (id.clone(), ty.clone()));
+                        parameters.push(Parameter {
+                            id,
+                            name,
+                            span: source_span(&self.file.path, pattern),
+                            ty,
+                        });
+                    }
+                } else if node.child_by_field_name("parameter").is_some() {
+                    return Err(location(
+                        self.file,
+                        node,
+                        "single arrow parameters require an explicit type annotation",
+                    ));
+                }
+                let body = node
+                    .child_by_field_name("body")
+                    .ok_or_else(|| location(self.file, node, "arrow function has no body"))?;
+                if body.kind() == "statement_block" {
+                    return Err(location(
+                        self.file,
+                        body,
+                        "block-bodied arrow functions are unsupported",
+                    ));
+                }
+                self.scopes.push(scope);
+                let body = self.lower_expression(body);
+                self.scopes.pop();
+                ExpressionKind::Lambda {
+                    parameters,
+                    body: Box::new(body?),
+                }
+            }
+            "this" => {
+                let (declaration_id, _) = self.resolve_value("this").ok_or_else(|| {
+                    location(
+                        self.file,
+                        node,
+                        "`this` is only supported inside class members",
+                    )
+                })?;
+                ExpressionKind::Identifier { declaration_id }
             }
             other => {
                 return Err(location(
@@ -943,6 +1203,127 @@ impl<'a> FunctionLowering<'a> {
                     ));
                 }
             }
+            "throw_statement" => {
+                let value = node
+                    .named_child(0)
+                    .ok_or_else(|| location(self.file, node, "throw has no value"))?;
+                StatementKind::Throw {
+                    value: self.lower_expression(value)?,
+                }
+            }
+            "try_statement" => {
+                let body = node
+                    .child_by_field_name("body")
+                    .ok_or_else(|| location(self.file, node, "try has no body"))?;
+                let body = self.lower_statement(body)?;
+                let catch = match node.child_by_field_name("handler") {
+                    Some(handler) => {
+                        self.scopes.push(BTreeMap::new());
+                        let binding = match handler.child_by_field_name("parameter") {
+                            Some(parameter) => {
+                                if parameter.kind() != "identifier" {
+                                    return Err(location(
+                                        self.file,
+                                        parameter,
+                                        "only simple catch bindings are supported",
+                                    ));
+                                }
+                                let name = text(self.file, parameter).trim().to_string();
+                                let id = format!("{}::catch::{name}", self.function_id);
+                                self.scopes.last_mut().expect("function scope").insert(
+                                    name.clone(),
+                                    (
+                                        id.clone(),
+                                        TypeRef {
+                                            span: source_span(&self.file.path, parameter),
+                                            kind: TypeRefKind::Primitive(PrimitiveType::Unit),
+                                        },
+                                    ),
+                                );
+                                Some(LocalBinding {
+                                    id,
+                                    name,
+                                    span: source_span(&self.file.path, parameter),
+                                    ty: None,
+                                })
+                            }
+                            None => None,
+                        };
+                        let catch_body = handler
+                            .child_by_field_name("body")
+                            .ok_or_else(|| location(self.file, handler, "catch has no body"))?;
+                        let catch_body = self.lower_statement(catch_body)?;
+                        self.scopes.pop();
+                        Some(CatchClause {
+                            binding,
+                            body: Box::new(catch_body),
+                        })
+                    }
+                    None => None,
+                };
+                let finally = match node.child_by_field_name("finalizer") {
+                    Some(finalizer) => {
+                        let finally_body = finalizer
+                            .child_by_field_name("body")
+                            .ok_or_else(|| location(self.file, finalizer, "finally has no body"))?;
+                        self.scopes.push(BTreeMap::new());
+                        let finally_body = self.lower_statement(finally_body)?;
+                        self.scopes.pop();
+                        Some(Box::new(finally_body))
+                    }
+                    None => None,
+                };
+                StatementKind::Try {
+                    body: Box::new(body),
+                    catch,
+                    finally,
+                }
+            }
+            "switch_statement" => {
+                let discriminant = node
+                    .child_by_field_name("value")
+                    .or_else(|| node.named_child(0))
+                    .ok_or_else(|| location(self.file, node, "switch has no discriminant"))?;
+                let discriminant = self.lower_expression(discriminant)?;
+                let body = node
+                    .child_by_field_name("body")
+                    .or_else(|| node.named_child(node.named_child_count().saturating_sub(1) as u32))
+                    .ok_or_else(|| location(self.file, node, "switch has no body"))?;
+                let mut cases = Vec::new();
+                let mut cursor = body.walk();
+                for case in body.named_children(&mut cursor) {
+                    match case.kind() {
+                        "switch_case" => {
+                            let test = case
+                                .child_by_field_name("value")
+                                .ok_or_else(|| location(self.file, case, "case has no value"))?;
+                            let test = Some(self.lower_expression(test)?);
+                            let statements = self.lower_switch_body(case)?;
+                            cases.push(SwitchCase { test, statements });
+                        }
+                        "switch_default" => {
+                            let statements = self.lower_switch_body(case)?;
+                            cases.push(SwitchCase {
+                                test: None,
+                                statements,
+                            });
+                        }
+                        other => {
+                            return Err(location(
+                                self.file,
+                                case,
+                                format!("unsupported switch member `{other}`"),
+                            ))
+                        }
+                    }
+                }
+                StatementKind::Switch {
+                    discriminant,
+                    cases,
+                }
+            }
+            "break_statement" => StatementKind::Break,
+            "continue_statement" => StatementKind::Continue,
             other => {
                 return Err(location(
                     self.file,
@@ -953,38 +1334,70 @@ impl<'a> FunctionLowering<'a> {
         };
         Ok(Statement { id, span, kind })
     }
+
+    fn lower_switch_body(
+        &mut self,
+        case: tree_sitter::Node<'_>,
+    ) -> Result<Vec<Statement>, ProjectError> {
+        let mut statements = Vec::new();
+        match case.child_by_field_name("body") {
+            Some(body) if body.kind() == "statement_block" => {
+                let mut cursor = body.walk();
+                for child in body.named_children(&mut cursor) {
+                    statements.push(self.lower_statement(child)?);
+                }
+            }
+            Some(body) => statements.push(self.lower_statement(body)?),
+            None => {
+                let value_id = case
+                    .child_by_field_name("value")
+                    .map(|value| value.id())
+                    .unwrap_or(usize::MAX);
+                let mut cursor = case.walk();
+                for child in case.named_children(&mut cursor) {
+                    if child.id() == value_id {
+                        continue;
+                    }
+                    statements.push(self.lower_statement(child)?);
+                }
+            }
+        }
+        Ok(statements)
+    }
 }
 
 fn lower_function(
     file: &ParsedFile,
     node: tree_sitter::Node<'_>,
     declaration_id: &str,
-    types: &BTreeMap<String, TypeSymbol>,
-    imports: &BTreeMap<String, ImportSymbol>,
-    global_types: &BTreeMap<(String, String), TypeSymbol>,
-    functions: &BTreeMap<String, FunctionSymbol>,
+    context: LoweringContext<'_>,
+    this_type: Option<&TypeRef>,
 ) -> Result<FunctionDeclaration, ProjectError> {
     let parameters_node = node
         .child_by_field_name("parameters")
         .ok_or_else(|| location(file, node, "function has no parameters"))?;
     let return_type = match node.child_by_field_name("return_type") {
-        Some(node) => lower_type(file, node, types, imports, global_types)?,
+        Some(node) => lower_type(
+            file,
+            node,
+            context.types,
+            context.imports,
+            context.global_types,
+        )?,
         None => TypeRef {
             span: source_span(&file.path, node),
             kind: TypeRefKind::Primitive(PrimitiveType::Unit),
         },
     };
-    let body = node
-        .child_by_field_name("body")
-        .ok_or_else(|| location(file, node, "function has no body"))?;
+    let body = node.child_by_field_name("body");
 
     let mut lowering = FunctionLowering {
         file,
         function_id: declaration_id,
-        types,
-        imports,
-        global_types,
-        functions,
+        types: context.types,
+        imports: context.imports,
+        global_types: context.global_types,
+        functions: context.functions,
         scopes: vec![BTreeMap::new()],
         next_local: 0,
     };
@@ -1026,7 +1439,13 @@ fn lower_function(
                 format!("parameter `{name}` requires an explicit type annotation"),
             )
         })?;
-        let ty = lower_type(file, ty, types, imports, global_types)?;
+        let ty = lower_type(
+            file,
+            ty,
+            context.types,
+            context.imports,
+            context.global_types,
+        )?;
         let id = format!("{declaration_id}::param::{index}::{name}");
         lowering
             .scopes
@@ -1040,11 +1459,264 @@ fn lower_function(
             ty,
         });
     }
-    let body = lowering.lower_statement(body)?;
+    if let Some(parameter_type) = this_type {
+        let id = format!("{declaration_id}::this");
+        lowering
+            .scopes
+            .last_mut()
+            .expect("function scope exists")
+            .insert("this".to_string(), (id.clone(), parameter_type.clone()));
+        parameters.push(Parameter {
+            id,
+            name: "this".to_string(),
+            span: parameter_type.span.clone(),
+            ty: parameter_type.clone(),
+        });
+    }
+    let body = match body {
+        Some(body) => Some(lowering.lower_statement(body)?),
+        None if node
+            .children(&mut node.walk())
+            .any(|child| child.kind() == "abstract") =>
+        {
+            None
+        }
+        None => return Err(location(file, node, "function has no body")),
+    };
     Ok(FunctionDeclaration {
+        async_: node
+            .children(&mut node.walk())
+            .any(|child| child.kind() == "async"),
         parameters,
         return_type,
-        body: Some(body),
+        body,
+    })
+}
+
+fn visibility_of(file: &ParsedFile, node: tree_sitter::Node<'_>) -> Visibility {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "accessibility_modifier" {
+            return match text(file, child).trim() {
+                "private" => Visibility::Private,
+                "protected" => Visibility::Protected,
+                _ => Visibility::Public,
+            };
+        }
+    }
+    Visibility::Public
+}
+
+fn lower_class(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+) -> Result<ClassDeclaration, ProjectError> {
+    let mut extends = Vec::new();
+    let mut implements = Vec::new();
+    let mut heritage_cursor = node.walk();
+    for child in node.children(&mut heritage_cursor) {
+        if child.kind() != "class_heritage" {
+            continue;
+        }
+        let mut cursor = child.walk();
+        for clause in child.children(&mut cursor) {
+            match clause.kind() {
+                "extends_clause" => {
+                    let base = clause
+                        .child_by_field_name("value")
+                        .or_else(|| clause.named_child(0));
+                    if let Some(base) = base {
+                        if !matches!(base.kind(), "identifier" | "type_identifier") {
+                            return Err(location(
+                                file,
+                                base,
+                                "only named base classes are supported",
+                            ));
+                        }
+                        let name = text(file, base).trim();
+                        let symbol = resolve_type_symbol(
+                            name,
+                            context.types,
+                            context.imports,
+                            context.global_types,
+                        )
+                        .ok_or_else(|| {
+                            location(file, base, format!("unresolved base class `{name}`"))
+                        })?;
+                        extends.push(symbol.declaration_id);
+                    }
+                }
+                "implements_clause" => {
+                    let mut clause_cursor = clause.walk();
+                    for base in clause.named_children(&mut clause_cursor) {
+                        let name = text(file, base).trim();
+                        let symbol = resolve_type_symbol(
+                            name,
+                            context.types,
+                            context.imports,
+                            context.global_types,
+                        )
+                        .ok_or_else(|| {
+                            location(file, base, format!("unresolved implemented type `{name}`"))
+                        })?;
+                        implements.push(symbol.declaration_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let abstract_ = node
+        .children(&mut node.walk())
+        .any(|child| child.kind() == "abstract");
+
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| location(file, node, "class has no body"))?;
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "method_definition" => {
+                let name_node = member
+                    .child_by_field_name("name")
+                    .ok_or_else(|| location(file, member, "method has no name"))?;
+                let name = text(file, name_node).trim().to_string();
+                let visibility = visibility_of(file, member);
+                let member_id = format!("{declaration_id}::member::{name}");
+                let this_type = TypeRef {
+                    span: source_span(&file.path, member),
+                    kind: TypeRefKind::Named(declaration_id.to_string()),
+                };
+                let function = lower_function(file, member, &member_id, context, Some(&this_type))?;
+                if name == "constructor" {
+                    let parameters = member
+                        .child_by_field_name("parameters")
+                        .ok_or_else(|| location(file, member, "constructor has no parameters"))?;
+                    let mut parameter_cursor = parameters.walk();
+                    for parameter in parameters.named_children(&mut parameter_cursor) {
+                        let has_accessibility = parameter
+                            .children(&mut parameter.walk())
+                            .any(|child| child.kind() == "accessibility_modifier");
+                        if parameter
+                            .children(&mut parameter.walk())
+                            .any(|child| child.kind() == "readonly")
+                        {
+                            return Err(location(
+                                file,
+                                parameter,
+                                "readonly constructor parameter properties are unsupported",
+                            ));
+                        }
+                        if !has_accessibility {
+                            return Err(location(
+                                file,
+                                parameter,
+                                "constructor parameters must be parameter properties with an accessibility modifier",
+                            ));
+                        }
+                        let pattern = parameter
+                            .child_by_field_name("pattern")
+                            .ok_or_else(|| location(file, parameter, "parameter has no name"))?;
+                        let name = text(file, pattern).trim().to_string();
+                        let ty = parameter.child_by_field_name("type").ok_or_else(|| {
+                            location(
+                                file,
+                                parameter,
+                                format!("parameter property `{name}` requires a type annotation"),
+                            )
+                        })?;
+                        let ty = lower_type(
+                            file,
+                            ty,
+                            context.types,
+                            context.imports,
+                            context.global_types,
+                        )?;
+                        members.push(ClassMember {
+                            id: format!("{declaration_id}::field::{name}"),
+                            name,
+                            span: source_span(&file.path, parameter),
+                            visibility: visibility_of(file, parameter),
+                            kind: ClassMemberKind::Field {
+                                ty,
+                                optional: false,
+                            },
+                        });
+                    }
+                    if function.body.as_ref().is_some_and(|body| {
+                        !matches!(&body.kind, StatementKind::Block { statements } if statements.is_empty())
+                    }) {
+                        return Err(location(
+                            file,
+                            member,
+                            "constructor bodies are unsupported; use typed parameter properties",
+                        ));
+                    }
+                    members.push(ClassMember {
+                        id: member_id,
+                        name,
+                        span: source_span(&file.path, member),
+                        visibility,
+                        kind: ClassMemberKind::Constructor(function),
+                    });
+                } else {
+                    members.push(ClassMember {
+                        id: member_id,
+                        name,
+                        span: source_span(&file.path, member),
+                        visibility,
+                        kind: ClassMemberKind::Method(function),
+                    });
+                }
+            }
+            "public_field_definition" => {
+                let name_node = member
+                    .child_by_field_name("name")
+                    .ok_or_else(|| location(file, member, "field has no name"))?;
+                let name = text(file, name_node).trim().to_string();
+                let ty = member.child_by_field_name("type").ok_or_else(|| {
+                    location(
+                        file,
+                        member,
+                        format!("field `{name}` requires an explicit type annotation"),
+                    )
+                })?;
+                let ty = lower_type(
+                    file,
+                    ty,
+                    context.types,
+                    context.imports,
+                    context.global_types,
+                )?;
+                let optional = member
+                    .children(&mut member.walk())
+                    .any(|child| child.kind() == "?");
+                members.push(ClassMember {
+                    id: format!("{declaration_id}::field::{name}"),
+                    name,
+                    span: source_span(&file.path, member),
+                    visibility: visibility_of(file, member),
+                    kind: ClassMemberKind::Field { ty, optional },
+                });
+            }
+            other if member.is_named() => {
+                return Err(location(
+                    file,
+                    member,
+                    format!("unsupported class member `{other}`"),
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(ClassDeclaration {
+        abstract_,
+        extends,
+        implements,
+        members,
     })
 }
 
@@ -1137,6 +1809,14 @@ pub fn extract_typescript_semantic_ir(
                             },
                         );
                     }
+                    DeclarationPlan::Class(_) => {
+                        types.insert(
+                            name.clone(),
+                            TypeSymbol {
+                                declaration_id: declaration_id(&module, "class", name),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1221,16 +1901,39 @@ pub fn extract_typescript_semantic_ir(
                             file,
                             *node,
                             &id,
-                            &file_types,
-                            &imports,
-                            &global_types,
-                            &file_functions,
+                            LoweringContext {
+                                types: &file_types,
+                                imports: &imports,
+                                global_types: &global_types,
+                                functions: &file_functions,
+                            },
+                            None,
                         )?;
                         declarations.push(Declaration {
                             id,
                             name: name.clone(),
                             span: source_span(&file.path, *node),
                             kind: DeclarationKind::Function(Box::new(function)),
+                        });
+                    }
+                    DeclarationPlan::Class(node) => {
+                        let id = declaration_id(&module_id(&file.path), "class", name);
+                        let class = lower_class(
+                            file,
+                            *node,
+                            &id,
+                            LoweringContext {
+                                types: &file_types,
+                                imports: &imports,
+                                global_types: &global_types,
+                                functions: &file_functions,
+                            },
+                        )?;
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Class(Box::new(class)),
                         });
                     }
                 }
@@ -1601,5 +2304,113 @@ export function total(values: number[]): number {
 
         let json = serde_json::to_value(&ir).unwrap();
         assert_eq!(SemanticIr::from_json_value(&json).unwrap(), ir);
+    }
+
+    #[test]
+    fn extracts_classes_with_members_heritage_and_this_resolution() {
+        let ir = extract_typescript_semantic_ir(&sources(&[(
+            "classes.ts",
+            r#"export class Base { public id: number; }
+export class Derived extends Base {
+  private label: string;
+  constructor(public count: number) {
+  }
+  public total(extra: number): number {
+    const sum: number = extra + this.count;
+    return sum;
+  }
+}
+"#,
+        )]))
+        .unwrap();
+
+        assert!(ir.validate().is_valid(), "{:?}", ir.validate().diagnostics);
+        let declarations = &ir.modules[0].declarations;
+        let derived = declarations
+            .iter()
+            .find(|item| item.name == "Derived")
+            .unwrap();
+        let DeclarationKind::Class(class) = &derived.kind else {
+            panic!("Derived should be a class");
+        };
+        assert_eq!(class.extends.len(), 1);
+        assert!(class.extends[0].ends_with("::class::Base"));
+        assert!(class
+            .members
+            .iter()
+            .any(|member| member.name == "count"
+                && matches!(member.kind, ClassMemberKind::Field { .. })));
+        assert!(class
+            .members
+            .iter()
+            .any(|member| matches!(member.kind, ClassMemberKind::Constructor(_))));
+        let method = class
+            .members
+            .iter()
+            .find(|member| member.name == "total")
+            .unwrap();
+        let ClassMemberKind::Method(function) = &method.kind else {
+            panic!("total should be a method");
+        };
+        assert!(function
+            .parameters
+            .iter()
+            .any(|parameter| parameter.name == "this"));
+
+        let json = serde_json::to_value(&ir).unwrap();
+        assert_eq!(SemanticIr::from_json_value(&json).unwrap(), ir);
+    }
+
+    #[test]
+    fn lowers_try_switch_collections_and_await() {
+        let ir = extract_typescript_semantic_ir(&sources(&[(
+            "control.ts",
+            r#"export async function compute(value: number): number {
+  return value;
+}
+export async function classify(value: number): number {
+  const items: number[] = [1, 2];
+  try {
+    switch (value) {
+      case 1:
+        return items[0];
+      default:
+        return value;
+    }
+  } catch (error) {
+    return -1;
+  }
+  return await compute(value);
+}
+"#,
+        )]))
+        .unwrap();
+
+        assert!(ir.validate().is_valid(), "{:?}", ir.validate().diagnostics);
+        let declarations = &ir.modules[0].declarations;
+        let classify = declarations
+            .iter()
+            .find(|item| item.name == "classify")
+            .unwrap();
+        let DeclarationKind::Function(function) = &classify.kind else {
+            panic!("classify should be a function");
+        };
+        assert!(function.async_);
+        let body = function.body.as_ref().unwrap();
+        let StatementKind::Block { statements } = &body.kind else {
+            panic!("function body should be a block");
+        };
+        assert!(statements
+            .iter()
+            .any(|statement| matches!(statement.kind, StatementKind::Try { .. })));
+        assert!(statements.iter().any(|statement| matches!(
+            statement.kind,
+            StatementKind::Return {
+                value: Some(universal_core::Expression {
+                    kind: universal_core::ExpressionKind::Await { .. },
+                    ..
+                })
+            }
+        )));
     }
 }

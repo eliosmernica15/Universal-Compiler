@@ -66,6 +66,7 @@ fn declaration_json(declaration: &Declaration) -> serde_json::Value {
     let kind = match &declaration.kind {
         DeclarationKind::Function(function) => serde_json::json!({
             "kind": "function",
+            "async": function.async_,
             "parameters": function.parameters.iter().map(parameter_json).collect::<Vec<_>>(),
             "return_type": type_json(&function.return_type),
             "body": function.body.as_ref().map(statement_json),
@@ -80,11 +81,53 @@ fn declaration_json(declaration: &Declaration) -> serde_json::Value {
             "kind": "type",
             "definition": type_definition_json(&ty.definition),
         }),
+        DeclarationKind::Class(class) => serde_json::json!({
+            "kind": "class",
+            "abstract": class.abstract_,
+            "extends": class.extends,
+            "implements": class.implements,
+            "members": class.members.iter().map(class_member_json).collect::<Vec<_>>(),
+        }),
     };
     serde_json::json!({
         "id": declaration.id,
         "name": declaration.name,
         "span": span_json(&declaration.span),
+        "kind": kind,
+    })
+}
+
+fn class_member_json(member: &ClassMember) -> serde_json::Value {
+    let kind = match &member.kind {
+        ClassMemberKind::Field { ty, optional } => serde_json::json!({
+            "kind": "field",
+            "type": type_json(ty),
+            "optional": optional,
+        }),
+        ClassMemberKind::Method(function) => serde_json::json!({
+            "kind": "method",
+            "async": function.async_,
+            "parameters": function.parameters.iter().map(parameter_json).collect::<Vec<_>>(),
+            "return_type": type_json(&function.return_type),
+            "body": function.body.as_ref().map(statement_json),
+        }),
+        ClassMemberKind::Constructor(function) => serde_json::json!({
+            "kind": "constructor",
+            "async": function.async_,
+            "parameters": function.parameters.iter().map(parameter_json).collect::<Vec<_>>(),
+            "return_type": type_json(&function.return_type),
+            "body": function.body.as_ref().map(statement_json),
+        }),
+    };
+    serde_json::json!({
+        "id": member.id,
+        "name": member.name,
+        "span": span_json(&member.span),
+        "visibility": match member.visibility {
+            Visibility::Public => "public",
+            Visibility::Protected => "protected",
+            Visibility::Private => "private",
+        },
         "kind": kind,
     })
 }
@@ -256,6 +299,44 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "target": expression_json(target),
             "index": expression_json(index),
         }),
+        ExpressionKind::Await { value } => serde_json::json!({
+            "kind": "await",
+            "value": expression_json(value),
+        }),
+        ExpressionKind::Array { elements } => serde_json::json!({
+            "kind": "array",
+            "elements": elements.iter().map(expression_json).collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Object { entries } => serde_json::json!({
+            "kind": "object",
+            "entries": entries
+                .iter()
+                .map(|entry| serde_json::json!({
+                    "key": entry.key,
+                    "value": expression_json(&entry.value),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        ExpressionKind::New { callee, arguments } => serde_json::json!({
+            "kind": "new",
+            "callee": expression_json(callee),
+            "arguments": arguments.iter().map(expression_json).collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => serde_json::json!({
+            "kind": "conditional",
+            "condition": expression_json(condition),
+            "then": expression_json(then_value),
+            "else": expression_json(else_value),
+        }),
+        ExpressionKind::Lambda { parameters, body } => serde_json::json!({
+            "kind": "lambda",
+            "parameters": parameters.iter().map(parameter_json).collect::<Vec<_>>(),
+            "body": expression_json(body),
+        }),
     };
     serde_json::json!({
         "id": expression.id,
@@ -275,12 +356,7 @@ fn statement_json(statement: &Statement) -> serde_json::Value {
             initializer,
         } => serde_json::json!({
             "kind": "let",
-            "binding": {
-                "id": binding.id,
-                "name": binding.name,
-                "span": span_json(&binding.span),
-                "type": binding.ty.as_ref().map(type_json),
-            },
+            "binding": local_binding_json(binding),
             "initializer": initializer.as_ref().map(expression_json),
         }),
         StatementKind::Expression { expression } => serde_json::json!({
@@ -329,14 +405,40 @@ fn statement_json(statement: &Statement) -> serde_json::Value {
             body,
         } => serde_json::json!({
             "kind": "for-each",
-            "binding": {
-                "id": binding.id,
-                "name": binding.name,
-                "span": span_json(&binding.span),
-                "type": binding.ty.as_ref().map(type_json),
-            },
+            "binding": local_binding_json(binding),
             "iterable": expression_json(iterable),
             "body": statement_json(body),
+        }),
+        StatementKind::Throw { value } => serde_json::json!({
+            "kind": "throw",
+            "value": expression_json(value),
+        }),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => serde_json::json!({
+            "kind": "try",
+            "body": statement_json(body),
+            "catch": catch.as_ref().map(|catch| serde_json::json!({
+                "binding": catch.binding.as_ref().map(local_binding_json),
+                "body": statement_json(&catch.body),
+            })),
+            "finally": finally.as_ref().map(|statement| statement_json(statement)),
+        }),
+        StatementKind::Switch {
+            discriminant,
+            cases,
+        } => serde_json::json!({
+            "kind": "switch",
+            "discriminant": expression_json(discriminant),
+            "cases": cases
+                .iter()
+                .map(|case| serde_json::json!({
+                    "test": case.test.as_ref().map(expression_json),
+                    "statements": case.statements.iter().map(statement_json).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
         }),
         StatementKind::Break => serde_json::json!({"kind": "break"}),
         StatementKind::Continue => serde_json::json!({"kind": "continue"}),
@@ -345,6 +447,15 @@ fn statement_json(statement: &Statement) -> serde_json::Value {
         "id": statement.id,
         "span": span_json(&statement.span),
         "kind": kind,
+    })
+}
+
+fn local_binding_json(binding: &LocalBinding) -> serde_json::Value {
+    serde_json::json!({
+        "id": binding.id,
+        "name": binding.name,
+        "span": span_json(&binding.span),
+        "type": binding.ty.as_ref().map(type_json),
     })
 }
 
@@ -392,10 +503,45 @@ pub enum DeclarationKind {
     Function(Box<FunctionDeclaration>),
     Variable(VariableDeclaration),
     Type(TypeDeclaration),
+    Class(Box<ClassDeclaration>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassDeclaration {
+    pub abstract_: bool,
+    /// Base class or interface declaration IDs.
+    pub extends: Vec<String>,
+    /// Implemented interface declaration IDs.
+    pub implements: Vec<String>,
+    pub members: Vec<ClassMember>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassMember {
+    pub id: String,
+    pub name: String,
+    pub span: SourceSpan,
+    pub visibility: Visibility,
+    pub kind: ClassMemberKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassMemberKind {
+    Field { ty: TypeRef, optional: bool },
+    Method(FunctionDeclaration),
+    Constructor(FunctionDeclaration),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDeclaration {
+    pub async_: bool,
     pub parameters: Vec<Parameter>,
     pub return_type: TypeRef,
     pub body: Option<Statement>,
@@ -516,6 +662,34 @@ pub enum ExpressionKind {
         target: Box<Expression>,
         index: Box<Expression>,
     },
+    Await {
+        value: Box<Expression>,
+    },
+    Array {
+        elements: Vec<Expression>,
+    },
+    Object {
+        entries: Vec<ObjectEntry>,
+    },
+    New {
+        callee: Box<Expression>,
+        arguments: Vec<Expression>,
+    },
+    Conditional {
+        condition: Box<Expression>,
+        then_value: Box<Expression>,
+        else_value: Box<Expression>,
+    },
+    Lambda {
+        parameters: Vec<Parameter>,
+        body: Box<Expression>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectEntry {
+    pub key: String,
+    pub value: Expression,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -595,8 +769,33 @@ pub enum StatementKind {
         iterable: Expression,
         body: Box<Statement>,
     },
+    Throw {
+        value: Expression,
+    },
+    Try {
+        body: Box<Statement>,
+        catch: Option<CatchClause>,
+        finally: Option<Box<Statement>>,
+    },
+    Switch {
+        discriminant: Expression,
+        cases: Vec<SwitchCase>,
+    },
     Break,
     Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchClause {
+    pub binding: Option<LocalBinding>,
+    pub body: Box<Statement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchCase {
+    /// `None` is the `default` case.
+    pub test: Option<Expression>,
+    pub statements: Vec<Statement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,7 +922,10 @@ impl<'a> Validator<'a> {
             for declaration in &module.declarations {
                 self.register_id(&declaration.id, Some(&declaration.span));
                 self.declaration_ids.insert(&declaration.id);
-                if matches!(&declaration.kind, DeclarationKind::Type(_)) {
+                if matches!(
+                    &declaration.kind,
+                    DeclarationKind::Type(_) | DeclarationKind::Class(_)
+                ) {
                     self.type_ids.insert(&declaration.id);
                 }
             }
@@ -820,6 +1022,29 @@ impl<'a> Validator<'a> {
                     }
                 }
             },
+            DeclarationKind::Class(class) => {
+                for reference in class.extends.iter().chain(class.implements.iter()) {
+                    self.references.push((reference, "type", None));
+                }
+                for member in &class.members {
+                    self.register_id(&member.id, Some(&member.span));
+                    match &member.kind {
+                        ClassMemberKind::Field { ty, .. } => self.collect_type(ty),
+                        ClassMemberKind::Method(function)
+                        | ClassMemberKind::Constructor(function) => {
+                            for parameter in &function.parameters {
+                                self.register_id(&parameter.id, Some(&parameter.span));
+                                self.declaration_ids.insert(&parameter.id);
+                                self.collect_type(&parameter.ty);
+                            }
+                            self.collect_type(&function.return_type);
+                            if let Some(body) = &function.body {
+                                self.collect_statement(body);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -886,6 +1111,40 @@ impl<'a> Validator<'a> {
             ExpressionKind::Index { target, index } => {
                 self.collect_expression(target);
                 self.collect_expression(index);
+            }
+            ExpressionKind::Await { value } => self.collect_expression(value),
+            ExpressionKind::Array { elements } => {
+                for element in elements {
+                    self.collect_expression(element);
+                }
+            }
+            ExpressionKind::Object { entries } => {
+                for entry in entries {
+                    self.collect_expression(&entry.value);
+                }
+            }
+            ExpressionKind::New { callee, arguments } => {
+                self.collect_expression(callee);
+                for argument in arguments {
+                    self.collect_expression(argument);
+                }
+            }
+            ExpressionKind::Conditional {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                self.collect_expression(condition);
+                self.collect_expression(then_value);
+                self.collect_expression(else_value);
+            }
+            ExpressionKind::Lambda { parameters, body } => {
+                for parameter in parameters {
+                    self.register_id(&parameter.id, Some(&parameter.span));
+                    self.declaration_ids.insert(&parameter.id);
+                    self.collect_type(&parameter.ty);
+                }
+                self.collect_expression(body);
             }
         }
     }
@@ -967,6 +1226,41 @@ impl<'a> Validator<'a> {
                 self.collect_statement(body);
             }
             StatementKind::Break | StatementKind::Continue => {}
+            StatementKind::Throw { value } => self.collect_expression(value),
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.collect_statement(body);
+                if let Some(catch) = catch {
+                    if let Some(binding) = &catch.binding {
+                        self.register_id(&binding.id, Some(&binding.span));
+                        self.declaration_ids.insert(&binding.id);
+                        if let Some(ty) = &binding.ty {
+                            self.collect_type(ty);
+                        }
+                    }
+                    self.collect_statement(&catch.body);
+                }
+                if let Some(finally) = finally {
+                    self.collect_statement(finally);
+                }
+            }
+            StatementKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.collect_expression(discriminant);
+                for case in cases {
+                    if let Some(test) = &case.test {
+                        self.collect_expression(test);
+                    }
+                    for statement in &case.statements {
+                        self.collect_statement(statement);
+                    }
+                }
+            }
         }
     }
 
@@ -1186,40 +1480,10 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
         "function" => {
             ir_reject_unknown(
                 kind_object,
-                &["kind", "parameters", "return_type", "body"],
+                &["kind", "async", "parameters", "return_type", "body"],
                 &kind_path,
             )?;
-            let parameters = ir_array(kind_object, "parameters", &kind_path)?
-                .iter()
-                .enumerate()
-                .map(|(index, parameter)| {
-                    let path = format!("{kind_path}.parameters[{index}]");
-                    let parameter = ir_object(parameter, &path)?;
-                    ir_reject_unknown(parameter, &["id", "name", "span", "type"], &path)?;
-                    Ok(Parameter {
-                        id: ir_string(parameter, "id", &path)?,
-                        name: ir_string(parameter, "name", &path)?,
-                        span: ir_span(parameter, &path)?,
-                        ty: ir_type_ref(
-                            ir_required(parameter, "type", &path)?,
-                            &format!("{path}.type"),
-                        )?,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let return_type = ir_type_ref(
-                ir_required(kind_object, "return_type", &kind_path)?,
-                &format!("{kind_path}.return_type"),
-            )?;
-            let body = match kind_object.get("body") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(body) => Some(ir_statement(body, &format!("{kind_path}.body"))?),
-            };
-            DeclarationKind::Function(Box::new(FunctionDeclaration {
-                parameters,
-                return_type,
-                body,
-            }))
+            DeclarationKind::Function(Box::new(ir_function_fields(kind_object, &kind_path)?))
         }
         "variable" => {
             ir_reject_unknown(
@@ -1252,6 +1516,25 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
                 )?,
             })
         }
+        "class" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "abstract", "extends", "implements", "members"],
+                &kind_path,
+            )?;
+            DeclarationKind::Class(Box::new(ClassDeclaration {
+                abstract_: ir_bool(kind_object, "abstract", &kind_path)?,
+                extends: ir_string_array(kind_object, "extends", &kind_path)?,
+                implements: ir_string_array(kind_object, "implements", &kind_path)?,
+                members: ir_array(kind_object, "members", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, member)| {
+                        ir_class_member(member, &format!("{kind_path}.members[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }))
+        }
         other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
     };
     Ok(Declaration {
@@ -1259,6 +1542,94 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
         name: ir_string(declaration, "name", path)?,
         span: ir_span(declaration, path)?,
         kind,
+    })
+}
+
+fn ir_class_member(value: &serde_json::Value, path: &str) -> Result<ClassMember, String> {
+    let member = ir_object(value, path)?;
+    ir_reject_unknown(member, &["id", "name", "span", "visibility", "kind"], path)?;
+    let visibility = match ir_string(member, "visibility", path)?.as_str() {
+        "public" => Visibility::Public,
+        "protected" => Visibility::Protected,
+        "private" => Visibility::Private,
+        other => return Err(format!("{path}.visibility has unsupported value `{other}`")),
+    };
+    let kind_path = format!("{path}.kind");
+    let kind_object = ir_object(ir_required(member, "kind", path)?, &kind_path)?;
+    let kind = match ir_kind(kind_object, &kind_path)? {
+        "field" => {
+            ir_reject_unknown(kind_object, &["kind", "type", "optional"], &kind_path)?;
+            ClassMemberKind::Field {
+                ty: ir_type_ref(
+                    ir_required(kind_object, "type", &kind_path)?,
+                    &format!("{kind_path}.type"),
+                )?,
+                optional: ir_bool(kind_object, "optional", &kind_path)?,
+            }
+        }
+        "method" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "async", "parameters", "return_type", "body"],
+                &kind_path,
+            )?;
+            ClassMemberKind::Method(ir_function_fields(kind_object, &kind_path)?)
+        }
+        "constructor" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "async", "parameters", "return_type", "body"],
+                &kind_path,
+            )?;
+            ClassMemberKind::Constructor(ir_function_fields(kind_object, &kind_path)?)
+        }
+        other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
+    };
+    Ok(ClassMember {
+        id: ir_string(member, "id", path)?,
+        name: ir_string(member, "name", path)?,
+        span: ir_span(member, path)?,
+        visibility,
+        kind,
+    })
+}
+
+fn ir_parameter(value: &serde_json::Value, path: &str) -> Result<Parameter, String> {
+    let parameter = ir_object(value, path)?;
+    ir_reject_unknown(parameter, &["id", "name", "span", "type"], path)?;
+    Ok(Parameter {
+        id: ir_string(parameter, "id", path)?,
+        name: ir_string(parameter, "name", path)?,
+        span: ir_span(parameter, path)?,
+        ty: ir_type_ref(
+            ir_required(parameter, "type", path)?,
+            &format!("{path}.type"),
+        )?,
+    })
+}
+
+fn ir_function_fields(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Result<FunctionDeclaration, String> {
+    let parameters = ir_array(map, "parameters", path)?
+        .iter()
+        .enumerate()
+        .map(|(index, parameter)| ir_parameter(parameter, &format!("{path}.parameters[{index}]")))
+        .collect::<Result<Vec<_>, String>>()?;
+    let return_type = ir_type_ref(
+        ir_required(map, "return_type", path)?,
+        &format!("{path}.return_type"),
+    )?;
+    let body = match map.get("body") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(body) => Some(ir_statement(body, &format!("{path}.body"))?),
+    };
+    Ok(FunctionDeclaration {
+        async_: ir_bool(map, "async", path)?,
+        parameters,
+        return_type,
+        body,
     })
 }
 
@@ -1571,12 +1942,122 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                 )?),
             }
         }
+        "await" => {
+            ir_reject_unknown(kind_object, &["kind", "value"], &kind_path)?;
+            ExpressionKind::Await {
+                value: Box::new(ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+            }
+        }
+        "array" => {
+            ir_reject_unknown(kind_object, &["kind", "elements"], &kind_path)?;
+            ExpressionKind::Array {
+                elements: ir_array(kind_object, "elements", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, element)| {
+                        ir_expression(element, &format!("{kind_path}.elements[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        "object" => {
+            ir_reject_unknown(kind_object, &["kind", "entries"], &kind_path)?;
+            ExpressionKind::Object {
+                entries: ir_array(kind_object, "entries", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let path = format!("{kind_path}.entries[{index}]");
+                        let entry = ir_object(entry, &path)?;
+                        ir_reject_unknown(entry, &["key", "value"], &path)?;
+                        Ok(ObjectEntry {
+                            key: ir_string(entry, "key", &path)?,
+                            value: ir_expression(
+                                ir_required(entry, "value", &path)?,
+                                &format!("{path}.value"),
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            }
+        }
+        "new" => {
+            ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
+            ExpressionKind::New {
+                callee: Box::new(ir_expression(
+                    ir_required(kind_object, "callee", &kind_path)?,
+                    &format!("{kind_path}.callee"),
+                )?),
+                arguments: ir_array(kind_object, "arguments", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        ir_expression(argument, &format!("{kind_path}.arguments[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        "conditional" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "condition", "then", "else"],
+                &kind_path,
+            )?;
+            ExpressionKind::Conditional {
+                condition: Box::new(ir_expression(
+                    ir_required(kind_object, "condition", &kind_path)?,
+                    &format!("{kind_path}.condition"),
+                )?),
+                then_value: Box::new(ir_expression(
+                    ir_required(kind_object, "then", &kind_path)?,
+                    &format!("{kind_path}.then"),
+                )?),
+                else_value: Box::new(ir_expression(
+                    ir_required(kind_object, "else", &kind_path)?,
+                    &format!("{kind_path}.else"),
+                )?),
+            }
+        }
+        "lambda" => {
+            ir_reject_unknown(kind_object, &["kind", "parameters", "body"], &kind_path)?;
+            let parameters = ir_array(kind_object, "parameters", &kind_path)?
+                .iter()
+                .enumerate()
+                .map(|(index, parameter)| {
+                    ir_parameter(parameter, &format!("{kind_path}.parameters[{index}]"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            ExpressionKind::Lambda {
+                parameters,
+                body: Box::new(ir_expression(
+                    ir_required(kind_object, "body", &kind_path)?,
+                    &format!("{kind_path}.body"),
+                )?),
+            }
+        }
         other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
     };
     Ok(Expression {
         id: ir_string(expression, "id", path)?,
         span: ir_span(expression, path)?,
         kind,
+    })
+}
+
+fn ir_local_binding(value: &serde_json::Value, path: &str) -> Result<LocalBinding, String> {
+    let binding = ir_object(value, path)?;
+    ir_reject_unknown(binding, &["id", "name", "span", "type"], path)?;
+    Ok(LocalBinding {
+        id: ir_string(binding, "id", path)?,
+        name: ir_string(binding, "name", path)?,
+        span: ir_span(binding, path)?,
+        ty: match binding.get("type") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(ty) => Some(ir_type_ref(ty, &format!("{path}.type"))?),
+        },
     })
 }
 
@@ -1758,6 +2239,87 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
                 )?),
             }
         }
+        "throw" => {
+            ir_reject_unknown(kind_object, &["kind", "value"], &kind_path)?;
+            StatementKind::Throw {
+                value: ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?,
+            }
+        }
+        "try" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "body", "catch", "finally"],
+                &kind_path,
+            )?;
+            let catch = match kind_object.get("catch") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(catch) => {
+                    let path = format!("{kind_path}.catch");
+                    let catch = ir_object(catch, &path)?;
+                    ir_reject_unknown(catch, &["binding", "body"], &path)?;
+                    Some(CatchClause {
+                        binding: match catch.get("binding") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(binding) => {
+                                Some(ir_local_binding(binding, &format!("{path}.binding"))?)
+                            }
+                        },
+                        body: Box::new(ir_statement(
+                            ir_required(catch, "body", &path)?,
+                            &format!("{path}.body"),
+                        )?),
+                    })
+                }
+            };
+            StatementKind::Try {
+                body: Box::new(ir_statement(
+                    ir_required(kind_object, "body", &kind_path)?,
+                    &format!("{kind_path}.body"),
+                )?),
+                catch,
+                finally: match kind_object.get("finally") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(finally) => Some(Box::new(ir_statement(
+                        finally,
+                        &format!("{kind_path}.finally"),
+                    )?)),
+                },
+            }
+        }
+        "switch" => {
+            ir_reject_unknown(kind_object, &["kind", "discriminant", "cases"], &kind_path)?;
+            StatementKind::Switch {
+                discriminant: ir_expression(
+                    ir_required(kind_object, "discriminant", &kind_path)?,
+                    &format!("{kind_path}.discriminant"),
+                )?,
+                cases: ir_array(kind_object, "cases", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, case)| {
+                        let path = format!("{kind_path}.cases[{index}]");
+                        let case = ir_object(case, &path)?;
+                        ir_reject_unknown(case, &["test", "statements"], &path)?;
+                        Ok(SwitchCase {
+                            test: match case.get("test") {
+                                None | Some(serde_json::Value::Null) => None,
+                                Some(test) => Some(ir_expression(test, &format!("{path}.test"))?),
+                            },
+                            statements: ir_array(case, "statements", &path)?
+                                .iter()
+                                .enumerate()
+                                .map(|(index, statement)| {
+                                    ir_statement(statement, &format!("{path}.statements[{index}]"))
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            }
+        }
         "break" => {
             ir_reject_unknown(kind_object, &["kind"], &kind_path)?;
             StatementKind::Break
@@ -1828,6 +2390,7 @@ mod tests {
                         name: "get".to_owned(),
                         span: span(5, 10),
                         kind: DeclarationKind::Function(Box::new(FunctionDeclaration {
+                            async_: false,
                             parameters: vec![Parameter {
                                 id: "parameter".to_owned(),
                                 name: "item".to_owned(),
@@ -2009,7 +2572,7 @@ mod tests {
                         id: "module::main.ts::function::f".to_owned(),
                         name: "f".to_owned(),
                         span: span(10, 99),
-                        kind: DeclarationKind::Function(Box::new(FunctionDeclaration {
+                        kind: DeclarationKind::Function(Box::new(FunctionDeclaration { async_: false,
                             parameters: vec![Parameter {
                                 id: parameter.clone(),
                                 name: "values".to_owned(),
