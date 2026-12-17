@@ -1,11 +1,13 @@
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, GetPromptRequestParams,
-    GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities,
-    ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, CreateTaskResult,
+    DetailedTask, ErrorData, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    GetTaskParams, GetTaskResult, Implementation, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, ProgressNotificationParam, ProgressToken,
+    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus, UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, RequestContext};
+use rmcp::task_manager::{TaskContext, TaskExit, TaskFuture, TaskManager, TaskOptions};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{service::ServiceExt, RoleServer, ServerHandler};
 use serde::de::DeserializeOwned;
@@ -44,6 +46,8 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_MCP_JOBS: usize = 64;
 const MAX_ACTIVE_MCP_JOBS: usize = 2;
 const MAX_MCP_PLAN_BYTES: u64 = 1024 * 1024;
+const MCP_TASK_TTL_MS: u64 = 30 * 60 * 1000;
+const MCP_TASK_POLL_INTERVAL_MS: u64 = 1000;
 static MCP_JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
 static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -2464,6 +2468,7 @@ fn prompt_line(prompt: &str, default: Option<&str>) -> Result<String, String> {
 
 struct McpJob {
     id: String,
+    task_id: Option<String>,
     plan_id: Option<String>,
     spec_toml: String,
     workspace: PathBuf,
@@ -2497,6 +2502,7 @@ impl McpJob {
         };
         Ok(serde_json::json!({
             "job_id": self.id,
+            "task_id": self.task_id,
             "plan_id": self.plan_id,
             "owner_process_id": self.owner_process_id,
             "source": self.source.to_string_lossy(),
@@ -2531,6 +2537,63 @@ struct ActiveMcpJobGuard {
     active_jobs: Arc<AtomicUsize>,
     registry: McpJobRegistry,
     job_id: String,
+    completion: Option<tokio::sync::oneshot::Sender<JobCompletion>>,
+}
+
+#[derive(Debug, Clone)]
+struct JobCompletion {
+    status: String,
+    result: Option<serde_json::Value>,
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct JobProgressUpdate {
+    progress: f64,
+    message: String,
+}
+
+#[derive(Default)]
+struct StartConversionOptions {
+    progress: Option<tokio::sync::mpsc::UnboundedSender<JobProgressUpdate>>,
+    completion: Option<tokio::sync::oneshot::Sender<JobCompletion>>,
+    task_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+struct ConversionElicitation {
+    /// Conversion target: one of python-pydantic, rust-struct, or both
+    target: String,
+    /// New output directory, relative to the MCP startup root
+    output: String,
+}
+
+rmcp::elicit_safe!(ConversionElicitation);
+
+impl ConversionElicitation {
+    fn to_spec_toml(&self) -> Result<String, String> {
+        let mut targets = String::new();
+        match self.target.as_str() {
+            "python-pydantic" => {
+                targets.push_str("[targets.backend]\nlanguage = \"python\"\nframework = \"pydantic\"\nplatform = \"server\"\n");
+            }
+            "rust-struct" => {
+                targets
+                    .push_str("[targets.backend]\nlanguage = \"rust\"\nplatform = \"library\"\n");
+            }
+            "both" => {
+                targets.push_str("[targets.backend]\nlanguage = \"python\"\nframework = \"pydantic\"\nplatform = \"server\"\n\n[targets.shared]\nlanguage = \"rust\"\nplatform = \"library\"\n");
+            }
+            other => {
+                return Err(format!(
+                    "conversion target `{other}` must be python-pydantic, rust-struct, or both"
+                ))
+            }
+        }
+        Ok(format!(
+            "schema_version = 1\n\n[project]\nname = \"mcp-elicited-conversion\"\nmode = \"convert\"\n\n{targets}\n[output]\nstrategy = \"new-directory\"\n"
+        ))
+    }
 }
 
 struct McpJobExecution {
@@ -2563,6 +2626,24 @@ impl Drop for ActiveMcpJobGuard {
                 ));
             }
         });
+        if let Some(sender) = self.completion.take() {
+            let completion = match self.registry.lock() {
+                Ok(jobs) => jobs.get(&self.job_id).map(|job| JobCompletion {
+                    status: job.status.clone(),
+                    result: job.result.clone(),
+                    error: job.error.clone(),
+                }),
+                Err(_) => None,
+            };
+            let _ = sender.send(completion.unwrap_or_else(|| JobCompletion {
+                status: "failed".to_string(),
+                result: None,
+                error: Some(error_value(
+                    "job_registry_failed",
+                    "MCP job registry lock was poisoned",
+                )),
+            }));
+        }
         self.active_jobs.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -2699,12 +2780,27 @@ fn request_mcp_job_cancellation(workspace: &Path, id: &str) -> Result<(), String
     }
 }
 
+fn send_job_progress(
+    sender: &Option<tokio::sync::mpsc::UnboundedSender<JobProgressUpdate>>,
+    progress: f64,
+    message: &str,
+) {
+    if let Some(sender) = sender {
+        let _ = sender.send(JobProgressUpdate {
+            progress,
+            message: message.to_string(),
+        });
+    }
+}
+
 fn run_conversion_job(
     execution: McpJobExecution,
     source: PathBuf,
     spec: universal_core::ArchitectureSpec,
     destination: PathBuf,
     cancel_requested: Arc<AtomicBool>,
+    progress: Option<tokio::sync::mpsc::UnboundedSender<JobProgressUpdate>>,
+    completion: Option<tokio::sync::oneshot::Sender<JobCompletion>>,
 ) {
     let McpJobExecution {
         registry,
@@ -2716,7 +2812,9 @@ fn run_conversion_job(
         active_jobs,
         registry: registry.clone(),
         job_id: id.clone(),
+        completion,
     };
+    send_job_progress(&progress, 5.0, "job started");
     let started_at = match unix_time_ms() {
         Ok(time) => time,
         Err(error) => {
@@ -2815,6 +2913,7 @@ fn run_conversion_job(
             job.progress = 30;
         }
     });
+    send_job_progress(&progress, 30.0, "plan created; converting source");
     if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&workspace, &id) {
         complete_mcp_job(
             &registry,
@@ -2831,6 +2930,7 @@ fn run_conversion_job(
 
     let publish_registry = registry.clone();
     let publish_id = id.clone();
+    let publish_progress = progress.clone();
     let conversion = UniversalApplication
         .convert_typescript_dtos_for_spec_cancellable_with_fingerprint(
             &source,
@@ -2846,10 +2946,12 @@ fn run_conversion_job(
                     job.phase = "publishing".to_string();
                     job.progress = 90;
                 });
+                send_job_progress(&publish_progress, 90.0, "publishing staged output");
             },
         );
     match conversion {
         Ok(result) => {
+            send_job_progress(&progress, 100.0, "conversion complete");
             let data = result.data;
             let summary = serde_json::json!({
                 "ok": result.ok,
@@ -3076,10 +3178,82 @@ fn recover_persisted_mcp_jobs(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn find_persisted_job_by_task_id(
+    workspace: &Path,
+    task_id: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let root = workspace_storage_root("jobs-v1", workspace)?;
+    let entries =
+        std::fs::read_dir(&root).map_err(|error| format!("could not read job storage: {error}"))?;
+    for entry in entries.take(MAX_MCP_JOBS * 4) {
+        let entry = entry.map_err(|error| format!("could not read job storage entry: {error}"))?;
+        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = match std::fs::read(entry.path()) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let job: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(job) => job,
+            Err(_) => continue,
+        };
+        if job["task_id"].as_str() == Some(task_id) {
+            return Ok(Some(job));
+        }
+    }
+    Ok(None)
+}
+
+fn spawn_progress_forwarder(
+    peer: rmcp::service::Peer<rmcp::RoleServer>,
+    token: ProgressToken,
+) -> tokio::sync::mpsc::UnboundedSender<JobProgressUpdate> {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<JobProgressUpdate>();
+    tokio::spawn(async move {
+        while let Some(update) = receiver.recv().await {
+            let notification = ProgressNotificationParam::new(token.clone(), update.progress)
+                .with_total(100.0)
+                .with_message(update.message);
+            if peer.notify_progress(notification).await.is_err() {
+                break;
+            }
+        }
+    });
+    sender
+}
+
+fn task_call_tool_result(completion: JobCompletion) -> Result<CallToolResult, TaskExit> {
+    match completion.status.as_str() {
+        "succeeded" => {
+            let summary = completion.result.unwrap_or(serde_json::Value::Null);
+            let text = serde_json::to_string_pretty(&summary).unwrap_or_default();
+            decode_mcp_model::<CallToolResult>(
+                serde_json::json!({
+                    "content":[{"type":"text","text":text}],
+                    "structuredContent":summary,
+                    "isError":false
+                }),
+                "MCP task result",
+            )
+            .map_err(TaskExit::Error)
+        }
+        "cancelled" => Err(TaskExit::Cancelled),
+        _ => Err(TaskExit::Error(ErrorData::internal_error(
+            completion
+                .error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "conversion job failed".to_string()),
+            None,
+        ))),
+    }
+}
+
 #[derive(Clone)]
 struct McpServer {
     allowed_root: PathBuf,
     jobs: McpJobRegistry,
+    tasks: TaskManager,
     active_jobs: Arc<AtomicUsize>,
     allow_new_output: bool,
 }
@@ -3092,6 +3266,7 @@ impl McpServer {
         Self {
             allowed_root,
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
+            tasks: TaskManager::new(),
             active_jobs: Arc::new(AtomicUsize::new(0)),
             allow_new_output,
         }
@@ -3139,7 +3314,92 @@ impl McpServer {
         Ok(destination)
     }
 
+    fn job_value_by_task_id(&self, task_id: &str) -> Option<serde_json::Value> {
+        if let Ok(jobs) = self.jobs.lock() {
+            if let Some(job) = jobs
+                .values()
+                .find(|job| job.task_id.as_deref() == Some(task_id))
+            {
+                return job.status_value().ok();
+            }
+        }
+        find_persisted_job_by_task_id(&self.allowed_root, task_id)
+            .ok()
+            .flatten()
+    }
+
+    fn recovered_task(&self, task_id: &str) -> Option<DetailedTask> {
+        let job = self.job_value_by_task_id(task_id)?;
+        let status = job["status"].as_str().unwrap_or("unknown");
+        let timestamp = rmcp::task_manager::current_timestamp();
+        let mut task = Task::new(
+            task_id.to_string(),
+            TaskStatus::Working,
+            timestamp.clone(),
+            timestamp,
+        );
+        task.status_message = job["phase"].as_str().map(|phase| format!("job {phase}"));
+        let payload = match status {
+            "succeeded" => TaskPayload::Completed {
+                result: serde_json::from_value(job["result"].clone()).unwrap_or_default(),
+            },
+            "failed" | "recovered" => TaskPayload::Failed {
+                error: serde_json::from_value(job["error"].clone()).unwrap_or_default(),
+            },
+            "cancelled" => TaskPayload::Cancelled,
+            _ => TaskPayload::Working,
+        };
+        Some(DetailedTask::new(task, payload))
+    }
+
+    fn cancel_task_job(&self, task_id: &str) -> Result<(), String> {
+        let job = self
+            .job_value_by_task_id(task_id)
+            .ok_or_else(|| "task is unknown or has expired".to_string())?;
+        let job_id = job["job_id"]
+            .as_str()
+            .ok_or_else(|| "task job record has no job ID".to_string())?
+            .to_string();
+        let result = self.cancel_job(&serde_json::json!({"job_id": &job_id}));
+        if result["ok"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        if result["code"].as_str() != Some("job_not_found") {
+            return Err(result["error"]
+                .as_str()
+                .unwrap_or("task could not be cancelled")
+                .to_string());
+        }
+        request_mcp_job_cancellation(&self.allowed_root, &job_id)?;
+        let mut persisted = job;
+        if matches!(
+            persisted["status"].as_str(),
+            Some("succeeded" | "failed" | "cancelled" | "recovered")
+        ) {
+            return Err("task has already reached a terminal state".to_string());
+        }
+        persisted["status"] = serde_json::json!("cancelling");
+        persisted["cancellation_requested"] = serde_json::json!(true);
+        let path =
+            workspace_storage_root("jobs-v1", &self.allowed_root)?.join(format!("{job_id}.json"));
+        let bytes = serde_json::to_vec_pretty(&persisted).map_err(|error| error.to_string())?;
+        write_private_file(&path, &bytes)
+    }
+
     fn start_conversion_job(&self, arguments: &serde_json::Value) -> serde_json::Value {
+        self.start_conversion_job_with(arguments, StartConversionOptions::default())
+    }
+
+    fn start_conversion_job_with(
+        &self,
+        arguments: &serde_json::Value,
+        options: StartConversionOptions,
+    ) -> serde_json::Value {
+        let StartConversionOptions {
+            progress,
+            completion,
+            task_id,
+        } = options;
         if !self.allow_new_output {
             return error_value(
                 "write_disabled",
@@ -3208,6 +3468,7 @@ impl McpServer {
         let cancel_requested = Arc::new(AtomicBool::new(false));
         let job = McpJob {
             id: job_id.clone(),
+            task_id,
             plan_id: None,
             spec_toml: toml.to_string(),
             workspace: self.allowed_root.clone(),
@@ -3290,6 +3551,8 @@ impl McpServer {
                     spec,
                     worker_destination,
                     worker_cancel,
+                    progress,
+                    completion,
                 );
             });
         if let Err(error) = spawn {
@@ -3814,7 +4077,7 @@ impl McpServer {
                 "locked_dependency_sbom": true,
                 "scaffold_targets": ["react-typescript", "python-fastapi"],
                 "semantic_source_conversion": false,
-                "mcp_features": ["bounded-jobs", "job-polling", "safe-boundary-cancellation"],
+                "mcp_features": ["bounded-jobs", "job-polling", "safe-boundary-cancellation", "tasks-extension", "progress-notifications", "elicitation"],
                 "partial_structural_conversion_pairs": [
                     "typescript->python-pydantic",
                     "typescript->rust-struct"
@@ -4617,8 +4880,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_start_conversion",
-            "description":"Start a bounded background job for a supported TypeScript DTO conversion into a new directory under the MCP startup root.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576}},"required":["output","toml"],"additionalProperties":false}
+            "description":"Start a bounded background conversion into a new directory under the MCP startup root. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",
@@ -4925,7 +5188,9 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                 ],
                 "mcp_write_operations": server.allow_new_output,
                 "mcp_jobs": true,
-                "mcp_job_progress_notifications": false,
+                "mcp_tasks": true,
+                "mcp_job_progress_notifications": true,
+                "mcp_elicitation": true,
                 "mcp_external_approval": false
             })
             .to_string(),
@@ -5068,6 +5333,20 @@ fn decode_mcp_model<T: DeserializeOwned>(
         .map_err(|error| ErrorData::internal_error(format!("invalid {description}: {error}"), None))
 }
 
+fn tool_result_response(result: serde_json::Value) -> Result<CallToolResponse, ErrorData> {
+    let text = serde_json::to_string_pretty(&result)
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+    decode_mcp_model::<CallToolResult>(
+        serde_json::json!({
+            "content":[{"type":"text","text":text}],
+            "structuredContent":result,
+            "isError":result["ok"].as_bool() == Some(false)
+        }),
+        "MCP tool result",
+    )
+    .map(Into::into)
+}
+
 fn mcp_resources() -> serde_json::Value {
     serde_json::json!([
         {"uri":"universal://about/version","name":"UNIVERSAL version","mimeType":"application/json","description":"Compiler, schema, and MCP protocol versions."},
@@ -5144,6 +5423,100 @@ impl McpSdkHandler {
             ))
         }
     }
+
+    fn start_conversion_task(
+        &self,
+        arguments: &serde_json::Value,
+        progress_token: Option<ProgressToken>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let server = self.server.clone();
+        let peer = context.peer.clone();
+        let arguments = arguments.clone();
+        let task = self.server.tasks.spawn(
+            TaskOptions::new()
+                .with_ttl_ms(MCP_TASK_TTL_MS)
+                .with_poll_interval_ms(MCP_TASK_POLL_INTERVAL_MS)
+                .with_status_message("conversion queued"),
+            move |task_context: TaskContext| -> TaskFuture {
+                Box::pin(async move {
+                    let progress =
+                        progress_token.map(|token| spawn_progress_forwarder(peer, token));
+                    let (completion_sender, mut completion_receiver) =
+                        tokio::sync::oneshot::channel::<JobCompletion>();
+                    let started = server.start_conversion_job_with(
+                        &arguments,
+                        StartConversionOptions {
+                            progress,
+                            completion: Some(completion_sender),
+                            task_id: Some(task_context.task_id().to_string()),
+                        },
+                    );
+                    if started["ok"].as_bool() != Some(true) {
+                        return Err(TaskExit::Error(ErrorData::internal_error(
+                            started.to_string(),
+                            None,
+                        )));
+                    }
+                    let job_id = started["job_id"].as_str().unwrap_or_default().to_string();
+                    let mut cancellation_requested = false;
+                    loop {
+                        tokio::select! {
+                            completion = &mut completion_receiver => {
+                                let completion = completion.map_err(|_| {
+                                    TaskExit::Error(ErrorData::internal_error(
+                                        "conversion job completion channel closed",
+                                        None,
+                                    ))
+                                })?;
+                                return task_call_tool_result(completion);
+                            }
+                            _ = task_context.cancelled(), if !cancellation_requested => {
+                                cancellation_requested = true;
+                                let _ = server.cancel_job(&serde_json::json!({"job_id": job_id}));
+                            }
+                        }
+                    }
+                })
+            },
+        );
+        Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+    }
+
+    async fn complete_conversion_arguments(
+        &self,
+        context: &RequestContext<RoleServer>,
+        arguments: &mut serde_json::Value,
+    ) -> Result<(), serde_json::Value> {
+        if arguments.get("toml").is_some() {
+            return Ok(());
+        }
+        if !arguments.is_object() {
+            *arguments = serde_json::json!({});
+        }
+        let elicited = context
+            .peer
+            .elicit::<ConversionElicitation>(
+                "UNIVERSAL needs the conversion target and output directory to start this job.",
+            )
+            .await
+            .map_err(|error| error_value("elicitation_failed", &error.to_string()))?;
+        let Some(elicited) = elicited else {
+            return Err(error_value(
+                "elicitation_declined",
+                "conversion parameters were not provided",
+            ));
+        };
+        arguments["toml"] = serde_json::Value::String(
+            elicited
+                .to_spec_toml()
+                .map_err(|message| error_value("invalid_elicitation", &message))?,
+        );
+        if arguments.get("output").is_none() {
+            arguments["output"] = serde_json::Value::String(elicited.output.clone());
+        }
+        Ok(())
+    }
 }
 
 impl ServerHandler for McpSdkHandler {
@@ -5152,6 +5525,7 @@ impl ServerHandler for McpSdkHandler {
             .enable_tools()
             .enable_resources()
             .enable_prompts()
+            .enable_tasks()
             .build();
         if let Some(tools) = capabilities.tools.as_mut() {
             tools.list_changed = Some(false);
@@ -5191,25 +5565,73 @@ impl ServerHandler for McpSdkHandler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         self.ensure_initialized()?;
-        let arguments = request
+        let mut arguments = request
             .arguments
             .map(serde_json::Value::Object)
             .unwrap_or(serde_json::Value::Null);
-        let result = self.server.call_tool(&request.name, &arguments);
-        let text = serde_json::to_string_pretty(&result)
-            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
-        decode_mcp_model::<CallToolResult>(
-            serde_json::json!({
-                "content":[{"type":"text","text":text}],
-                "structuredContent":result,
-                "isError":result["ok"].as_bool() == Some(false)
-            }),
-            "MCP tool result",
-        )
-        .map(Into::into)
+        if request.name == "universal_start_conversion" {
+            if let Err(error) = self
+                .complete_conversion_arguments(&context, &mut arguments)
+                .await
+            {
+                return tool_result_response(error);
+            }
+        }
+        let progress_token = context.meta.get_progress_token();
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|capabilities| capabilities.supports_tasks());
+        if request.name == "universal_start_conversion" && client_supports_tasks {
+            return self.start_conversion_task(&arguments, progress_token, &context);
+        }
+        tool_result_response(self.server.call_tool(&request.name, &arguments))
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        self.ensure_initialized()?;
+        match self.server.tasks.get_task(&request.task_id) {
+            Ok(task) => Ok(GetTaskResult::new(task)),
+            Err(error) => match self.server.recovered_task(&request.task_id) {
+                Some(task) => Ok(GetTaskResult::new(task)),
+                None => Err(ErrorData::invalid_params(
+                    format!("task not found: {error}"),
+                    None,
+                )),
+            },
+        }
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ensure_initialized()?;
+        self.server
+            .tasks
+            .update_task(&request.task_id, request.input_responses)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.ensure_initialized()?;
+        if self.server.tasks.cancel_task(&request.task_id).is_ok() {
+            return Ok(());
+        }
+        self.server
+            .cancel_task_job(&request.task_id)
+            .map_err(|error| ErrorData::invalid_params(error, None))
     }
 
     async fn list_resources(
@@ -5827,6 +6249,7 @@ mod tests {
         let job_id = "job-interrupted".to_string();
         let job = McpJob {
             id: job_id.clone(),
+            task_id: None,
             plan_id: None,
             spec_toml: String::new(),
             workspace: root.clone(),
@@ -5851,6 +6274,7 @@ mod tests {
             &McpServer {
                 allowed_root: root.clone(),
                 jobs: registry.clone(),
+                tasks: TaskManager::new(),
                 active_jobs: active_jobs.clone(),
                 allow_new_output: false,
             },
@@ -5864,6 +6288,7 @@ mod tests {
             active_jobs: active_jobs.clone(),
             registry: registry.clone(),
             job_id: job_id.clone(),
+            completion: None,
         });
 
         let jobs = registry.lock().unwrap();
@@ -5884,6 +6309,7 @@ mod tests {
         let job_id = "mcp-test-1";
         let job = McpJob {
             id: job_id.to_string(),
+            task_id: None,
             plan_id: Some("plan-id".to_string()),
             spec_toml: "private conversion config".to_string(),
             workspace: workspace.clone(),
@@ -5937,6 +6363,7 @@ mod tests {
 
         let live_job = McpJob {
             id: "mcp-live-job".to_string(),
+            task_id: None,
             plan_id: None,
             spec_toml: String::new(),
             workspace: workspace.clone(),
@@ -5984,6 +6411,7 @@ mod tests {
                 "queued-job".to_string(),
                 McpJob {
                     id: "queued-job".to_string(),
+                    task_id: None,
                     plan_id: None,
                     spec_toml: String::new(),
                     workspace: root.clone(),

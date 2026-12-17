@@ -39,13 +39,26 @@ The SDK-backed handler uses the same application services as the CLI. Exact work
 within the repository's existing license allowlist; do not remove or loosen those pins without
 rechecking `cargo-deny`. The SDK provides the initialize exchange and protocol negotiation; a
 small handler-side state guard also enforces that `notifications/initialized` arrives before
-catalog or operation requests are serviced. The implementation does not claim SDK task or
-elicitation support. Stdout is reserved for MCP messages; errors are written to stderr. JSON-RPC
-invalid requests and invalid parameters receive protocol errors; notifications do not produce
-responses. Requested paths are canonicalized and must remain inside the server's startup
-directory. Analysis does not follow symlinks outside the project. The
-`--allow-new-output` option is an explicit local process-level write policy; tools cannot enable
-it themselves.
+catalog or operation requests are serviced. The implementation supports the SEP-2663 tasks
+extension for conversion jobs, progress notifications, and form elicitation. Stdout is reserved
+for MCP messages; errors are written to stderr. JSON-RPC invalid requests and invalid parameters
+receive protocol errors; notifications do not produce responses. Requested paths are
+canonicalized and must remain inside the server's startup directory. Analysis does not follow
+symlinks outside the project. The `--allow-new-output` option is an explicit local process-level
+write policy; tools cannot enable it themselves.
+
+## Tasks, progress, and elicitation
+
+When a client declares the `io.modelcontextprotocol/tasks` extension, `universal_start_conversion`
+returns a SEP-2663 task instead of an immediate summary. `tasks/get` returns live state,
+`tasks/cancel` is cooperative (the job stops at the next safe boundary before publishing), and
+`tasks/update` is handled by the SDK for in-task input requests (UNIVERSAL does not currently
+issue any). Terminal task state is also recoverable after a server restart from the persisted
+workspace-scoped job record. When a client supplies a progress token, the server emits
+`notifications/progress` updates as the job moves through planning, conversion, and publishing.
+If `toml` or `output` is missing from `universal_start_conversion` and the client declares form
+elicitation, the server requests the conversion target and output directory interactively
+instead of failing. Elicitation is never used to approve destructive operations.
 
 Current tools (33):
 
@@ -118,9 +131,9 @@ The MCP restore handler passes the application API's required restore confirmati
 separate approval has been recorded.
 
 This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
-support only the narrow DTO conversion pair and use persisted polling records rather than SDK
-tasks or progress notifications. Approval challenges and approval-gated backup restore use a
-separate interactive local confirmation interface. Official elicitation/tasks, toolchain installation,
-in-place writes, and Git worktree operations remain unavailable. Resources are read-only catalogs
-(toolchain versions are probed locally); prompts are static templates. No shell or replacement tool
-is available.
+support only the narrow DTO conversion pair. SEP-2663 tasks, progress notifications, and form
+elicitation are implemented for conversion jobs; task status is also recoverable after restart
+from persisted job records. Approval challenges and approval-gated backup restore use a separate
+interactive local confirmation interface. Toolchain installation, in-place writes, and Git
+worktree operations remain unavailable. Resources are read-only catalogs (toolchain versions are
+probed locally); prompts are static templates. No shell or replacement tool is available.
