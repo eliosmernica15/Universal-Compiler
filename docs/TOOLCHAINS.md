@@ -9,7 +9,7 @@ The confirmed `validate` execution path is intentionally limited:
 | Generated output | Fixed command | Requirement |
 |---|---|---|
 | Frontend scaffold | `tsc --noEmit -p tsconfig.json` | Local `tsc` on `PATH`. |
-| Python backend scaffold or DTO output | `python -m compileall -q backend` | Local `python` on `PATH`. |
+| Python backend scaffold or DTO output | `python -I -B -c <fixed AST syntax check> backend` | Local `python` on `PATH`; parses generated Python files without executing them or writing bytecode. |
 | Rust DTO output (`backend/models.rs` or `shared/models.rs`) | `rustc --edition=2021 --crate-type=lib --emit=metadata --crate-name=universal_validation --out-dir <temporary-directory> models.rs` | Local `rustc` on `PATH`; each generated Rust DTO target is compiled and compiler output is written to a unique temporary directory and removed. |
 
 Validation requires both `--run` and `--allow-execution`, plus the exact confirmation

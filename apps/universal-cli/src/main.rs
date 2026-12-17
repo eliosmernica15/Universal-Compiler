@@ -21,6 +21,13 @@ const EXIT_TOOLCHAIN_MISSING: i32 = 5;
 const EXIT_VALIDATION_FAILURE: i32 = 6;
 const EXIT_OUTPUT_CONFLICT: i32 = 7;
 const EXIT_INTERNAL_ERROR: i32 = 10;
+const PYTHON_AST_VALIDATION: &str = r#"import ast, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+if root.is_symlink():
+    raise SystemExit('Python validation root must not be a symlink')
+for path in root.rglob('*.py'):
+    if not path.is_symlink():
+        ast.parse(path.read_text(encoding='utf-8'), filename=str(path))"#;
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_MCP_JOBS: usize = 64;
 const MAX_ACTIVE_MCP_JOBS: usize = 2;
@@ -1603,7 +1610,7 @@ fn run_validate(
         }
         if python_backend_present {
             let output = std::process::Command::new("python")
-                .args(["-m", "compileall", "-q", "backend"])
+                .args(["-I", "-B", "-c", PYTHON_AST_VALIDATION, "backend"])
                 .current_dir(path)
                 .output();
             match output {
@@ -1618,7 +1625,7 @@ fn run_validate(
                     );
                     commands.push(serde_json::json!({
                         "name":"python",
-                        "args":["-m","compileall","-q","backend"],
+                        "args":["-I","-B","-c","<fixed-ast-syntax-check>","backend"],
                         "exit_code":output.status.code(),
                         "stdout":String::from_utf8_lossy(&output.stdout).trim(),
                         "stderr":String::from_utf8_lossy(&output.stderr).trim()
@@ -1628,7 +1635,7 @@ fn run_validate(
                     build_status = merge_build_status(&build_status, "toolchain-missing");
                     commands.push(serde_json::json!({
                         "name":"python",
-                        "args":["-m","compileall","-q","backend"],
+                        "args":["-I","-B","-c","<fixed-ast-syntax-check>","backend"],
                         "error":error.to_string()
                     }));
                 }

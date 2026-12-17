@@ -139,3 +139,44 @@ fn validate_reports_missing_rust_toolchain_with_a_distinct_exit_code() {
 
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn python_validation_does_not_create_bytecode_in_generated_output() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        ".universal-validate-python-{}-{nonce}",
+        std::process::id()
+    ));
+    let backend = root.join("backend");
+    std::fs::create_dir_all(&backend).unwrap();
+    std::fs::write(backend.join("models.py"), "class Model:\n    id: str\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "validate",
+            root.to_str().unwrap(),
+            "--run",
+            "--allow-execution",
+            "--confirm",
+            "UNIVERSAL-VALIDATE-CONFIRMED",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    match result["build_status"].as_str() {
+        Some("passed") => assert!(output.status.success()),
+        Some("toolchain-missing") => assert_eq!(output.status.code(), Some(5)),
+        status => panic!("unexpected Python validation status: {status:?}"),
+    }
+    assert!(!backend.join("__pycache__").exists());
+    assert_eq!(
+        result["commands"][0]["args"][0], "-I",
+        "Python validation must isolate the interpreter from project imports"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
