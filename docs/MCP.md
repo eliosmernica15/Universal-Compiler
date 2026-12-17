@@ -104,8 +104,9 @@ The `universal://jobs/{job_id}` resource template exposes status metadata only f
 by the current server process; it does not persist or expose jobs from another workspace.
 
 This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
-currently support only the narrow DTO conversion pair and use polling rather than official-SDK
-tasks or progress notifications. Elicitation, one-time destructive approval, toolchain
-installation, and backup/restore remain unavailable. Resources are read-only catalogs (toolchain
-versions are probed locally); prompts are static templates. No shell or replacement tool is
-available.
+support only the narrow DTO conversion pair and use persisted polling records rather than official-SDK
+tasks or progress notifications. Approval challenges and approval-gated backup restore are
+implemented without agent self-approval. Official elicitation/tasks, toolchain installation,
+in-place writes, and Git worktree operations remain unavailable. Resources are read-only catalogs
+(toolchain versions are probed locally); prompts are static templates. No shell or replacement tool
+is available.

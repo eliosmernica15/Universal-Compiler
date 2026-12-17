@@ -27,6 +27,7 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `restore <backup-path> --destination <path> --allow-destructive --confirm UNIVERSAL-RESTORE-CONFIRMED` | Restore a retained backup. |
 | `doctor [--json]` | Probe local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, and Dart commands; distinguishes detected, missing, and failed probes without installing anything. Flutter version probing is skipped to avoid implicit SDK bootstrap. |
 | `toolchains list` / `toolchains doctor` | Same local toolchain inventory as `doctor`. |
+| `toolchains install <toolchain-id>` | Fail closed; reports that installation is unavailable and never executes an installer. |
 | `mcp --stdio` | Start read-only MCP tools on stdio; new-output conversion is disabled. |
 | `mcp --stdio --allow-new-output` | Explicitly enable bounded, startup-root-confined DTO conversion jobs; replacement, restore, installs, and command execution remain unavailable. |
 | `mcp --doctor [--json]` | Launch an isolated local stdio server and verify protocol negotiation, capability advertisement, and tool/resource/resource-template/prompt discovery. |

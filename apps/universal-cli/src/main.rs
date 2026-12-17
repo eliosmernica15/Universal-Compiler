@@ -60,6 +60,7 @@ enum Commands {
     Doctor(bool),
     ToolchainsList,
     ToolchainsDoctor,
+    ToolchainsInstall(String),
     Mcp {
         stdio: bool,
         doctor: bool,
@@ -114,6 +115,7 @@ fn print_help() {
            restore <backup-path> --destination <path> --allow-destructive --confirm <text>\n\
            doctor [--json]\n\
            toolchains list | toolchains doctor\n\
+           toolchains install <toolchain-id>  Fail closed; installation requires a separate approved implementation\n\
            mcp --stdio\n\
            mcp --stdio --allow-new-output  Enable explicitly requested safe new-directory conversion jobs\n\
            mcp --doctor [--json]\n\
@@ -297,6 +299,9 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         "doctor" if positionals.is_empty() => Commands::Doctor(json),
         "toolchains" if positionals.as_slice() == ["list"] => Commands::ToolchainsList,
         "toolchains" if positionals.as_slice() == ["doctor"] => Commands::ToolchainsDoctor,
+        "toolchains" if positionals.len() == 2 && positionals[0] == "install" => {
+            Commands::ToolchainsInstall(positionals[1].clone())
+        }
         "mcp" if positionals.is_empty() => Commands::Mcp {
             stdio,
             doctor: mcp_doctor,
@@ -359,6 +364,7 @@ fn command_name_requires_json_only(command: &Commands) -> bool {
             | Commands::Doctor(..)
             | Commands::ToolchainsList
             | Commands::ToolchainsDoctor
+            | Commands::ToolchainsInstall(..)
             | Commands::JobsList(..)
             | Commands::JobsStatus(..)
             | Commands::JobsCancel(..)
@@ -1107,6 +1113,12 @@ async fn run() -> Result<(), (i32, String)> {
         }
         Some(Commands::Doctor(json)) => run_doctor(json),
         Some(Commands::ToolchainsList | Commands::ToolchainsDoctor) => run_doctor(false),
+        Some(Commands::ToolchainsInstall(toolchain_id)) => Err((
+            EXIT_UNSUPPORTED,
+            format!(
+                "toolchain installation is not implemented for {toolchain_id}; no installer was run"
+            ),
+        )),
         Some(Commands::Mcp {
             stdio,
             doctor,

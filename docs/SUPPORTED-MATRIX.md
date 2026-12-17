@@ -17,7 +17,7 @@
 | Operation reports/provenance | Implemented for scaffold and DTO operations | Manifest, diagnostics, provenance, and Markdown report are emitted; arbitrary source semantic provenance remains unavailable. |
 | Locked dependency SBOM | Implemented | `universal sbom` emits CycloneDX 1.5 inventory for the locked workspace dependency graph with registry package checksums; it can include target-specific crates and is not a per-platform binary SBOM. License acceptability is verified separately by `cargo-deny`. |
 | Plugin manifest registry | Partial | Lists scaffold generators and both bounded DTO backends; dynamic plugin loading remains unavailable. |
-| MCP | Partial | Read-only analysis/spec/plan/inspection/bounded-report/recovery-list tools plus static catalogs and prompts; opt-in, new-directory DTO jobs are available, but persistent jobs, elicitation, and destructive write approval are not. |
+| MCP | Partial | Read-only analysis/spec/plan/inspection/bounded-report tools, static catalogs/prompts, persistent bounded job records, retry/cancel, approval challenges, and approval-gated backup restore are implemented. Official SDK elicitation/tasks, external-client acceptance, toolchain installation, and destructive in-place/Git worktree operations remain unavailable. |
 
 “Generated” means files were emitted and published to a new directory. It does not mean built,
 tested, or validated.
