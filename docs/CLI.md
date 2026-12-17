@@ -12,7 +12,10 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `languages` | List recognizable file extensions and explicitly report that no semantic frontend is implemented. |
 | `targets` | List current scaffold targets and the two partial TypeScript DTO target pairs. |
 | `frameworks` | List only current scaffold framework combinations. |
-| `plugins` / `plugins info <plugin-id>` | List built-in plugin manifests or retrieve one registered plugin record. |
+| `plugins` / `plugins info <plugin-id>` | List built-in plugin manifests plus installed dynamic plugins, or retrieve one plugin record. |
+| `plugins install <bundle> [--allow-destructive --confirm …]` | Validate and atomically install a process-isolated plugin bundle; replacement requires `UNIVERSAL-PLUGIN-REPLACE-CONFIRMED`. |
+| `plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED` | Remove an installed dynamic plugin. |
+| `plugins conformance <plugin-id>` | Run an installed plugin's declared conformance suite in its isolated subprocess. |
 | `compare <path-a> <path-b> [--json]` | Compare manifest, language, framework, dependency, and file-level changes; reports exact counts and at most 100 sample paths per change category, excluding ignored build outputs. |
 | `compatibility <source> <target>` | Reports the four partial TypeScript pairs (Pydantic DTO, Rust DTO, Python dataclasses module, Rust module) and marks other pairs unsupported. |
 | `spec validate <file> [--json]` | Validate schema version 1 TOML and supported fields. |

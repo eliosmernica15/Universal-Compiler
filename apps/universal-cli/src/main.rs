@@ -62,6 +62,9 @@ enum Commands {
     Frameworks,
     Plugins,
     PluginInfo(String),
+    PluginInstall(PathBuf, bool, Option<String>),
+    PluginRemove(String, bool, Option<String>),
+    PluginConformance(String),
     Compare(PathBuf, PathBuf, bool),
     Compatibility(String, String),
     SpecValidate(PathBuf, bool),
@@ -117,6 +120,9 @@ fn print_help() {
            parse [path] [--json]          Syntax-only TypeScript/TSX parse report\n\
            languages | targets | frameworks\n\
            plugins [info <plugin-id>]\n\
+           plugins install <bundle-path> [--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED]\n\
+           plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED\n\
+           plugins conformance <plugin-id>\n\
            compare <path-a> <path-b> [--json]\n\
            compatibility <source> <target>\n\
            spec validate <file> [--json]\n\
@@ -255,6 +261,23 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         "plugins" if positionals.is_empty() => Commands::Plugins,
         "plugins" if positionals.len() == 2 && positionals[0] == "info" => {
             Commands::PluginInfo(positionals[1].clone())
+        }
+        "plugins" if positionals.len() == 2 && positionals[0] == "install" => {
+            Commands::PluginInstall(
+                PathBuf::from(&positionals[1]),
+                allow_destructive,
+                confirmation.clone(),
+            )
+        }
+        "plugins" if positionals.len() == 2 && positionals[0] == "remove" => {
+            Commands::PluginRemove(
+                positionals[1].clone(),
+                allow_destructive,
+                confirmation.clone(),
+            )
+        }
+        "plugins" if positionals.len() == 2 && positionals[0] == "conformance" => {
+            Commands::PluginConformance(positionals[1].clone())
         }
         "compare" if positionals.len() == 2 => Commands::Compare(
             PathBuf::from(&positionals[0]),
@@ -778,19 +801,151 @@ async fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         Some(Commands::Plugins) => {
+            let dynamic =
+                dynamic_plugins_value().map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
             print_json(&serde_json::json!({
                 "ok": true,
                 "status": "listed",
                 "schema_version": 1,
-                "plugins": app.list_plugins()
+                "plugins": app.list_plugins(),
+                "dynamic_plugins": dynamic
             }));
             Ok(())
         }
-        Some(Commands::PluginInfo(plugin_id)) => {
-            let plugins = app.list_plugins();
+        Some(Commands::PluginInstall(bundle, allowed, confirmation)) => {
+            let store = plugin_store().map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+            let replace = if allowed {
+                if confirmation.as_deref() != Some("UNIVERSAL-PLUGIN-REPLACE-CONFIRMED") {
+                    return Err((
+                        EXIT_INVALID_ARGUMENT,
+                        "--confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED is required with --allow-destructive"
+                            .to_string(),
+                    ));
+                }
+                true
+            } else {
+                if confirmation.is_some() {
+                    return Err((
+                        EXIT_INVALID_ARGUMENT,
+                        "--confirm requires --allow-destructive for plugin installation"
+                            .to_string(),
+                    ));
+                }
+                false
+            };
+            let installed = store
+                .install(&bundle, replace)
+                .map_err(|error| match error {
+                    universal_plugin_runtime::PluginRuntimeError::AlreadyInstalled(_) => {
+                        (EXIT_OUTPUT_CONFLICT, error.to_string())
+                    }
+                    universal_plugin_runtime::PluginRuntimeError::Unsupported(_) => {
+                        (EXIT_UNSUPPORTED, error.to_string())
+                    }
+                    _ => (EXIT_FAILED_PREFLIGHT, error.to_string()),
+                })?;
+            print_json(&serde_json::json!({
+                "ok": true,
+                "status": "installed",
+                "schema_version": 1,
+                "plugin": installed.manifest,
+                "directory": installed.directory
+            }));
+            Ok(())
+        }
+        Some(Commands::PluginRemove(plugin_id, allowed, confirmation)) => {
+            if !allowed {
+                return Err((
+                    EXIT_INVALID_ARGUMENT,
+                    "--allow-destructive is required to remove an installed plugin".to_string(),
+                ));
+            }
+            if confirmation.as_deref() != Some("UNIVERSAL-PLUGIN-REMOVE-CONFIRMED") {
+                return Err((
+                    EXIT_INVALID_ARGUMENT,
+                    "--confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED is required".to_string(),
+                ));
+            }
+            let store = plugin_store().map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+            store.remove(&plugin_id).map_err(|error| match error {
+                universal_plugin_runtime::PluginRuntimeError::NotFound(_) => {
+                    (EXIT_UNSUPPORTED, error.to_string())
+                }
+                _ => (EXIT_FAILED_PREFLIGHT, error.to_string()),
+            })?;
+            print_json(&serde_json::json!({
+                "ok": true,
+                "status": "removed",
+                "schema_version": 1,
+                "plugin_id": plugin_id
+            }));
+            Ok(())
+        }
+        Some(Commands::PluginConformance(plugin_id)) => {
+            let store = plugin_store().map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+            let plugins = store
+                .discover()
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
             let plugin = plugins
                 .into_iter()
+                .find(|plugin| plugin.manifest.id == plugin_id)
+                .ok_or((
+                    EXIT_UNSUPPORTED,
+                    format!("plugin `{plugin_id}` is not installed"),
+                ))?;
+            let mut process = universal_plugin_runtime::PluginProcess::spawn(
+                &plugin.entrypoint(),
+                universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
+            )
+            .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            let report = process
+                .request("conformance.run", None)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            process
+                .shutdown()
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            let failed = report["cases"]
+                .as_array()
+                .map(|cases| {
+                    cases
+                        .iter()
+                        .any(|case| case["passed"].as_bool() != Some(true))
+                })
+                .unwrap_or(true);
+            print_json(&serde_json::json!({
+                "ok": !failed,
+                "status": if failed { "conformance-failed" } else { "conformance-passed" },
+                "schema_version": 1,
+                "plugin_id": plugin_id,
+                "report": report
+            }));
+            if failed {
+                return Err((
+                    EXIT_VALIDATION_FAILURE,
+                    "plugin conformance suite reported failures".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Some(Commands::PluginInfo(plugin_id)) => {
+            if let Some(plugin) = app
+                .list_plugins()
+                .into_iter()
                 .find(|plugin| plugin.id == plugin_id)
+            {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "status": "retrieved",
+                    "schema_version": 1,
+                    "plugin": plugin
+                }));
+                return Ok(());
+            }
+            let dynamic =
+                dynamic_plugins_value().map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+            let plugin = dynamic
+                .into_iter()
+                .find(|plugin| plugin["id"].as_str() == Some(plugin_id.as_str()))
                 .ok_or((
                     EXIT_UNSUPPORTED,
                     format!("plugin `{plugin_id}` is not registered"),
@@ -4188,28 +4343,48 @@ impl McpServer {
                     {"source":"typescript-modules","target":"rust-module","status":"partial"}
                 ]
             }),
-            "universal_list_plugins" => serde_json::json!({
-                "ok": true,
-                "status": "listed",
-                "schema_version": 1,
-                "plugins": UniversalApplication.list_plugins()
-            }),
+            "universal_list_plugins" => match dynamic_plugins_value() {
+                Ok(dynamic) => serde_json::json!({
+                    "ok": true,
+                    "status": "listed",
+                    "schema_version": 1,
+                    "plugins": UniversalApplication.list_plugins(),
+                    "dynamic_plugins": dynamic
+                }),
+                Err(error) => error_value("plugin_discovery_failed", &error),
+            },
             "universal_get_plugin_info" => {
                 let plugin_id = arguments.get("plugin_id").and_then(|value| value.as_str());
                 match plugin_id {
-                    Some(plugin_id) => match UniversalApplication
-                        .list_plugins()
-                        .into_iter()
-                        .find(|plugin| plugin.id == plugin_id)
-                    {
-                        Some(plugin) => serde_json::json!({
-                            "ok": true,
-                            "status": "retrieved",
-                            "schema_version": 1,
-                            "plugin": plugin
-                        }),
-                        None => error_value("plugin_not_found", "plugin is not registered"),
-                    },
+                    Some(plugin_id) => {
+                        if let Some(plugin) = UniversalApplication
+                            .list_plugins()
+                            .into_iter()
+                            .find(|plugin| plugin.id == plugin_id)
+                        {
+                            return serde_json::json!({
+                                "ok": true,
+                                "status": "retrieved",
+                                "schema_version": 1,
+                                "plugin": plugin
+                            });
+                        }
+                        match dynamic_plugins_value() {
+                            Ok(dynamic) => match dynamic
+                                .into_iter()
+                                .find(|plugin| plugin["id"].as_str() == Some(plugin_id))
+                            {
+                                Some(plugin) => serde_json::json!({
+                                    "ok": true,
+                                    "status": "retrieved",
+                                    "schema_version": 1,
+                                    "plugin": plugin
+                                }),
+                                None => error_value("plugin_not_found", "plugin is not registered"),
+                            },
+                            Err(error) => error_value("plugin_discovery_failed", &error),
+                        }
+                    }
                     None => error_value("invalid_arguments", "plugin_id is required as a string"),
                 }
             }
@@ -4502,6 +4677,10 @@ fn workspace_storage_root(namespace: &str, workspace: &Path) -> Result<PathBuf, 
         identity = identity.to_lowercase();
     }
     let workspace_id = sha256_hex(identity.as_bytes());
+    create_private_state_directory(&user_state_root(namespace)?.join(workspace_id))
+}
+
+fn user_state_root(namespace: &str) -> Result<PathBuf, String> {
     let state_base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -4527,20 +4706,47 @@ fn workspace_storage_root(namespace: &str, workspace: &Path) -> Result<PathBuf, 
     if !state_base.is_absolute() {
         return Err("the current user's state directory must be an absolute path".to_string());
     }
-    let root = state_base
-        .join("universal")
-        .join(namespace)
-        .join(workspace_id);
-    std::fs::create_dir_all(&root)
+    create_private_state_directory(&state_base.join("universal").join(namespace))
+}
+
+fn create_private_state_directory(root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root)
         .map_err(|error| format!("could not create workspace state directory: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| format!("could not restrict workspace state permissions: {error}"))?;
     }
     root.canonicalize()
         .map_err(|error| format!("could not resolve workspace state directory: {error}"))
+}
+
+fn plugin_store() -> Result<universal_plugin_runtime::PluginStore, String> {
+    universal_plugin_runtime::PluginStore::open(user_state_root("plugins-v1")?)
+        .map_err(|error| error.to_string())
+}
+
+fn dynamic_plugins_value() -> Result<Vec<serde_json::Value>, String> {
+    let plugins = plugin_store()?
+        .discover()
+        .map_err(|error| error.to_string())?;
+    Ok(plugins
+        .into_iter()
+        .map(|plugin| {
+            serde_json::json!({
+                "id": plugin.manifest.id,
+                "kind": plugin.manifest.kind,
+                "version": plugin.manifest.version,
+                "source": plugin.manifest.source,
+                "target": plugin.manifest.target,
+                "license": plugin.manifest.license,
+                "status": "installed-dynamic",
+                "conformance_status": "run `universal plugins conformance <id>`",
+                "directory": plugin.directory
+            })
+        })
+        .collect())
 }
 
 fn valid_persisted_job_id(job_id: &str) -> bool {
@@ -5347,7 +5553,8 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
             "application/json",
             serde_json::json!({
                 "schema_version": 1,
-                "plugins": UniversalApplication.list_plugins()
+                "plugins": UniversalApplication.list_plugins(),
+                "dynamic_plugins": dynamic_plugins_value().unwrap_or_default()
             })
             .to_string(),
         )),

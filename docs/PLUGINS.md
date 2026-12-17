@@ -10,11 +10,26 @@ manifest identifies API version, source/target, capabilities, license, trust, de
 toolchain requirements, and conformance suite. An integration test implements a frontend and
 backend using only that public crate API.
 
-The API is pre-1.0 and may change. There is no dynamic native-library loading, WASM runtime, or
-plugin installation. External plugin code would execute with the permissions of the UNIVERSAL
-process, so runtime loading remains unavailable rather than implied safe.
-Build and formatter traits return command plans as data only; the API does not execute them.
-Any future executor must apply an explicit executable allowlist and approval policy.
+The API is pre-1.0 and may change. The compile-time API remains the in-process extension surface; dynamic plugins are handled by the separate process-isolated runtime below.
+
+## Dynamic plugins
+
+`universal-plugin-runtime` implements process-isolated dynamic plugins. A plugin is a directory bundle containing `plugin.json` and an executable entrypoint. The host never links plugin code into the UNIVERSAL process: it spawns the entrypoint as a child process, speaks a bounded newline-delimited JSON protocol (1 MiB messages, 30 s default request timeout), clears the inherited environment except a minimal platform set, runs the child in an empty sandbox directory, validates every manifest and output path, and terminates the child on timeout or protocol violation. This is process isolation, not an OS-level security sandbox: an installed executable runs with the permissions of the user who launched UNIVERSAL, so installation is explicit and manifests declare `third_party` trust.
+
+Supported plugin kinds are language/framework frontends, target backends, dependency mappers, build providers, and formatter providers. Manifests may request only `filesystem = "none"` and no network or process permissions; anything else is rejected. Bundles are capped at 64 MiB and 4096 files, may not contain symlinks, and are installed atomically into the user-scoped plugin store (`universal/plugins-v1` under the platform state directory).
+
+```text
+universal plugins                                  # built-in records + installed dynamic plugins
+universal plugins info <plugin-id>
+universal plugins install <bundle-path> [--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED]
+universal plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED
+universal plugins conformance <plugin-id>
+```
+
+Replacing an installed plugin and removing one require the same explicit destructive flags and typed confirmations as other destructive operations. The MCP server exposes plugin listing and metadata only; it has no install, remove, or conformance execution tool. The universal-plugin-conformance crate remains the fixture runner for in-process plugin authors.
+
+Use `universal plugins` to inspect the built-in records and [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md)
+to see which operations are actually implemented.
 
 The bounded TypeScript exported-interface parser implements the language-frontend trait for
 in-memory project snapshots. React/TypeScript and Python/FastAPI scaffold generators and the
@@ -25,10 +40,9 @@ syntax rejection, and generated scaffold output. The `universal-plugin-conforman
 reusable frontend and backend fixture runners that validate manifests, expected IR/error classes,
 exact generated outputs, dependency-resolution results, framework detection evidence, and build or
 formatter command plans. Provider command plans are validated as data and are never executed by
-the conformance runner. Empty fixture suites are rejected. Plugin authors can include it as a
-development dependency; runtime loading remains unavailable. Any future runtime loading must
-define version compatibility, capabilities, trust, toolchain requirements, and conformance before
-it is considered. WASM support would require a separately reviewed capability and permission model.
+the conformance runner; any future executor must apply an explicit executable allowlist and
+approval policy. Empty fixture suites are rejected. Plugin authors can include it as a
+development dependency.
 
 Use `universal plugins` to inspect the built-in records and [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md)
 to see which operations are actually implemented.

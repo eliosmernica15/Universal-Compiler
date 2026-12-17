@@ -905,6 +905,7 @@ dependencies = [
  "universal-application",
  "universal-config",
  "universal-core",
+ "universal-plugin-runtime",
  "universal-project",
 ]
 
@@ -938,6 +939,17 @@ dependencies = [
 name = "universal-plugin-conformance"
 version = "0.1.0"
 dependencies = [
+ "universal-plugin-api",
+]
+
+[[package]]
+name = "universal-plugin-runtime"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
  "universal-plugin-api",
 ]
 
