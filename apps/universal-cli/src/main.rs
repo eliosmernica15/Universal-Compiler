@@ -1628,17 +1628,31 @@ fn run_convert(
     let destination = output.unwrap_or_else(|| default_scaffold_output(&base));
     if spec.mode == "convert" {
         if universal_application::is_module_spec(&spec) {
-            let result = app
-                .convert_typescript_module_for_spec(&base, &spec, &destination)
-                .map_err(|error| match error {
-                    universal_application::ApplicationError::UnsafeOutput(_) => {
-                        (EXIT_OUTPUT_CONFLICT, error.to_string())
-                    }
-                    universal_application::ApplicationError::Unsupported(_) => {
-                        (EXIT_UNSUPPORTED, error.to_string())
-                    }
-                    _ => (EXIT_INTERNAL_ERROR, error.to_string()),
-                })?;
+            let map_error = |error: universal_application::ApplicationError| match error {
+                universal_application::ApplicationError::UnsafeOutput(_) => {
+                    (EXIT_OUTPUT_CONFLICT, error.to_string())
+                }
+                universal_application::ApplicationError::Unsupported(_) => {
+                    (EXIT_UNSUPPORTED, error.to_string())
+                }
+                _ => (EXIT_INTERNAL_ERROR, error.to_string()),
+            };
+            let result = match external_module_plugin_id(&spec) {
+                Some(plugin_id) => {
+                    let backend = dynamic_backend(&plugin_id)
+                        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+                    app.convert_typescript_module_for_spec_with_backend(
+                        &base,
+                        &spec,
+                        &destination,
+                        &backend,
+                    )
+                    .map_err(map_error)?
+                }
+                None => app
+                    .convert_typescript_module_for_spec(&base, &spec, &destination)
+                    .map_err(map_error)?,
+            };
             if json {
                 print_json(&result);
             } else {
@@ -3915,6 +3929,122 @@ struct McpServer {
     tasks: TaskManager,
     active_jobs: Arc<AtomicUsize>,
     allow_new_output: bool,
+    authorized_output_roots: Option<Vec<PathBuf>>,
+    authorization_source: &'static str,
+    authorization_error: Option<String>,
+}
+
+const AUTHORIZATION_CONFIG: &str = ".universal/authorization.toml";
+const MAX_AUTHORIZATION_BYTES: u64 = 64 * 1024;
+
+/// Workspace-scoped authorization for unattended MCP automation.
+///
+/// The file is an explicit operator opt-in. It can grant new-output
+/// conversion and restrict it to named output roots; it can never grant
+/// destructive replacement, restore, toolchain installation, or command
+/// execution, and the MCP client cannot approve its own destructive actions.
+fn load_workspace_authorization(root: &Path) -> Result<Option<(bool, Vec<PathBuf>)>, String> {
+    let path = root.join(AUTHORIZATION_CONFIG);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("workspace authorization is unavailable: {error}"))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err("workspace authorization must be a regular file".to_string());
+    }
+    if metadata.len() > MAX_AUTHORIZATION_BYTES {
+        return Err(format!(
+            "workspace authorization exceeds the {MAX_AUTHORIZATION_BYTES}-byte limit"
+        ));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("workspace authorization is unreadable: {error}"))?;
+    let value: toml::Value = toml::from_str(&text)
+        .map_err(|error| format!("workspace authorization is invalid TOML: {error}"))?;
+    let table = value
+        .as_table()
+        .ok_or_else(|| "workspace authorization must be a TOML table".to_string())?;
+    if let Some(key) = table
+        .keys()
+        .find(|key| !matches!(key.as_str(), "schema_version" | "capabilities" | "output"))
+    {
+        return Err(format!("unknown authorization field `{key}`"));
+    }
+    if table
+        .get("schema_version")
+        .and_then(toml::Value::as_integer)
+        != Some(1)
+    {
+        return Err("authorization schema_version must be 1".to_string());
+    }
+    let capabilities = table
+        .get("capabilities")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "authorization capabilities table is required".to_string())?;
+    if let Some(key) = capabilities
+        .keys()
+        .find(|key| key.as_str() != "new_output_conversion")
+    {
+        return Err(format!("unknown authorization capability `{key}`"));
+    }
+    let convert = capabilities
+        .get("new_output_conversion")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| "capabilities.new_output_conversion must be a boolean".to_string())
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let output = table
+        .get("output")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| "authorization output table is required".to_string())?;
+    if let Some(key) = output.keys().find(|key| key.as_str() != "allowed_roots") {
+        return Err(format!("unknown authorization output field `{key}`"));
+    }
+    let roots = output
+        .get("allowed_roots")
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .ok_or_else(|| "allowed_roots entries must be strings".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if convert && roots.is_empty() {
+        return Err("new_output_conversion requires at least one allowed output root".to_string());
+    }
+    let mut authorized = Vec::new();
+    for relative in roots {
+        let relative_path = Path::new(&relative);
+        if relative_path.is_absolute()
+            || relative_path
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(format!(
+                "authorized output root must be a plain relative path: {relative}"
+            ));
+        }
+        let candidate = root.join(relative_path);
+        let canonical = candidate.canonicalize().map_err(|error| {
+            format!("authorized output root `{relative}` is unavailable: {error}")
+        })?;
+        if !canonical.starts_with(root) || !canonical.is_dir() {
+            return Err(format!(
+                "authorized output root `{relative}` must be an existing directory inside the workspace"
+            ));
+        }
+        authorized.push(canonical);
+    }
+    Ok(Some((convert, authorized)))
 }
 
 impl McpServer {
@@ -3922,12 +4052,40 @@ impl McpServer {
         if let Err(error) = recover_persisted_mcp_jobs(&allowed_root) {
             eprintln!("MCP job recovery failed: {error}");
         }
+        let authorization = load_workspace_authorization(&allowed_root);
+        let (mut authorized_output_roots, mut authorization_source, mut authorization_error) =
+            (None, "none", None);
+        let mut config_convert = false;
+        match authorization {
+            Ok(Some((convert, roots))) => {
+                config_convert = convert;
+                authorized_output_roots = Some(roots);
+                authorization_source = "workspace-config";
+            }
+            Ok(None) => {
+                if allow_new_output {
+                    authorization_source = "process-flag";
+                }
+            }
+            Err(error) => {
+                authorization_error = Some(error);
+                authorization_source = "invalid-workspace-config";
+            }
+        }
+        if allow_new_output && authorization_source == "none" {
+            authorization_source = "process-flag";
+        }
+        let allow_new_output =
+            authorization_error.is_none() && (allow_new_output || config_convert);
         Self {
             allowed_root,
             jobs: Arc::new(Mutex::new(BTreeMap::new())),
             tasks: TaskManager::new(),
             active_jobs: Arc::new(AtomicUsize::new(0)),
             allow_new_output,
+            authorized_output_roots,
+            authorization_source,
+            authorization_error,
         }
     }
 
@@ -3969,6 +4127,13 @@ impl McpServer {
         let destination = parent.join(name);
         if destination.exists() {
             return Err("output destination already exists".to_string());
+        }
+        if let Some(roots) = &self.authorized_output_roots {
+            if !roots.iter().any(|root| destination.starts_with(root)) {
+                return Err(
+                    "output path is outside the workspace-authorized output roots".to_string(),
+                );
+            }
         }
         Ok(destination)
     }
@@ -4744,7 +4909,10 @@ impl McpServer {
                     "typescript->python-dataclasses",
                     "typescript->rust-module"
                 ],
-                "mcp_write_operations": self.allow_new_output
+                "mcp_write_operations": self.allow_new_output,
+                "mcp_authorization_source": self.authorization_source,
+                "mcp_authorized_output_roots": self.authorized_output_roots,
+                "mcp_authorization_error": self.authorization_error
             }),
             "universal_list_targets" => serde_json::json!({
                 "schema_version": 1,
@@ -5155,6 +5323,86 @@ fn create_private_state_directory(root: &Path) -> Result<PathBuf, String> {
 fn plugin_store() -> Result<universal_plugin_runtime::PluginStore, String> {
     universal_plugin_runtime::PluginStore::open(user_state_root("plugins-v1")?)
         .map_err(|error| error.to_string())
+}
+
+/// Adapter that lets an installed process-isolated plugin act as a conversion
+/// backend. The plugin runs as a subprocess; no plugin code enters this process.
+struct PluginBackend {
+    plugin_id: String,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+}
+
+impl universal_application::ExternalBackend for PluginBackend {
+    fn id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn generate(
+        &self,
+        ir: &universal_core::SemanticIr,
+    ) -> Result<Vec<universal_plugin_api::GeneratedFile>, String> {
+        let mut process = self.process.borrow_mut();
+        let params = serde_json::json!({
+            "ir": serde_json::to_value(ir).map_err(|error| error.to_string())?,
+            "target": self.plugin_id
+        });
+        let response = process
+            .request("backend.generate", Some(&params))
+            .map_err(|error| error.to_string())?;
+        let files = response["files"]
+            .as_array()
+            .ok_or_else(|| "plugin response has no files array".to_string())?;
+        files
+            .iter()
+            .map(|file| {
+                Ok(universal_plugin_api::GeneratedFile {
+                    relative_path: file["relative_path"]
+                        .as_str()
+                        .ok_or_else(|| "plugin file has no relative_path".to_string())?
+                        .to_string(),
+                    contents: file["contents"]
+                        .as_str()
+                        .ok_or_else(|| "plugin file has no contents".to_string())?
+                        .to_string(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn external_module_plugin_id(spec: &universal_core::ArchitectureSpec) -> Option<String> {
+    let mut external = universal_application::module_targets(spec)?
+        .into_iter()
+        .filter_map(|(_, target)| match target {
+            universal_application::ModuleTarget::External(id) => Some(id),
+            _ => None,
+        });
+    let first = external.next();
+    if external.next().is_some() {
+        return None;
+    }
+    first
+}
+
+fn dynamic_backend(plugin_id: &str) -> Result<PluginBackend, String> {
+    let store = plugin_store()?;
+    let plugins = store.discover().map_err(|error| error.to_string())?;
+    let plugin = plugins
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == plugin_id)
+        .ok_or_else(|| format!("plugin `{plugin_id}` is not installed"))?;
+    if plugin.manifest.kind != "target_backend" {
+        return Err(format!("plugin `{plugin_id}` is not a target backend"));
+    }
+    let process = universal_plugin_runtime::PluginProcess::spawn(
+        &plugin.entrypoint(),
+        universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(PluginBackend {
+        plugin_id: plugin_id.to_string(),
+        process: std::cell::RefCell::new(process),
+    })
 }
 
 fn dynamic_plugins_value() -> Result<Vec<serde_json::Value>, String> {
@@ -5912,6 +6160,9 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     "typescript-modules->rust-module"
                 ],
                 "mcp_write_operations": server.allow_new_output,
+                "mcp_authorization_source": server.authorization_source,
+                "mcp_authorized_output_roots": server.authorized_output_roots,
+                "mcp_authorization_error": server.authorization_error,
                 "mcp_jobs": true,
                 "mcp_tasks": true,
                 "mcp_job_progress_notifications": true,
@@ -7107,6 +7358,9 @@ mod tests {
                 tasks: TaskManager::new(),
                 active_jobs: active_jobs.clone(),
                 allow_new_output: false,
+                authorized_output_roots: None,
+                authorization_source: "none",
+                authorization_error: None,
             },
             &format!("universal://jobs/{job_id}"),
         )
@@ -7286,6 +7540,58 @@ mod tests {
         assert!(!publish_cancel.load(Ordering::Acquire));
         let job_state = workspace_storage_root("jobs-v1", &root).unwrap();
         std::fs::remove_dir_all(job_state).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_authorization_confines_mcp_writes_to_authorized_roots() {
+        let root = temporary_root();
+        std::fs::create_dir_all(root.join(".universal")).unwrap();
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::write(
+            root.join(".universal/authorization.toml"),
+            "schema_version = 1\n\n[capabilities]\nnew_output_conversion = true\n\n[output]\nallowed_roots = [\"generated\"]\n",
+        )
+        .unwrap();
+
+        let server = McpServer::new(root.clone(), false);
+        assert!(server.allow_new_output);
+        assert_eq!(server.authorization_source, "workspace-config");
+        let allowed = server.resolve_new_output_path("generated/out").unwrap();
+        assert!(allowed.starts_with(root.join("generated")));
+        let denied = server.resolve_new_output_path("elsewhere").unwrap_err();
+        assert!(denied.contains("authorized output roots"), "{denied}");
+
+        // The explicit process flag cannot widen a configured restriction.
+        let widened = McpServer::new(root.clone(), true);
+        assert!(widened.allow_new_output);
+        assert!(widened
+            .resolve_new_output_path("elsewhere")
+            .is_err_and(|error| error.contains("authorized output roots")));
+
+        std::fs::write(
+            root.join(".universal/authorization.toml"),
+            "schema_version = 1\n\n[capabilities]\nnew_output_conversion = true\n\n[output]\nallowed_roots = [\"../escape\"]\n",
+        )
+        .unwrap();
+        let invalid = McpServer::new(root.clone(), false);
+        assert!(!invalid.allow_new_output);
+        assert!(invalid.authorization_error.is_some());
+        assert_eq!(invalid.authorization_source, "invalid-workspace-config");
+
+        std::fs::write(
+            root.join(".universal/authorization.toml"),
+            "schema_version = 1\n\n[capabilities]\nunknown_capability = true\n",
+        )
+        .unwrap();
+        let unknown = McpServer::new(root.clone(), false);
+        assert!(!unknown.allow_new_output);
+        assert!(unknown
+            .authorization_error
+            .as_deref()
+            .is_some_and(|error| error.contains("unknown authorization capability")));
+
+        cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

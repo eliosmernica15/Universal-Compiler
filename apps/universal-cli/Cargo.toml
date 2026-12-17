@@ -16,6 +16,7 @@ universal-project = { path = "../../crates/universal-project" }
 universal-config = { path = "../../crates/universal-config" }
 universal-application = { path = "../../crates/universal-application" }
 universal-plugin-runtime = { path = "../../crates/universal-plugin-runtime" }
+universal-plugin-api = { path = "../../crates/universal-plugin-api" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

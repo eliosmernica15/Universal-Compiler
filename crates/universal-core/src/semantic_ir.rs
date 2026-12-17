@@ -2741,4 +2741,21 @@ mod tests {
         let error = SemanticIr::from_json_value(&wrong_type).unwrap_err();
         assert!(error.contains("must be a non-negative integer"), "{error}");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn arbitrary_json_never_deserializes_lossily(
+            bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048)
+        ) {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Ok(ir) = SemanticIr::from_json_value(&value) {
+                    let reserialized = serde_json::to_value(&ir).unwrap();
+                    proptest::prop_assert_eq!(reserialized, value);
+                }
+            }
+        }
+    }
 }

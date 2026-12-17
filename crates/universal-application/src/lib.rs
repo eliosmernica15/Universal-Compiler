@@ -25,7 +25,9 @@ use universal_project::{
 };
 
 mod module_conversion;
-pub use module_conversion::{is_module_spec, module_targets, ModuleConversionResult, ModuleTarget};
+pub use module_conversion::{
+    is_module_spec, module_targets, ExternalBackend, ModuleConversionResult, ModuleTarget,
+};
 
 mod dependency_mapping;
 pub use dependency_mapping::{map_dependencies, DependencyMapping};
@@ -1604,10 +1606,7 @@ impl UniversalApplication {
             ApplicationError::UnsafeOutput("destination must name a new directory".to_string())
         })?;
         let destination = parent.join(name);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
-            .as_nanos();
+        let nonce = unique_operation_nonce();
         let staging = parent.join(format!(
             ".universal-dto-staging-{}-{nonce}",
             std::process::id()
@@ -2201,10 +2200,7 @@ impl UniversalApplication {
                     .as_deref()
                     .is_none_or(|p| p.eq_ignore_ascii_case("server"))
         });
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
-            .as_nanos();
+        let nonce = unique_operation_nonce();
         let staging = parent.join(format!(".universal-staging-{}-{nonce}", std::process::id()));
         fs::create_dir(&staging)?;
         let result =
@@ -2256,10 +2252,7 @@ impl UniversalApplication {
         let parent = destination.parent().ok_or_else(|| {
             ApplicationError::UnsafeOutput("destination has no parent".to_string())
         })?;
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
-            .as_nanos();
+        let nonce = unique_operation_nonce();
         let candidate = parent.join(format!(
             ".universal-replacement-{}-{nonce}",
             std::process::id()
@@ -2516,10 +2509,7 @@ impl UniversalApplication {
         })?;
         let destination = parent.join(destination_name);
         let removed = if destination.exists() {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
-                .as_nanos();
+            let nonce = unique_operation_nonce();
             Some(parent.join(format!(
                 ".universal-restore-replaced-{}-{nonce}",
                 std::process::id()
@@ -2694,6 +2684,21 @@ impl UniversalApplication {
 fn write_file(path: &Path, content: &str) -> Result<(), ApplicationError> {
     fs::write(path, content)?;
     Ok(())
+}
+
+/// Process-unique nonce for staging and backup directory names.
+///
+/// Wall-clock nanoseconds can repeat for concurrent operations on platforms
+/// with coarse timers, so a process-wide counter disambiguates them.
+fn unique_operation_nonce() -> u128 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    nanos
+        .wrapping_mul(1_000)
+        .wrapping_add(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128)
 }
 
 fn is_ignored_history_directory(name: &str) -> bool {

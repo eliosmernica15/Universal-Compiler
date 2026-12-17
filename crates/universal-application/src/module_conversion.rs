@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 use universal_core::{
     ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind, Envelope,
     Expression, ExpressionKind, LiteralValue, PrimitiveType, SemanticIr, Statement, StatementKind,
@@ -20,12 +19,31 @@ use universal_core::{
 use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
 use universal_project::{extract_typescript_semantic_ir, read_typescript_sources};
 
-use crate::{write_file, ApplicationError, StagingDirectory, UniversalApplication};
+use crate::{
+    unique_operation_nonce, write_file, ApplicationError, StagingDirectory, UniversalApplication,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleTarget {
     PythonDataclasses,
     RustModule,
+    /// A process-isolated plugin backend, identified by its installed plugin ID.
+    External(String),
+}
+
+/// External backend invoked by the conversion pipeline.
+///
+/// Implementations live outside the compiler core (the CLI implements this
+/// with the process-isolated plugin runtime), so no plugin code is linked into
+/// or loaded by the host process.
+pub trait ExternalBackend {
+    fn id(&self) -> &str;
+    fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, String>;
+}
+
+struct ConversionHooks<'a, C, P> {
+    is_cancelled: &'a C,
+    before_publish: &'a P,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
@@ -104,6 +122,15 @@ impl ModuleTarget {
     }
 
     fn from_target(target: &TargetSpec) -> Option<Self> {
+        if let Some(framework) = target.framework.as_deref() {
+            if let Some(plugin_id) = framework.strip_prefix("plugin:") {
+                let valid = !plugin_id.is_empty()
+                    && plugin_id.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    });
+                return valid.then(|| Self::External(plugin_id.to_string()));
+            }
+        }
         if target.language.eq_ignore_ascii_case("python")
             && target
                 .framework
@@ -153,10 +180,11 @@ impl ModuleTarget {
         Some(targets)
     }
 
-    fn target_id(self) -> &'static str {
+    fn target_id(&self) -> &str {
         match self {
             Self::PythonDataclasses => "python-dataclasses",
             Self::RustModule => "rust-module",
+            Self::External(id) => id,
         }
     }
 }
@@ -2156,8 +2184,9 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
 }
 
 fn generate_module_files(
-    target: ModuleTarget,
+    target: &ModuleTarget,
     ir: &SemanticIr,
+    external: Option<&dyn ExternalBackend>,
 ) -> Result<Vec<GeneratedFile>, PluginError> {
     let validation = ir.validate();
     if !validation.is_valid() {
@@ -2168,6 +2197,22 @@ fn generate_module_files(
     match target {
         ModuleTarget::PythonDataclasses => generate_python_project(ir),
         ModuleTarget::RustModule => generate_rust_project(ir),
+        ModuleTarget::External(id) => {
+            let backend = external.ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "plugin backend `{id}` is not available in this process"
+                ))
+            })?;
+            if backend.id() != id {
+                return Err(PluginError::Unsupported(format!(
+                    "requested plugin backend `{id}` but `{}` was provided",
+                    backend.id()
+                )));
+            }
+            let files = backend.generate(ir).map_err(PluginError::Failed)?;
+            validate_generated_files(&files)?;
+            Ok(files)
+        }
     }
 }
 
@@ -2258,8 +2303,31 @@ impl UniversalApplication {
             spec,
             destination,
             None,
-            &is_cancelled,
-            &before_publish,
+            ConversionHooks {
+                is_cancelled: &is_cancelled,
+                before_publish: &before_publish,
+            },
+            None,
+        )
+    }
+
+    pub fn convert_typescript_module_for_spec_with_backend(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        backend: &dyn ExternalBackend,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            spec,
+            destination,
+            None,
+            ConversionHooks {
+                is_cancelled: &|| false,
+                before_publish: &|| {},
+            },
+            Some(backend),
         )
     }
 
@@ -2281,8 +2349,11 @@ impl UniversalApplication {
             spec,
             destination,
             Some(expected_source_fingerprint),
-            &is_cancelled,
-            &before_publish,
+            ConversionHooks {
+                is_cancelled: &is_cancelled,
+                before_publish: &before_publish,
+            },
+            None,
         )
     }
 
@@ -2292,13 +2363,14 @@ impl UniversalApplication {
         spec: &ArchitectureSpec,
         destination: &Path,
         expected_source_fingerprint: Option<&str>,
-        is_cancelled: &C,
-        before_publish: &P,
+        hooks: ConversionHooks<'_, C, P>,
+        external: Option<&dyn ExternalBackend>,
     ) -> Result<Envelope<ModuleConversionResult>, ApplicationError>
     where
         C: Fn() -> bool,
         P: Fn(),
     {
+        let (is_cancelled, before_publish) = (hooks.is_cancelled, hooks.before_publish);
         self.validate_module_spec(spec)?;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
@@ -2367,10 +2439,7 @@ impl UniversalApplication {
                 destination.display()
             )));
         }
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
-            .as_nanos();
+        let nonce = unique_operation_nonce();
         let staging = parent.join(format!(
             ".universal-module-staging-{}-{nonce}",
             std::process::id()
@@ -2382,30 +2451,51 @@ impl UniversalApplication {
         let mut report_targets = Vec::new();
         // Independent target backends run on separate threads; the results are
         // written in the declared target order so output stays deterministic.
-        let generated = std::thread::scope(|scope| {
-            let handles = targets
+        // External backends are not required to be Send/Sync, so a run that
+        // selects one generates sequentially; built-in targets stay parallel.
+        let has_external = targets
+            .iter()
+            .any(|(_, target)| matches!(target, ModuleTarget::External(_)));
+        let generated = if has_external {
+            targets
                 .iter()
                 .map(|(role, target)| {
-                    let role = role.clone();
-                    let target = *target;
-                    let ir = &ir;
-                    scope.spawn(move || (role, target, generate_module_files(target, ir)))
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| match handle.join() {
-                    Ok(result) => result,
-                    Err(_) => (
-                        String::new(),
-                        ModuleTarget::RustModule,
-                        Err(PluginError::Failed(
-                            "module generation thread panicked".to_string(),
-                        )),
-                    ),
+                    (
+                        role.clone(),
+                        target.clone(),
+                        generate_module_files(target, &ir, external),
+                    )
                 })
                 .collect::<Vec<_>>()
-        });
+        } else {
+            std::thread::scope(|scope| {
+                let handles = targets
+                    .iter()
+                    .map(|(role, target)| {
+                        let role = role.clone();
+                        let target = target.clone();
+                        let ir = &ir;
+                        scope.spawn(move || {
+                            let result = generate_module_files(&target, ir, None);
+                            (role, target, result)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => (
+                            String::new(),
+                            ModuleTarget::RustModule,
+                            Err(PluginError::Failed(
+                                "module generation thread panicked".to_string(),
+                            )),
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
         for (role, target, generated) in generated {
             let role = &role;
             let target = &target;
@@ -2460,9 +2550,10 @@ impl UniversalApplication {
             .map(|(_, target)| target.target_id())
             .collect::<Vec<_>>();
         let operation_id = if targets.len() == 1 {
-            match targets[0].1 {
+            match &targets[0].1 {
                 ModuleTarget::PythonDataclasses => "typescript-to-python-module",
                 ModuleTarget::RustModule => "typescript-to-rust-module",
+                ModuleTarget::External(_) => "typescript-to-plugin-module",
             }
         } else {
             "typescript-to-multi-target-module"
@@ -2577,6 +2668,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> PathBuf {
         let nonce = SystemTime::now()
@@ -3051,6 +3143,106 @@ export function classify(value: number): string {
             "generated Rust project did not compile: {}",
             String::from_utf8_lossy(&compile.stderr)
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct FixtureBackend {
+        files: Vec<GeneratedFile>,
+    }
+
+    impl ExternalBackend for FixtureBackend {
+        fn id(&self) -> &str {
+            "fixture-plugin"
+        }
+
+        fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, String> {
+            if ir.modules.is_empty() {
+                return Err("no modules were provided".to_string());
+            }
+            Ok(self.files.clone())
+        }
+    }
+
+    fn plugin_spec() -> ArchitectureSpec {
+        ArchitectureSpec {
+            schema_version: 1,
+            project_name: "plugin-app".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "python".to_string(),
+                    framework: Some("plugin:fixture-plugin".to_string()),
+                    platform: None,
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        }
+    }
+
+    #[test]
+    fn external_plugin_backend_participates_in_conversion() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface PluginModel { id: string; }\n",
+        )
+        .unwrap();
+        let output = root.join("generated");
+        let backend = FixtureBackend {
+            files: vec![GeneratedFile {
+                relative_path: "backend/plugin.txt".to_string(),
+                contents: "from plugin\n".to_string(),
+            }],
+        };
+
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec_with_backend(
+                &source,
+                &plugin_spec(),
+                &output,
+                &backend,
+            )
+            .unwrap();
+
+        assert_eq!(result.data.target, "fixture-plugin");
+        assert_eq!(
+            fs::read_to_string(output.join("backend/plugin.txt")).unwrap(),
+            "from plugin\n"
+        );
+
+        let missing = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &plugin_spec(), &root.join("missing"))
+            .unwrap_err();
+        assert!(
+            matches!(missing, ApplicationError::Unsupported(_)),
+            "{missing}"
+        );
+        assert!(!root.join("missing").exists());
+
+        let unsafe_output = root.join("unsafe");
+        let unsafe_backend = FixtureBackend {
+            files: vec![GeneratedFile {
+                relative_path: "../escape.txt".to_string(),
+                contents: "escape\n".to_string(),
+            }],
+        };
+        let rejected = UniversalApplication
+            .convert_typescript_module_for_spec_with_backend(
+                &source,
+                &plugin_spec(),
+                &unsafe_output,
+                &unsafe_backend,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(rejected, ApplicationError::Unsupported(_)),
+            "{rejected}"
+        );
+        assert!(!unsafe_output.exists());
 
         fs::remove_dir_all(root).unwrap();
     }
