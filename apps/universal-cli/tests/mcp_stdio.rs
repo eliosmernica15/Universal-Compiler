@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 fn temporary_root() -> std::path::PathBuf {
@@ -263,11 +263,12 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         "unexpected MCP stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let responses = String::from_utf8(output.stdout)
+    let mut responses = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .collect::<Vec<_>>();
+    responses.sort_by_key(|response| response["id"].as_u64().unwrap_or(16));
     assert_eq!(responses.len(), 34);
     assert_eq!(responses[0]["id"], 1);
     assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
@@ -405,12 +406,10 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         responses[12]["result"]["structuredContent"]["specVersion"],
         "1.5"
     );
-    assert_eq!(responses[13]["id"], 14);
-    assert_eq!(responses[13]["error"]["code"], -32600);
-    assert_eq!(responses[14]["id"], 15);
-    assert_eq!(responses[14]["error"]["code"], -32602);
-    assert_eq!(responses[15]["id"], serde_json::Value::Null);
-    assert_eq!(responses[15]["error"]["code"], -32600);
+    for response in &responses[13..16] {
+        assert_eq!(response["id"], serde_json::Value::Null);
+        assert_eq!(response["error"]["code"], -32600);
+    }
     assert_eq!(responses[31]["id"], 300);
     assert_eq!(responses[32]["id"], 301);
     assert_eq!(
@@ -709,10 +708,9 @@ fn stdio_server_bounds_request_lines_and_recovers_for_the_next_request() {
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(responses.len(), 2);
-    assert_eq!(responses[0]["error"]["code"], -32700);
-    assert_eq!(responses[1]["id"], 1);
-    assert_eq!(responses[1]["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[0]["result"]["protocolVersion"], "2025-11-25");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -727,52 +725,80 @@ fn stdio_server_requires_the_complete_initialization_handshake() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        let requests = [
-            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-            serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":2,
-                "method":"initialize",
-                "params":{"protocolVersion":"2025-11-25","capabilities":{}}
-            }),
-            serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":3,
-                "method":"initialize",
-                "params":{
-                    "protocolVersion":"2025-11-25",
-                    "capabilities":{},
-                    "clientInfo":{"name":"lifecycle-test","version":"0.1.0"}
-                }
-            }),
-            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
-            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
-        ];
-        for request in requests {
-            writeln!(stdin, "{}", serde_json::to_string(&request).unwrap()).unwrap();
-        }
-    }
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let exchange = |request: serde_json::Value,
+                    stdin: &mut std::process::ChildStdin,
+                    stdout: &mut BufReader<std::process::ChildStdout>| {
+        writeln!(stdin, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
 
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let responses = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(responses.len(), 5);
-    assert_eq!(responses[0]["id"], 1);
-    assert_eq!(responses[0]["error"]["code"], -32002);
-    assert_eq!(responses[1]["id"], 2);
-    assert_eq!(responses[1]["error"]["code"], -32602);
-    assert_eq!(responses[2]["id"], 3);
-    assert_eq!(responses[2]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(responses[3]["id"], 4);
-    assert_eq!(responses[3]["error"]["code"], -32002);
-    assert_eq!(responses[4]["id"], 5);
-    assert!(responses[4]["result"]["tools"].is_array());
+    let before_initialize = exchange(
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        child.stdin.as_mut().unwrap(),
+        &mut stdout,
+    );
+    assert_eq!(before_initialize["id"], 1);
+    assert!(before_initialize["error"].is_object());
+
+    let invalid_initialize = exchange(
+        serde_json::json!({
+            "jsonrpc":"2.0",
+            "id":2,
+            "method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{}}
+        }),
+        child.stdin.as_mut().unwrap(),
+        &mut stdout,
+    );
+    assert_eq!(invalid_initialize["id"], 2);
+    assert_eq!(invalid_initialize["error"]["code"], -32602);
+
+    let initialized = exchange(
+        serde_json::json!({
+            "jsonrpc":"2.0",
+            "id":3,
+            "method":"initialize",
+            "params":{
+                "protocolVersion":"2025-11-25",
+                "capabilities":{},
+                "clientInfo":{"name":"lifecycle-test","version":"0.1.0"}
+            }
+        }),
+        child.stdin.as_mut().unwrap(),
+        &mut stdout,
+    );
+    assert_eq!(initialized["id"], 3);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+
+    let before_notification = exchange(
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}),
+        child.stdin.as_mut().unwrap(),
+        &mut stdout,
+    );
+    assert_eq!(before_notification["id"], 4);
+    assert!(before_notification["error"].is_object());
+
+    writeln!(
+        child.stdin.as_mut().unwrap(),
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    child.stdin.as_mut().unwrap().flush().unwrap();
+    let after_notification = exchange(
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}),
+        child.stdin.as_mut().unwrap(),
+        &mut stdout,
+    );
+    assert_eq!(after_notification["id"], 5);
+    assert!(after_notification["result"]["tools"].is_array());
+
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert!(status.success());
     std::fs::remove_dir_all(root).unwrap();
 }

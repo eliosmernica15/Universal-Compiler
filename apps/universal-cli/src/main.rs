@@ -1,11 +1,22 @@
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities,
+    ServerConfig,
+};
+use rmcp::service::{NotificationContext, RequestContext};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::{service::ServiceExt, RoleServer, ServerHandler};
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use universal_application::UniversalApplication;
 use universal_config::{
     example_spec, example_spec_for_targets, read_spec, validate_and_parse, ScaffoldTargets,
@@ -35,13 +46,6 @@ const MAX_ACTIVE_MCP_JOBS: usize = 2;
 const MAX_MCP_PLAN_BYTES: u64 = 1024 * 1024;
 static MCP_JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
 static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum McpLifecycle {
-    AwaitingInitialize,
-    AwaitingInitializedNotification,
-    Ready,
-}
 
 enum Commands {
     Init(Option<PathBuf>, bool, bool),
@@ -624,7 +628,10 @@ fn default_scaffold_output(project: &Path) -> PathBuf {
 }
 
 fn main() {
-    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("failed to initialize runtime: {error}");
@@ -3069,6 +3076,7 @@ fn recover_persisted_mcp_jobs(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct McpServer {
     allowed_root: PathBuf,
     jobs: McpJobRegistry,
@@ -5052,39 +5060,238 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
     }
 }
 
-const MAX_MCP_MESSAGE_BYTES: usize = 1024 * 1024;
+fn decode_mcp_model<T: DeserializeOwned>(
+    value: serde_json::Value,
+    description: &str,
+) -> Result<T, ErrorData> {
+    serde_json::from_value(value)
+        .map_err(|error| ErrorData::internal_error(format!("invalid {description}: {error}"), None))
+}
 
-async fn read_bounded_mcp_line<R>(input: &mut R) -> Result<Option<(Vec<u8>, bool)>, std::io::Error>
-where
-    R: AsyncBufRead + Unpin,
-{
-    let mut line = Vec::new();
-    let mut too_long = false;
-    loop {
-        let available = input.fill_buf().await?;
-        if available.is_empty() {
-            return if line.is_empty() && !too_long {
-                Ok(None)
+fn mcp_resources() -> serde_json::Value {
+    serde_json::json!([
+        {"uri":"universal://about/version","name":"UNIVERSAL version","mimeType":"application/json","description":"Compiler, schema, and MCP protocol versions."},
+        {"uri":"universal://capabilities","name":"UNIVERSAL capabilities","mimeType":"application/json","description":"Implemented and unimplemented compiler capabilities."},
+        {"uri":"universal://languages","name":"UNIVERSAL languages","mimeType":"application/json","description":"Recognized source extensions and parser support boundaries."},
+        {"uri":"universal://frameworks","name":"UNIVERSAL frameworks","mimeType":"application/json","description":"Detected frameworks and implemented scaffold combinations."},
+        {"uri":"universal://targets","name":"UNIVERSAL targets","mimeType":"application/json","description":"Implemented scaffolds and partial structural conversion pairs."},
+        {"uri":"universal://compatibility-matrix","name":"UNIVERSAL compatibility matrix","mimeType":"application/json","description":"Supported partial source-to-target pairs and support limits."},
+        {"uri":"universal://plugins","name":"UNIVERSAL plugins","mimeType":"application/json","description":"Built-in plugin manifests."},
+        {"uri":"universal://toolchains","name":"UNIVERSAL toolchains","mimeType":"application/json","description":"Local fixed-version toolchain probes."},
+        {"uri":"universal://diagnostics/reference","name":"UNIVERSAL diagnostics reference","mimeType":"application/json","description":"Standard tool error and validation-status shapes."},
+        {"uri":"universal://configuration/schema","name":"UNIVERSAL configuration schema","mimeType":"application/json","description":"Version 1 TOML specification fields, roles, and limits."},
+        {"uri":"universal://support-levels","name":"UNIVERSAL support levels","mimeType":"application/json","description":"Meaning of implemented, partial, unsupported, and unavailable states."},
+        {"uri":"universal://spec","name":"UNIVERSAL spec schema","mimeType":"text/plain","description":"Versioned TOML scaffold and supported conversion specification reference."},
+        {"uri":"universal://security/policy","name":"UNIVERSAL security policy","mimeType":"text/plain","description":"Local path, output, process, and MCP safety boundaries."},
+        {"uri":"universal://security","name":"UNIVERSAL security policy (legacy URI)","mimeType":"text/plain","description":"Compatibility alias for universal://security/policy."}
+    ])
+}
+
+fn mcp_prompts() -> serde_json::Value {
+    serde_json::json!([
+        {"name":"universal_migrate_existing_project","description":"Inspect an existing project and plan only a documented supported operation."},
+        {"name":"universal_create_project_from_spec","description":"Validate a versioned specification and create only a supported deterministic scaffold."},
+        {"name":"universal_compare_conversion_targets","description":"Compare the two partial DTO targets without claiming semantic translation."},
+        {"name":"universal_review_conversion_report","description":"Review diagnostics, provenance, and actual validation statuses."},
+        {"name":"universal_recover_failed_conversion","description":"Inspect backups and explain the local confirmation-gated recovery flow."},
+        {"name":"universal_scaffold","description":"Plan a deterministic scaffold without claiming source translation."},
+        {"name":"universal_analyze","description":"Inspect a project and report evidence honestly."},
+        {"name":"universal_report_review","description":"Review manifest, diagnostics, and provenance outputs."},
+        {"name":"universal_recovery","description":"Review backup inventory and explain safe local restoration."}
+    ])
+}
+
+fn mcp_prompt(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "universal_scaffold" | "universal_create_project_from_spec" => Some((
+            "Plan and generate only a supported scaffold.",
+            "Analyze the project, validate a schema-version-1 TOML spec, create a deterministic plan, and state that existing source logic is not translated.",
+        )),
+        "universal_analyze" | "universal_migrate_existing_project" => Some((
+            "Analyze local evidence.",
+            "Use manifest and extension evidence only. Do not present detection confidence as semantic parsing or conversion support.",
+        )),
+        "universal_compare_conversion_targets" => Some((
+            "Compare only documented conversion targets.",
+            "Compare TypeScript interface DTO conversion to Pydantic and Rust. Both are partial structural conversions; unsupported syntax blocks conversion, and neither translates application behavior.",
+        )),
+        "universal_report_review" | "universal_review_conversion_report" => Some((
+            "Review generated reports.",
+            "Inspect the manifest, diagnostics, provenance, and Markdown report. Preserve not-run build and test statuses.",
+        )),
+        "universal_recovery" | "universal_recover_failed_conversion" => Some((
+            "Review recovery state.",
+            "List backups only. Restoration is destructive and must be requested through the local confirmation-gated CLI; MCP has no restore tool.",
+        )),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct McpSdkHandler {
+    server: McpServer,
+    initialized: Arc<AtomicBool>,
+}
+
+impl McpSdkHandler {
+    fn ensure_initialized(&self) -> Result<(), ErrorData> {
+        if self.initialized.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(ErrorData::invalid_request(
+                "server is not initialized",
+                None,
+            ))
+        }
+    }
+}
+
+impl ServerHandler for McpSdkHandler {
+    fn get_info(&self) -> ServerConfig {
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_prompts()
+            .build();
+        if let Some(tools) = capabilities.tools.as_mut() {
+            tools.list_changed = Some(false);
+        }
+        if let Some(resources) = capabilities.resources.as_mut() {
+            resources.list_changed = Some(false);
+        }
+        if let Some(prompts) = capabilities.prompts.as_mut() {
+            prompts.list_changed = Some(false);
+        }
+        ServerConfig::new(capabilities)
+            .with_protocol_version(ProtocolVersion::V_2025_11_25)
+            .with_server_info(Implementation::new("universal", env!("CARGO_PKG_VERSION")))
+            .with_instructions(if self.server.allow_new_output {
+                "Read-only project analysis and explicitly enabled new-directory DTO conversion jobs are limited to the MCP startup directory."
             } else {
-                Ok(Some((line, too_long)))
-            };
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |index| index + 1);
-        let content_length = newline.unwrap_or(consumed);
-        if !too_long {
-            let remaining = MAX_MCP_MESSAGE_BYTES.saturating_sub(line.len());
-            if content_length > remaining {
-                line.extend_from_slice(&available[..remaining]);
-                too_long = true;
-            } else {
-                line.extend_from_slice(&available[..content_length]);
-            }
-        }
-        input.consume(consumed);
-        if newline.is_some() {
-            return Ok(Some((line, too_long)));
-        }
+                "Read-only project analysis and scaffold-spec services are limited to the MCP startup directory; new-output conversion is disabled."
+            })
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.ensure_initialized()?;
+        decode_mcp_model::<ListToolsResult>(
+            serde_json::json!({"tools":mcp_tools()}),
+            "MCP tool catalog",
+        )
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.ensure_initialized()?;
+        let arguments = request
+            .arguments
+            .map(serde_json::Value::Object)
+            .unwrap_or(serde_json::Value::Null);
+        let result = self.server.call_tool(&request.name, &arguments);
+        let text = serde_json::to_string_pretty(&result)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        decode_mcp_model::<CallToolResult>(
+            serde_json::json!({
+                "content":[{"type":"text","text":text}],
+                "structuredContent":result,
+                "isError":result["ok"].as_bool() == Some(false)
+            }),
+            "MCP tool result",
+        )
+        .map(Into::into)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        self.ensure_initialized()?;
+        decode_mcp_model::<ListResourcesResult>(
+            serde_json::json!({"resources":mcp_resources()}),
+            "MCP resource catalog",
+        )
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.ensure_initialized()?;
+        decode_mcp_model::<ListResourceTemplatesResult>(
+            serde_json::json!({"resourceTemplates":[{
+                "uriTemplate":"universal://jobs/{job_id}",
+                "name":"UNIVERSAL job status",
+                "mimeType":"application/json",
+                "description":"Read-only job metadata scoped to the MCP startup workspace and recoverable after server restart."
+            }]}),
+            "MCP resource templates",
+        )
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        self.ensure_initialized()?;
+        let Some((mime, text)) = read_mcp_resource(&self.server, &request.uri) else {
+            return Err(ErrorData::resource_not_found("resource not found", None));
+        };
+        decode_mcp_model::<ReadResourceResult>(
+            serde_json::json!({
+                "contents":[{"uri":request.uri,"mimeType":mime,"text":text}]
+            }),
+            "MCP resource contents",
+        )
+        .map(Into::into)
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        self.ensure_initialized()?;
+        decode_mcp_model::<ListPromptsResult>(
+            serde_json::json!({"prompts":mcp_prompts()}),
+            "MCP prompt catalog",
+        )
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        self.ensure_initialized()?;
+        let Some((description, prompt)) = mcp_prompt(&request.name) else {
+            return Err(ErrorData::invalid_params("unknown prompt", None));
+        };
+        decode_mcp_model::<GetPromptResult>(
+            serde_json::json!({
+                "description":description,
+                "messages":[{"role":"user","content":{"type":"text","text":prompt}}]
+            }),
+            "MCP prompt",
+        )
+        .map(Into::into)
+    }
+
+    async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
+        self.initialized.store(true, Ordering::Release);
     }
 }
 
@@ -5093,318 +5300,20 @@ async fn run_mcp(allow_new_output: bool) -> Result<(), (i32, String)> {
         .and_then(|path| path.canonicalize())
         .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
     let server = McpServer::new(root, allow_new_output);
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    let mut lifecycle = McpLifecycle::AwaitingInitialize;
-    while let Some((line, too_long)) = read_bounded_mcp_line(&mut input)
-        .await
-        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
-    {
-        if too_long {
-            send_mcp_response(
-                &mut output,
-                serde_json::json!({
-                    "jsonrpc":"2.0",
-                    "id":null,
-                    "error":{"code":-32700,"message":"request exceeds the 1 MiB message limit"}
-                }),
-            )
-            .await?;
-            continue;
-        }
-        let request: serde_json::Value = match serde_json::from_slice(&line) {
-            Ok(request) => request,
-            Err(error) => {
-                send_mcp_response(
-                    &mut output,
-                    serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":null,
-                        "error":{"code":-32700,"message":error.to_string()}
-                    }),
-                )
-                .await?;
-                continue;
-            }
-        };
-        if !request.is_object() {
-            send_mcp_response(
-                &mut output,
-                serde_json::json!({
-                    "jsonrpc":"2.0",
-                    "id":null,
-                    "error":{"code":-32600,"message":"invalid request"}
-                }),
-            )
-            .await?;
-            continue;
-        }
-        let id = request.get("id").cloned();
-        let method = request.get("method").and_then(|value| value.as_str());
-        if request.get("jsonrpc").and_then(|value| value.as_str()) != Some("2.0")
-            || method.is_none()
-            || id
-                .as_ref()
-                .is_some_and(|value| !(value.is_string() || value.is_number()))
-        {
-            let response_id = if id
-                .as_ref()
-                .is_some_and(|value| !(value.is_string() || value.is_number()))
-            {
-                serde_json::Value::Null
-            } else {
-                id.unwrap_or(serde_json::Value::Null)
-            };
-            send_mcp_response(
-                &mut output,
-                serde_json::json!({
-                    "jsonrpc":"2.0",
-                    "id":response_id,
-                    "error":{"code":-32600,"message":"invalid request"}
-                }),
-            )
-            .await?;
-            continue;
-        }
-        if request
-            .get("params")
-            .is_some_and(|params| !params.is_object())
-        {
-            if let Some(id) = id.clone() {
-                send_mcp_response(
-                    &mut output,
-                    serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "error":{"code":-32602,"message":"invalid params"}
-                    }),
-                )
-                .await?;
-            }
-            continue;
-        }
-        let method = method.unwrap_or("");
-        if method == "notifications/initialized" {
-            if lifecycle == McpLifecycle::AwaitingInitializedNotification {
-                lifecycle = McpLifecycle::Ready;
-            }
-            continue;
-        }
-        let Some(id) = id else {
-            continue;
-        };
-        let params = request.get("params").unwrap_or(&serde_json::Value::Null);
-        if method == "initialize" {
-            if lifecycle != McpLifecycle::AwaitingInitialize {
-                send_mcp_response(
-                    &mut output,
-                    serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "error":{"code":-32600,"message":"server is already initialized"}
-                    }),
-                )
-                .await?;
-                continue;
-            }
-            let client_info = params.get("clientInfo");
-            if params
-                .get("protocolVersion")
-                .and_then(|value| value.as_str())
-                .is_none()
-                || !params
-                    .get("capabilities")
-                    .is_some_and(serde_json::Value::is_object)
-                || !client_info.is_some_and(|client| {
-                    client
-                        .get("name")
-                        .and_then(|value| value.as_str())
-                        .is_some()
-                        && client
-                            .get("version")
-                            .and_then(|value| value.as_str())
-                            .is_some()
-                })
-            {
-                send_mcp_response(
-                    &mut output,
-                    serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "error":{"code":-32602,"message":"initialize requires protocolVersion, capabilities, and clientInfo name/version"}
-                    }),
-                )
-                .await?;
-                continue;
-            }
-        } else if lifecycle != McpLifecycle::Ready {
-            send_mcp_response(
-                &mut output,
-                serde_json::json!({
-                    "jsonrpc":"2.0",
-                    "id":id,
-                    "error":{"code":-32002,"message":"server initialization handshake is incomplete"}
-                }),
-            )
-            .await?;
-            continue;
-        }
-        let response = match method {
-            "initialize" => {
-                lifecycle = McpLifecycle::AwaitingInitializedNotification;
-                serde_json::json!({
-                    "jsonrpc":"2.0",
-                    "id":id,
-                    "result":{
-                        "protocolVersion":MCP_PROTOCOL_VERSION,
-                        "capabilities":{
-                            "tools":{"listChanged":false},
-                            "resources":{"listChanged":false},
-                            "prompts":{"listChanged":false}
-                        },
-                        "serverInfo":{"name":"universal","version":env!("CARGO_PKG_VERSION")},
-                        "instructions": if server.allow_new_output {
-                            "Read-only project analysis and explicitly enabled new-directory DTO conversion jobs are limited to the MCP startup directory."
-                        } else {
-                            "Read-only project analysis and scaffold-spec services are limited to the MCP startup directory; new-output conversion is disabled."
-                        }
-                    }
-                })
-            }
-            "tools/list" => serde_json::json!({
-                "jsonrpc":"2.0","id":id,"result":{"tools":mcp_tools()}
-            }),
-            "resources/list" => serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":id,
-                "result":{"resources":[
-                    {"uri":"universal://about/version","name":"UNIVERSAL version","mimeType":"application/json","description":"Compiler, schema, and MCP protocol versions."},
-                    {"uri":"universal://capabilities","name":"UNIVERSAL capabilities","mimeType":"application/json","description":"Implemented and unimplemented compiler capabilities."},
-                    {"uri":"universal://languages","name":"UNIVERSAL languages","mimeType":"application/json","description":"Recognized source extensions and parser support boundaries."},
-                    {"uri":"universal://frameworks","name":"UNIVERSAL frameworks","mimeType":"application/json","description":"Detected frameworks and implemented scaffold combinations."},
-                    {"uri":"universal://targets","name":"UNIVERSAL targets","mimeType":"application/json","description":"Implemented scaffolds and partial structural conversion pairs."},
-                    {"uri":"universal://compatibility-matrix","name":"UNIVERSAL compatibility matrix","mimeType":"application/json","description":"Supported partial source-to-target pairs and support limits."},
-                    {"uri":"universal://plugins","name":"UNIVERSAL plugins","mimeType":"application/json","description":"Built-in plugin manifests."},
-                    {"uri":"universal://toolchains","name":"UNIVERSAL toolchains","mimeType":"application/json","description":"Local fixed-version toolchain probes."},
-                    {"uri":"universal://diagnostics/reference","name":"UNIVERSAL diagnostics reference","mimeType":"application/json","description":"Standard tool error and validation-status shapes."},
-                    {"uri":"universal://configuration/schema","name":"UNIVERSAL configuration schema","mimeType":"application/json","description":"Version 1 TOML specification fields, roles, and limits."},
-                    {"uri":"universal://support-levels","name":"UNIVERSAL support levels","mimeType":"application/json","description":"Meaning of implemented, partial, unsupported, and unavailable states."},
-                    {"uri":"universal://spec","name":"UNIVERSAL spec schema","mimeType":"text/plain","description":"Versioned TOML scaffold and supported conversion specification reference."},
-                    {"uri":"universal://security/policy","name":"UNIVERSAL security policy","mimeType":"text/plain","description":"Local path, output, process, and MCP safety boundaries."},
-                    {"uri":"universal://security","name":"UNIVERSAL security policy (legacy URI)","mimeType":"text/plain","description":"Compatibility alias for universal://security/policy."}
-                ]}
-            }),
-            "resources/templates/list" => serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":id,
-                "result":{"resourceTemplates":[
-                    {"uriTemplate":"universal://jobs/{job_id}","name":"UNIVERSAL job status","mimeType":"application/json","description":"Read-only job metadata scoped to the MCP startup workspace and recoverable after server restart."}
-                ]}
-            }),
-            "resources/read" => {
-                let uri = params
-                    .get("uri")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-                match read_mcp_resource(&server, uri) {
-                    Some((mime, text)) => serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "result":{"contents":[{"uri":uri,"mimeType":mime,"text":text}]}
-                    }),
-                    None => serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "error":{"code":-32002,"message":"resource not found"}
-                    }),
-                }
-            }
-            "prompts/list" => serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":id,
-                "result":{"prompts":[
-                    {"name":"universal_migrate_existing_project","description":"Inspect an existing project and plan only a documented supported operation."},
-                    {"name":"universal_create_project_from_spec","description":"Validate a versioned specification and create only a supported deterministic scaffold."},
-                    {"name":"universal_compare_conversion_targets","description":"Compare the two partial DTO targets without claiming semantic translation."},
-                    {"name":"universal_review_conversion_report","description":"Review diagnostics, provenance, and actual validation statuses."},
-                    {"name":"universal_recover_failed_conversion","description":"Inspect backups and explain the local confirmation-gated recovery flow."},
-                    {"name":"universal_scaffold","description":"Plan a deterministic scaffold without claiming source translation."},
-                    {"name":"universal_analyze","description":"Inspect a project and report evidence honestly."},
-                    {"name":"universal_report_review","description":"Review manifest, diagnostics, and provenance outputs."},
-                    {"name":"universal_recovery","description":"Review backup inventory and explain safe local restoration."}
-                ]}
-            }),
-            "prompts/get" => {
-                let name = params
-                    .get("name")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-                let prompt = match name {
-                    "universal_scaffold" | "universal_create_project_from_spec" => Some((
-                        "Plan and generate only a supported scaffold.",
-                        "Analyze the project, validate a schema-version-1 TOML spec, create a deterministic plan, and state that existing source logic is not translated.",
-                    )),
-                    "universal_analyze" | "universal_migrate_existing_project" => Some((
-                        "Analyze local evidence.",
-                        "Use manifest and extension evidence only. Do not present detection confidence as semantic parsing or conversion support.",
-                    )),
-                    "universal_compare_conversion_targets" => Some((
-                        "Compare only documented conversion targets.",
-                        "Compare TypeScript interface DTO conversion to Pydantic and Rust. Both are partial structural conversions; unsupported syntax blocks conversion, and neither translates application behavior.",
-                    )),
-                    "universal_report_review" | "universal_review_conversion_report" => Some((
-                        "Review generated reports.",
-                        "Inspect the manifest, diagnostics, provenance, and Markdown report. Preserve not-run build and test statuses.",
-                    )),
-                    "universal_recovery" | "universal_recover_failed_conversion" => Some((
-                        "Review recovery state.",
-                        "List backups only. Restoration is destructive and must be requested through the local confirmation-gated CLI; MCP has no restore tool.",
-                    )),
-                    _ => None,
-                };
-                match prompt {
-                    Some((description, prompt)) => serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "result":{
-                            "description":description,
-                            "messages":[{"role":"user","content":{"type":"text","text":prompt}}]
-                        }
-                    }),
-                    None => serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "error":{"code":-32602,"message":"unknown prompt"}
-                    }),
-                }
-            }
-            "tools/call" => {
-                let name = params.get("name").and_then(|value| value.as_str());
-                let arguments = params.get("arguments").unwrap_or(&serde_json::Value::Null);
-                let result = name
-                    .map(|name| server.call_tool(name, arguments))
-                    .unwrap_or_else(|| error_value("invalid_arguments", "tool name is required"));
-                let is_error = result.get("ok").and_then(|value| value.as_bool()) == Some(false);
-                let text = serde_json::to_string_pretty(&result)
-                    .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
-                serde_json::json!({
-                    "jsonrpc":"2.0",
-                    "id":id,
-                    "result":{
-                        "content":[{"type":"text","text":text}],
-                        "structuredContent":result,
-                        "isError":is_error
-                    }
-                })
-            }
-            _ => serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":id,
-                "error":{"code":-32601,"message":format!("method not found: {method}")}
-            }),
-        };
-        send_mcp_response(&mut output, response).await?;
+    let transport =
+        AsyncRwTransport::<RoleServer, _, _>::new(tokio::io::stdin(), tokio::io::stdout())
+            .with_max_line_length(MAX_MCP_MESSAGE_BYTES);
+    let running = McpSdkHandler {
+        server: server.clone(),
+        initialized: Arc::new(AtomicBool::new(false)),
     }
+    .serve(transport)
+    .await
+    .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+    running
+        .waiting()
+        .await
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
     server.cancel_active_jobs();
     while server.active_jobs.load(Ordering::Acquire) > 0 {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -5412,22 +5321,7 @@ async fn run_mcp(allow_new_output: bool) -> Result<(), (i32, String)> {
     Ok(())
 }
 
-async fn send_mcp_response(
-    output: &mut tokio::io::Stdout,
-    response: serde_json::Value,
-) -> Result<(), (i32, String)> {
-    let mut line =
-        serde_json::to_vec(&response).map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
-    line.push(b'\n');
-    output
-        .write_all(&line)
-        .await
-        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
-    output
-        .flush()
-        .await
-        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))
-}
+const MAX_MCP_MESSAGE_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

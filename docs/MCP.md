@@ -25,22 +25,25 @@ Raw conversion specifications are kept in process memory for retry, not persiste
 On stdio disconnect, active jobs are asked to cancel before publishing and the server waits for
 their safe completion before exiting.
 
-The stdio adapter responds using MCP protocol version `2025-11-25`; an unsupported requested
-version is answered with this version rather than being echoed as if supported. Requests are
-newline-delimited JSON-RPC messages limited to 1 MiB; oversized lines receive a parse error and
-are drained before reading the next request. The server requires `initialize` with protocol,
-capability, and client identity fields, followed by `notifications/initialized`, before servicing
-other requests.
+The stdio server uses the official Rust MCP SDK (`rmcp` 3.15.0) transport and service APIs. It
+responds using MCP protocol version `2025-11-25`; an unsupported requested version is answered
+with this version rather than being echoed as if supported. Requests are newline-delimited
+JSON-RPC messages limited to 1 MiB. The SDK drops an oversized line and continues with subsequent
+input. The server requires `initialize` with protocol, capability, and client identity fields,
+followed by `notifications/initialized`, before servicing other requests.
 Run `universal mcp --doctor` to launch a local child server and check its handshake and advertised
 tool, resource, resource-template, and prompt catalogs without invoking project operations.
 
-The server uses the same application services as the CLI. The official `rmcp` dependency was
-rejected by the strict license gate because its dependency graph includes Unicode-3.0 terms
-outside the approved allowlist; the current small JSON-RPC stdio adapter is first-party code and
-implements only the documented subset. Stdout is reserved for MCP messages; errors are written to
-stderr. JSON-RPC invalid requests and invalid parameters receive protocol errors; notifications do
-not produce responses. Requested paths are canonicalized and must remain inside the server's
-startup directory. Analysis does not follow symlinks outside the project. The
+The SDK-backed handler uses the same application services as the CLI. Exact workspace pins for
+`unicode-ident` 1.0.0 and `unicode-normalization` 0.1.24 keep the resolved SDK dependency graph
+within the repository's existing license allowlist; do not remove or loosen those pins without
+rechecking `cargo-deny`. The SDK provides the initialize exchange and protocol negotiation; a
+small handler-side state guard also enforces that `notifications/initialized` arrives before
+catalog or operation requests are serviced. The implementation does not claim SDK task or
+elicitation support. Stdout is reserved for MCP messages; errors are written to stderr. JSON-RPC
+invalid requests and invalid parameters receive protocol errors; notifications do not produce
+responses. Requested paths are canonicalized and must remain inside the server's startup
+directory. Analysis does not follow symlinks outside the project. The
 `--allow-new-output` option is an explicit local process-level write policy; tools cannot enable
 it themselves.
 
@@ -115,7 +118,7 @@ The MCP restore handler passes the application API's required restore confirmati
 separate approval has been recorded.
 
 This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
-support only the narrow DTO conversion pair and use persisted polling records rather than official-SDK
+support only the narrow DTO conversion pair and use persisted polling records rather than SDK
 tasks or progress notifications. Approval challenges and approval-gated backup restore use a
 separate interactive local confirmation interface. Official elicitation/tasks, toolchain installation,
 in-place writes, and Git worktree operations remain unavailable. Resources are read-only catalogs

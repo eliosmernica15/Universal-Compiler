@@ -37,7 +37,7 @@ are pinned through `Cargo.lock` and remain subject to `cargo-deny` and `cargo-au
 | Oxc | Rejected by Unicode-3.0 transitive dependencies (icu/textwrap graph); no allowlist exception |
 | Tree-sitter + TypeScript grammar | MIT direct crates; syntax-only frontend; semantic scope/type analysis not implemented |
 | Tree-sitter grammars | Not integrated until each grammar is audited |
-| rmcp 3.15.0 | Rejected after `cargo-deny` found required `unicode-normalization` / Unicode-3.0 licensing outside the allowlist. A bounded first-party MCP subset is used instead; this deviates from the official-SDK requirement pending an approved dependency path. |
+| rmcp 3.15.0 | Integrated with the official server and stdio transport features. Exact pins for `unicode-ident` 1.0.0 and `unicode-normalization` 0.1.24 keep the resolved graph within the allowlist; task and elicitation support are not claimed. |
 | Motarjim | Reference only until license discrepancy and commit are verified |
 
 ## License policy
