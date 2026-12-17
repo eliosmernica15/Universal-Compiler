@@ -6,7 +6,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use universal_core::{
     Evidence, ProjectAnalysis, ProjectDependencyEdge, SourceSpan, SyntaxParseFile,
-    SyntaxParseReport, Technology, TypeScriptDto, TypeScriptDtoProperty, SCHEMA_VERSION,
+    SyntaxParseReport, Technology, TypeScriptDto, TypeScriptDtoImport, TypeScriptDtoProperty,
+    SCHEMA_VERSION,
 };
 use walkdir::WalkDir;
 
@@ -1315,10 +1316,123 @@ pub fn extract_typescript_dtos_from_sources(
         }
     }
 
+    fn resolve_relative_import(
+        source_id: &str,
+        module_specifier: &str,
+        source_paths: &BTreeSet<String>,
+    ) -> Option<String> {
+        if !(module_specifier.starts_with("./") || module_specifier.starts_with("../"))
+            || module_specifier.contains('\\')
+        {
+            return None;
+        }
+        let parent = Path::new(source_id).parent().unwrap_or(Path::new(""));
+        let joined = parent.join(module_specifier);
+        let mut components = Vec::new();
+        for component in joined.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(component) => {
+                    components.push(component.to_str()?.to_string());
+                }
+                std::path::Component::ParentDir => {
+                    components.pop()?;
+                }
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => return None,
+            }
+        }
+        let base = components.join("/");
+        if base.is_empty() {
+            return None;
+        }
+        let candidates = match Path::new(&base)
+            .extension()
+            .and_then(|value| value.to_str())
+        {
+            Some("ts" | "tsx") => vec![base],
+            Some(_) => return None,
+            None => vec![
+                format!("{base}.ts"),
+                format!("{base}.tsx"),
+                format!("{base}/index.ts"),
+                format!("{base}/index.tsx"),
+            ],
+        };
+        let mut matches = candidates
+            .into_iter()
+            .filter(|candidate| source_paths.contains(candidate));
+        let resolved = matches.next()?;
+        matches.next().is_none().then_some(resolved)
+    }
+
+    fn imports_for_file(
+        root: tree_sitter::Node<'_>,
+        source: &[u8],
+        source_id: &str,
+        source_paths: &BTreeSet<String>,
+    ) -> Vec<TypeScriptDtoImport> {
+        let mut imports = Vec::new();
+        let mut root_cursor = root.walk();
+        for statement in root.children(&mut root_cursor) {
+            if statement.kind() != "import_statement" {
+                continue;
+            }
+            let Some(source_node) = statement.child_by_field_name("source") else {
+                continue;
+            };
+            let raw_specifier = source_node.utf8_text(source).unwrap_or("").trim();
+            let Some(quote) = raw_specifier.chars().next() else {
+                continue;
+            };
+            if !matches!(quote, '\'' | '"') || !raw_specifier.ends_with(quote) {
+                continue;
+            }
+            let module_specifier = raw_specifier[1..raw_specifier.len() - 1].to_string();
+            let resolved_source_id =
+                resolve_relative_import(source_id, &module_specifier, source_paths);
+            let mut statement_cursor = statement.walk();
+            for clause in statement.children(&mut statement_cursor) {
+                if clause.kind() != "import_clause" {
+                    continue;
+                }
+                let mut clause_cursor = clause.walk();
+                for named_imports in clause.children(&mut clause_cursor) {
+                    if named_imports.kind() != "named_imports" {
+                        continue;
+                    }
+                    let mut named_cursor = named_imports.walk();
+                    for specifier in named_imports.children(&mut named_cursor) {
+                        if specifier.kind() != "import_specifier" {
+                            continue;
+                        }
+                        let Some(name) = specifier.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let imported_name = name.utf8_text(source).unwrap_or("").trim().to_string();
+                        let local_name = specifier
+                            .child_by_field_name("alias")
+                            .and_then(|alias| alias.utf8_text(source).ok())
+                            .unwrap_or(&imported_name)
+                            .trim()
+                            .to_string();
+                        imports.push(TypeScriptDtoImport {
+                            local_name,
+                            imported_name,
+                            module_specifier: module_specifier.clone(),
+                            resolved_source_id: resolved_source_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        imports
+    }
+
     fn walk_interface(
         node: tree_sitter::Node<'_>,
         source: &[u8],
         source_id: &str,
+        imports: &[TypeScriptDtoImport],
         dtos: &mut Vec<TypeScriptDto>,
     ) {
         if node.kind() == "interface_declaration"
@@ -1408,6 +1522,7 @@ pub fn extract_typescript_dtos_from_sources(
                     dtos.push(TypeScriptDto {
                         name,
                         properties,
+                        imports: imports.to_vec(),
                         unsupported: unsupported_declaration,
                         source_span: Some(source_span(source_id, node)),
                     });
@@ -1416,7 +1531,7 @@ pub fn extract_typescript_dtos_from_sources(
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            walk_interface(child, source, source_id, dtos);
+            walk_interface(child, source, source_id, imports, dtos);
         }
     }
 
@@ -1426,6 +1541,16 @@ pub fn extract_typescript_dtos_from_sources(
             "DTO input exceeds the {MAX_DIRECTORY_ENTRIES} file limit"
         )));
     }
+    let source_paths = sources
+        .iter()
+        .filter(|(path, _)| {
+            Path::new(path)
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|extension| matches!(extension, "ts" | "tsx"))
+        })
+        .map(|(path, _)| path.clone())
+        .collect::<BTreeSet<_>>();
     for (path, source) in sources {
         if source.len() as u64 > MAX_SYNTAX_SOURCE_BYTES {
             return Err(ProjectError::Scan(format!(
@@ -1454,7 +1579,8 @@ pub fn extract_typescript_dtos_from_sources(
                 path
             )));
         }
-        walk_interface(tree.root_node(), source, path, &mut dtos);
+        let imports = imports_for_file(tree.root_node(), source, path, &source_paths);
+        walk_interface(tree.root_node(), source, path, &imports, &mut dtos);
     }
     dtos.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(dtos)
@@ -2138,20 +2264,35 @@ export interface User {
 
     #[test]
     fn dto_extraction_preserves_named_types_for_semantic_resolution() {
-        let sources = vec![(
-            "models.ts".to_string(),
-            b"export interface User { profile: Profile; friends: Array<Profile>; }".to_vec(),
-        )];
+        let sources = vec![
+            (
+                "models.ts".to_string(),
+                b"import type { Profile as UserProfile } from \"./types/profile\"; export interface User { profile: UserProfile; friends: Array<UserProfile>; }".to_vec(),
+            ),
+            (
+                "types/profile.ts".to_string(),
+                b"export interface Profile { name: string; }".to_vec(),
+            ),
+        ];
 
         let dtos = extract_typescript_dtos_from_sources(&sources).unwrap();
 
-        assert_eq!(dtos.len(), 1);
-        assert!(dtos[0]
+        assert_eq!(dtos.len(), 2);
+        let user = dtos.iter().find(|dto| dto.name == "User").unwrap();
+        assert!(user
             .properties
             .iter()
             .all(|property| property.unsupported.is_none()));
-        assert_eq!(dtos[0].properties[0].source_type, "Profile");
-        assert_eq!(dtos[0].properties[1].source_type, "Array<Profile>");
+        assert_eq!(user.properties[0].source_type, "UserProfile");
+        assert_eq!(user.properties[1].source_type, "Array<UserProfile>");
+        assert_eq!(user.imports.len(), 1);
+        assert_eq!(user.imports[0].local_name, "UserProfile");
+        assert_eq!(user.imports[0].imported_name, "Profile");
+        assert_eq!(
+            user.imports[0].resolved_source_id.as_deref(),
+            Some("types/profile.ts")
+        );
+        assert!(serde_json::to_value(user).unwrap().get("imports").is_none());
     }
 
     #[test]

@@ -19,6 +19,8 @@ unsupported by the available semantic evidence.
 Keep the first conversion slice to exported TypeScript interfaces with primitive properties,
 lowered to Pydantic DTOs. Add standalone Rust structs as a second backend over the same small
 source subset rather than implying general TypeScript semantics or adding an unaudited parser.
+Resolve named interface types only within the same file or from explicit named relative imports
+that uniquely resolve to scanned TypeScript/TSX files.
 
 Both pairs are reported as partial. Syntax errors, unsupported members and types, duplicate
 declarations/properties, inheritance, generic interfaces, readonly properties, and unsafe target
@@ -30,6 +32,9 @@ fixed, confirmation-gated Rust compile check for generated models.
 - The source model is target-neutral; each backend maps primitive and optional property types
   independently. The current extractor still restricts names to its ASCII Python-compatible
   identifier subset.
+- Relative named imports must identify an exported interface in a unique scanned module. Package
+  imports, TypeScript path aliases, unresolved/ambiguous modules, and other import forms do not
+  provide resolution evidence.
 - This is DTO-shape generation, not translation of functions, runtime behavior, application
   architecture, or dependency graphs.
 - The Rust output is a standalone `models.rs` file, not a Cargo application.

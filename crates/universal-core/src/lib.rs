@@ -408,6 +408,14 @@ pub struct TypeScriptDtoProperty {
     pub type_span: Option<SourceSpan>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeScriptDtoImport {
+    pub local_name: String,
+    pub imported_name: String,
+    pub module_specifier: String,
+    pub resolved_source_id: Option<String>,
+}
+
 impl Serialize for TypeScriptDtoProperty {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -426,6 +434,7 @@ impl Serialize for TypeScriptDtoProperty {
 pub struct TypeScriptDto {
     pub name: String,
     pub properties: Vec<TypeScriptDtoProperty>,
+    pub imports: Vec<TypeScriptDtoImport>,
     pub unsupported: Option<String>,
     pub source_span: Option<SourceSpan>,
 }

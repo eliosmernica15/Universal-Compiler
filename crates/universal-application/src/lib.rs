@@ -57,7 +57,7 @@ fn extract_typescript_dtos_cached(
         fingerprint_plugin_manifests(&[TypeScriptDtoFrontend::default().manifest])?;
     let cache_key = deterministic_plan_id(
         source_fingerprint,
-        "typescript-dto-extraction-v1",
+        "typescript-dto-extraction-v2",
         &frontend_fingerprint,
     );
     let cache = DTO_EXTRACTION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
@@ -89,6 +89,18 @@ fn extract_typescript_dtos_cached(
                         }))
                 })
                 .map(|span| std::mem::size_of::<SourceSpan>() + span.source_id.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            dtos.iter()
+                .flat_map(|dto| dto.imports.iter())
+                .map(|import| {
+                    std::mem::size_of::<universal_core::TypeScriptDtoImport>()
+                        + import.local_name.len()
+                        + import.imported_name.len()
+                        + import.module_specifier.len()
+                        + import.resolved_source_id.as_ref().map_or(0, String::len)
+                })
                 .sum::<usize>(),
         );
     if serialized_size > MAX_DTO_CACHE_BYTES {
@@ -340,6 +352,7 @@ fn deterministic_plan_id(source: &str, spec: &str, plugins: &str) -> String {
 fn semantic_type_for_property(
     property: &universal_core::TypeScriptDtoProperty,
     source_id: &str,
+    imports: &[universal_core::TypeScriptDtoImport],
     type_ids: &BTreeMap<String, String>,
     type_sources: &BTreeMap<String, String>,
 ) -> Result<TypeRef, String> {
@@ -379,14 +392,43 @@ fn semantic_type_for_property(
         "number" => TypeRefKind::Primitive(PrimitiveType::Float),
         "boolean" => TypeRefKind::Primitive(PrimitiveType::Boolean),
         name => {
-            let type_id = type_ids
-                .get(name)
-                .ok_or_else(|| format!("unresolved TypeScript DTO type `{name}`"))?;
-            if type_sources.get(name).map(String::as_str) != Some(source_id) {
-                return Err(format!(
-                    "cross-file TypeScript type reference `{name}` is unsupported without import resolution"
-                ));
-            }
+            let mut matching_imports = imports.iter().filter(|import| import.local_name == name);
+            let type_id = if let Some(import) = matching_imports.next() {
+                if matching_imports.next().is_some() {
+                    return Err(format!(
+                        "TypeScript type `{name}` has multiple imports and is ambiguous"
+                    ));
+                }
+                let target_source = import.resolved_source_id.as_ref().ok_or_else(|| {
+                    format!(
+                        "TypeScript import `{}` for `{name}` is not a resolvable relative source file",
+                        import.module_specifier
+                    )
+                })?;
+                let imported_type_id = type_ids.get(&import.imported_name).ok_or_else(|| {
+                    format!(
+                        "imported TypeScript type `{}` is not an exported interface",
+                        import.imported_name
+                    )
+                })?;
+                if type_sources.get(&import.imported_name) != Some(target_source) {
+                    return Err(format!(
+                        "TypeScript import `{}` does not export interface `{}`",
+                        import.module_specifier, import.imported_name
+                    ));
+                }
+                imported_type_id
+            } else {
+                let type_id = type_ids
+                    .get(name)
+                    .ok_or_else(|| format!("unresolved TypeScript DTO type `{name}`"))?;
+                if type_sources.get(name).map(String::as_str) != Some(source_id) {
+                    return Err(format!(
+                        "cross-file TypeScript type reference `{name}` requires a named relative import"
+                    ));
+                }
+                type_id
+            };
             TypeRefKind::Named(type_id.clone())
         }
     };
@@ -485,6 +527,7 @@ fn semantic_ir_from_typescript_dtos(dtos: &[TypeScriptDto]) -> Result<SemanticIr
             let ty = semantic_type_for_property(
                 property,
                 &declaration_span.source_id,
+                &dto.imports,
                 &type_ids,
                 &type_sources,
             )
@@ -747,13 +790,15 @@ impl Default for PydanticDtoBackend {
                 source: Some("typescript-interfaces".to_string()),
                 target: Some("python-pydantic".to_string()),
                 language_or_framework_versions: vec![
-                    "TypeScript DTO interface subset with same-file named references".to_string(),
+                    "TypeScript DTO interfaces with local and relative named references"
+                        .to_string(),
                 ],
                 capabilities: vec![
                     "pydantic-model-generation".to_string(),
                     "primitive-properties-and-arrays".to_string(),
                     "optional-and-nullable-properties".to_string(),
                     "same-file-named-interface-references".to_string(),
+                    "relative-imported-interface-references".to_string(),
                 ],
                 license: "MIT".to_string(),
                 trust: PluginTrust::BuiltIn,
@@ -854,13 +899,15 @@ impl Default for RustDtoBackend {
                 source: Some("typescript-interfaces".to_string()),
                 target: Some("rust-struct".to_string()),
                 language_or_framework_versions: vec![
-                    "TypeScript DTO interface subset with same-file named references".to_string(),
+                    "TypeScript DTO interfaces with local and relative named references"
+                        .to_string(),
                 ],
                 capabilities: vec![
                     "rust-struct-generation".to_string(),
                     "primitive-properties-and-arrays".to_string(),
                     "optional-and-nullable-properties".to_string(),
                     "same-file-named-interface-references".to_string(),
+                    "relative-imported-interface-references".to_string(),
                 ],
                 license: "MIT".to_string(),
                 trust: PluginTrust::BuiltIn,
@@ -1070,13 +1117,14 @@ impl Default for TypeScriptDtoFrontend {
                 source: Some("typescript-interfaces".to_string()),
                 target: None,
                 language_or_framework_versions: vec![
-                    "TypeScript exported DTO interfaces with same-file named references"
+                    "TypeScript exported DTO interfaces with local and relative named references"
                         .to_string(),
                 ],
                 capabilities: vec![
                     "parse-exported-interfaces".to_string(),
                     "reject-syntax-errors".to_string(),
                     "resolve-same-file-named-types".to_string(),
+                    "resolve-relative-imported-named-types".to_string(),
                 ],
                 license: "MIT".to_string(),
                 trust: PluginTrust::BuiltIn,
@@ -2681,15 +2729,19 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     use universal_core::TargetSpec;
+
+    static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir() -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("universal-app-test-{nonce}"));
+        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("universal-app-test-{nonce}-{counter}"));
         fs::create_dir_all(&path).unwrap();
         path
     }
@@ -3372,12 +3424,49 @@ mod tests {
 
         fs::write(
             source.join("models.ts"),
-            "import type { Profile } from \"./profile\"; export interface User { profile: Profile; }",
+            "import type { Profile as UserProfile } from \"./profile\"; export interface User { profile: UserProfile; }",
         )
         .unwrap();
         fs::write(
             source.join("profile.ts"),
             "export interface Profile { name: string; }",
+        )
+        .unwrap();
+        let imported_output = root.join("imported-output");
+        UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &imported_output, DtoTarget::Rust)
+            .unwrap();
+        let generated = fs::read_to_string(imported_output.join("backend/models.rs")).unwrap();
+        assert!(generated.contains("pub profile: Profile"));
+        let compile = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--crate-type=lib")
+            .arg("--emit=metadata")
+            .arg("--crate-name=imported_dto_models")
+            .arg("--out-dir")
+            .arg(&root)
+            .arg(imported_output.join("backend/models.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated imported Rust DTOs did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        fs::remove_dir_all(imported_output).unwrap();
+
+        let python_output = root.join("imported-python-output");
+        UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &python_output, DtoTarget::Pydantic)
+            .unwrap();
+        let generated_python = fs::read_to_string(python_output.join("backend/models.py")).unwrap();
+        assert!(generated_python.contains("profile: Profile"));
+        assert!(generated_python.contains("User.model_rebuild()"));
+        fs::remove_dir_all(python_output).unwrap();
+
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { profile: Profile; }",
         )
         .unwrap();
         let cross_file = UniversalApplication.convert_typescript_dtos(
@@ -3389,10 +3478,48 @@ mod tests {
         assert!(matches!(
             cross_file,
             Err(ApplicationError::Unsupported(message))
-                if message.contains("cross-file TypeScript type reference `Profile`")
+                if message.contains("requires a named relative import")
+        ));
+        assert!(!output.exists());
+
+        fs::write(
+            source.join("models.ts"),
+            "import type { Profile } from \"profile-package\"; export interface User { profile: Profile; }",
+        )
+        .unwrap();
+        let package_import = UniversalApplication.convert_typescript_dtos(
+            &source,
+            "dto-app",
+            &output,
+            DtoTarget::Rust,
+        );
+        assert!(matches!(
+            package_import,
+            Err(ApplicationError::Unsupported(message))
+                if message.contains("not a resolvable relative source file")
+        ));
+        assert!(!output.exists());
+
+        fs::write(source.join("profile.tsx"), "export const other = 1;").unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "import type { Profile } from \"./profile\"; export interface User { profile: Profile; }",
+        )
+        .unwrap();
+        let ambiguous_import = UniversalApplication.convert_typescript_dtos(
+            &source,
+            "dto-app",
+            &output,
+            DtoTarget::Rust,
+        );
+        assert!(matches!(
+            ambiguous_import,
+            Err(ApplicationError::Unsupported(message))
+                if message.contains("not a resolvable relative source file")
         ));
         assert!(!output.exists());
         fs::remove_file(source.join("profile.ts")).unwrap();
+        fs::remove_file(source.join("profile.tsx")).unwrap();
 
         fs::write(
             source.join("models.ts"),
