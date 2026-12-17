@@ -226,6 +226,30 @@ fn imports_for_file(
     imports
 }
 
+fn parse_source_file(path: String, source: Vec<u8>) -> Result<Option<ParsedFile>, ProjectError> {
+    let extension = std::path::Path::new(&path)
+        .extension()
+        .and_then(|value| value.to_str());
+    let grammar = match extension {
+        Some("ts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX,
+        _ => return Ok(None),
+    };
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&grammar.into())
+        .map_err(|error| ProjectError::Scan(error.to_string()))?;
+    let tree = parser
+        .parse(&source, None)
+        .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
+    if tree.root_node().has_error() {
+        return Err(ProjectError::Scan(format!(
+            "TypeScript syntax errors block semantic extraction: {path}"
+        )));
+    }
+    Ok(Some(ParsedFile { path, source, tree }))
+}
+
 fn parse_sources(sources: &[(String, Vec<u8>)]) -> Result<Vec<ParsedFile>, ProjectError> {
     if sources.len() > MAX_FILES {
         return Err(ProjectError::Scan(format!(
@@ -233,40 +257,69 @@ fn parse_sources(sources: &[(String, Vec<u8>)]) -> Result<Vec<ParsedFile>, Proje
         )));
     }
     let mut seen = BTreeSet::new();
-    let mut files = Vec::new();
-    for (path, source) in sources {
+    for (path, _) in sources {
         if !seen.insert(path.to_lowercase()) {
             return Err(ProjectError::Scan(format!(
                 "duplicate case-insensitive TypeScript path: {path}"
             )));
         }
-        let extension = std::path::Path::new(path)
-            .extension()
-            .and_then(|value| value.to_str());
-        let grammar = match extension {
-            Some("ts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-            Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX,
-            _ => continue,
-        };
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&grammar.into())
-            .map_err(|error| ProjectError::Scan(error.to_string()))?;
-        let tree = parser
-            .parse(source, None)
-            .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
-        if tree.root_node().has_error() {
-            return Err(ProjectError::Scan(format!(
-                "TypeScript syntax errors block semantic extraction: {path}"
-            )));
-        }
-        files.push(ParsedFile {
-            path: path.clone(),
-            source: source.clone(),
-            tree,
-        });
     }
-    Ok(files)
+
+    let threads = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(sources.len().max(1));
+    if threads <= 1 || sources.len() <= 1 {
+        return sources
+            .iter()
+            .map(|(path, source)| parse_source_file(path.clone(), source.clone()))
+            .filter_map(Result::transpose)
+            .collect();
+    }
+
+    let chunk_size = sources.len().div_ceil(threads);
+    let mut results = std::thread::scope(|scope| {
+        let handles = sources
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_index, chunk)| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, (path, source))| {
+                            (
+                                chunk_index * chunk_size + offset,
+                                parse_source_file(path.clone(), source.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut results = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk) => results.extend(chunk),
+                Err(_) => {
+                    return vec![(
+                        usize::MAX,
+                        Err(ProjectError::Scan(
+                            "TypeScript parser thread panicked".to_string(),
+                        )),
+                    )]
+                }
+            }
+        }
+        results
+    });
+    // Sorting by input index keeps errors and output order deterministic.
+    results.sort_by_key(|(index, _)| *index);
+    results
+        .into_iter()
+        .filter_map(|(_, result)| result.transpose())
+        .collect()
 }
 
 fn plan_declarations<'a>(

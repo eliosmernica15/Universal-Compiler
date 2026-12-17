@@ -70,6 +70,7 @@ enum Commands {
     SpecValidate(PathBuf, bool),
     Plan(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, bool),
     Convert(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, bool),
+    Watch(Option<PathBuf>, Option<PathBuf>, bool, bool),
     Validate(PathBuf, bool, bool, bool, Option<String>),
     Replace(PathBuf, PathBuf, bool, Option<String>),
     Backups(Option<PathBuf>),
@@ -107,6 +108,7 @@ struct ParsedOptions {
     confirmation: Option<String>,
     allow_execution: bool,
     run_validation: bool,
+    once: bool,
     editor: bool,
 }
 
@@ -128,6 +130,7 @@ fn print_help() {
            compatibility <source> <target>\n\
            spec validate <file> [--json]\n\
            plan [path] --spec <file> [--output <path>] [--json]\n\
+           watch [path] --spec <file> [--once] [--json]\n\
            convert [path] --spec <file> [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
@@ -164,6 +167,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
     let mut confirmation = None;
     let mut allow_execution = false;
     let mut run_validation = false;
+    let mut once = false;
     let mut editor = false;
     let mut index = 0;
     while index < args.len() {
@@ -175,6 +179,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
             "--allow-new-output" => allow_mcp_new_output = true,
             "--allow-execution" => allow_execution = true,
             "--run" => run_validation = true,
+            "--once" => once = true,
             "--editor" => editor = true,
             "--allow-destructive" => allow_destructive = true,
             "--spec" | "--output" | "--confirm" | "--destination" => {
@@ -214,6 +219,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
         confirmation: confirmation.take(),
         allow_execution,
         run_validation,
+        once,
         editor,
     })
 }
@@ -250,6 +256,7 @@ fn parse_cli() -> Result<Option<Commands>, String> {
     let confirmation = parsed.confirmation;
     let allow_execution = parsed.allow_execution;
     let run_validation = parsed.run_validation;
+    let once = parsed.once;
     let editor = parsed.editor;
     let option_path = |key: &str| options.get(key).map(PathBuf::from);
     let command = match command.as_str() {
@@ -302,6 +309,10 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         "convert" => {
             let path = one_or_zero_positionals(&positionals, "convert")?;
             Commands::Convert(path, option_path("--spec"), option_path("--output"), json)
+        }
+        "watch" => {
+            let path = one_or_zero_positionals(&positionals, "watch")?;
+            Commands::Watch(path, option_path("--spec"), json, once)
         }
         "validate" if positionals.len() == 1 => Commands::Validate(
             PathBuf::from(&positionals[0]),
@@ -381,6 +392,9 @@ fn parse_cli() -> Result<Option<Commands>, String> {
     }
     if !matches!(command, Commands::Mcp { .. }) && stdio {
         return Err("--stdio is valid only for `mcp`".to_string());
+    }
+    if once && !matches!(command, Commands::Watch(..)) {
+        return Err("--once is valid only for `watch`".to_string());
     }
     if !matches!(command, Commands::Mcp { .. }) && mcp_doctor {
         return Err("--doctor is valid only for `mcp`".to_string());
@@ -1047,6 +1061,7 @@ async fn run() -> Result<(), (i32, String)> {
         Some(Commands::Convert(path, spec, output, json)) => {
             run_convert(&app, path, spec, output, json)
         }
+        Some(Commands::Watch(path, spec, json, once)) => run_watch(&app, path, spec, json, once),
         Some(Commands::Validate(path, json, allow, run, confirmation)) => {
             run_validate(&path, json, allow, run, confirmation.as_deref())
         }
@@ -1681,6 +1696,52 @@ fn run_convert(
         println!("Status: {} (no build was run)", result.data.build_status);
     }
     Ok(())
+}
+
+fn run_watch(
+    app: &UniversalApplication,
+    path: Option<PathBuf>,
+    spec_path: Option<PathBuf>,
+    json: bool,
+    once: bool,
+) -> Result<(), (i32, String)> {
+    let path = resolve_path(path);
+    let spec_path = spec_path.ok_or((
+        EXIT_INVALID_ARGUMENT,
+        "--spec is required for watch mode".to_string(),
+    ))?;
+    let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    app.validate_supported_spec(&spec)
+        .map_err(|error| (EXIT_UNSUPPORTED, error.to_string()))?;
+    let mut last_fingerprint: Option<String> = None;
+    loop {
+        let fingerprint =
+            file_fingerprint(&path).map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+        if last_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+            let plan = app
+                .create_plan(&path, &spec)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "status": "planned",
+                    "schema_version": 1,
+                    "source_fingerprint": fingerprint,
+                    "plan": plan.data
+                }));
+            } else {
+                println!(
+                    "Change detected; plan {} ({})",
+                    plan.data.plan_id, plan.data.compatibility
+                );
+            }
+            last_fingerprint = Some(fingerprint);
+        }
+        if once {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 fn run_validate(

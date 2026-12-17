@@ -7,9 +7,10 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use universal_core::{
     ArchitectureSpec, BinaryOperator, Declaration, DeclarationKind, Envelope, Expression,
@@ -25,6 +26,73 @@ use crate::{write_file, ApplicationError, StagingDirectory, UniversalApplication
 pub enum ModuleTarget {
     PythonDataclasses,
     RustModule,
+}
+
+const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
+const MAX_MODULE_IR_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+struct ModuleIrCacheEntry {
+    key: String,
+    ir: SemanticIr,
+    serialized_size: usize,
+}
+
+static MODULE_IR_CACHE: OnceLock<Mutex<VecDeque<ModuleIrCacheEntry>>> = OnceLock::new();
+
+fn extract_module_ir_cached(
+    source_fingerprint: &str,
+    sources: &[(String, Vec<u8>)],
+) -> Result<(SemanticIr, &'static str), universal_project::ProjectError> {
+    let key = crate::deterministic_plan_id(
+        source_fingerprint,
+        "typescript-module-ir-v1",
+        universal_core::SEMANTIC_IR_VERSION,
+    );
+    let cache = MODULE_IR_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut entries = cache.lock().map_err(|_| {
+            universal_project::ProjectError::Scan("module IR cache lock was poisoned".to_string())
+        })?;
+        if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+            let entry = entries.remove(position).ok_or_else(|| {
+                universal_project::ProjectError::Scan(
+                    "module IR cache entry disappeared".to_string(),
+                )
+            })?;
+            let ir = entry.ir.clone();
+            entries.push_back(entry);
+            return Ok((ir, "hit"));
+        }
+    }
+
+    let ir = extract_typescript_semantic_ir(sources)?;
+    let serialized_size = serde_json::to_vec(&ir)
+        .map_err(|error| universal_project::ProjectError::Scan(error.to_string()))?
+        .len();
+    if serialized_size > MAX_MODULE_IR_CACHE_BYTES {
+        return Ok((ir, "bypass-oversized"));
+    }
+    let mut entries = cache.lock().map_err(|_| {
+        universal_project::ProjectError::Scan("module IR cache lock was poisoned".to_string())
+    })?;
+    let mut total_size = entries
+        .iter()
+        .map(|entry| entry.serialized_size)
+        .sum::<usize>();
+    while entries.len() >= MAX_MODULE_IR_CACHE_ENTRIES
+        || total_size.saturating_add(serialized_size) > MAX_MODULE_IR_CACHE_BYTES
+    {
+        let Some(evicted) = entries.pop_front() else {
+            break;
+        };
+        total_size = total_size.saturating_sub(evicted.serialized_size);
+    }
+    entries.push_back(ModuleIrCacheEntry {
+        key,
+        ir: ir.clone(),
+        serialized_size,
+    });
+    Ok((ir, "miss"))
 }
 
 impl ModuleTarget {
@@ -956,6 +1024,7 @@ pub struct ModuleConversionResult {
     pub target: String,
     pub files: Vec<String>,
     pub declaration_count: usize,
+    pub ir_cache_status: String,
     pub build_status: String,
     pub test_status: String,
 }
@@ -975,6 +1044,7 @@ impl Serialize for ModuleConversionResult {
         state.serialize_field("target", &self.target)?;
         state.serialize_field("files", &self.files)?;
         state.serialize_field("declaration_count", &self.declaration_count)?;
+        state.serialize_field("ir_cache_status", &self.ir_cache_status)?;
         state.serialize_field("build_status", &self.build_status)?;
         state.serialize_field("test_status", &self.test_status)?;
         state.end()
@@ -1094,12 +1164,16 @@ impl UniversalApplication {
             return Err(ApplicationError::SourceChanged);
         }
         let sources = read_typescript_sources(source)?;
-        let ir = extract_typescript_semantic_ir(&sources).map_err(|error| match error {
-            universal_project::ProjectError::Unsupported(message) => {
-                ApplicationError::Unsupported(message)
-            }
-            other => ApplicationError::Project(other),
-        })?;
+        let ir =
+            extract_module_ir_cached(&source_fingerprint, &sources).map_err(
+                |error| match error {
+                    universal_project::ProjectError::Unsupported(message) => {
+                        ApplicationError::Unsupported(message)
+                    }
+                    other => ApplicationError::Project(other),
+                },
+            )?;
+        let (ir, ir_cache_status) = ir;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
         }
@@ -1149,12 +1223,40 @@ impl UniversalApplication {
 
         let mut files = Vec::new();
         let mut report_targets = Vec::new();
-        for (role, target) in &targets {
+        // Independent target backends run on separate threads; the results are
+        // written in the declared target order so output stays deterministic.
+        let generated = std::thread::scope(|scope| {
+            let handles = targets
+                .iter()
+                .map(|(role, target)| {
+                    let role = role.clone();
+                    let target = *target;
+                    let ir = &ir;
+                    scope.spawn(move || (role, target, generate_module_files(target, ir)))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(result) => result,
+                    Err(_) => (
+                        String::new(),
+                        ModuleTarget::RustModule,
+                        Err(PluginError::Failed(
+                            "module generation thread panicked".to_string(),
+                        )),
+                    ),
+                })
+                .collect::<Vec<_>>()
+        });
+        for (role, target, generated) in generated {
+            let role = &role;
+            let target = &target;
             if is_cancelled() {
                 return Err(ApplicationError::Cancelled);
             }
-            let generated = generate_module_files(*target, &ir)
-                .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+            let generated =
+                generated.map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
             let target_root = staging_guard.path().join(role);
             fs::create_dir_all(&target_root)?;
             for file in generated {
@@ -1285,6 +1387,7 @@ impl UniversalApplication {
             target: target_ids.join(","),
             files,
             declaration_count,
+            ir_cache_status: ir_cache_status.to_string(),
             build_status: "not-run".to_string(),
             test_status: "not-run".to_string(),
         };
@@ -1498,6 +1601,29 @@ export function sum(values: number[]): number {
             .unwrap_err();
         assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
         assert!(!rust_output.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parallel_target_generation_is_deterministic_and_caches_the_ir() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("models.ts"), SOURCE).unwrap();
+
+        let first = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("first"))
+            .unwrap();
+        let second = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("second"))
+            .unwrap();
+
+        assert_eq!(
+            first.data.output_fingerprint, second.data.output_fingerprint,
+            "parallel generation must produce identical output"
+        );
+        assert_eq!(second.data.ir_cache_status, "hit");
 
         fs::remove_dir_all(root).unwrap();
     }
