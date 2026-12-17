@@ -5,7 +5,8 @@ and `toolchains doctor` probe the supported local compiler commands. For each pr
 report includes the resolved executable path and a SHA-256 fingerprint when the file is readable
 and no larger than 256 MiB. Missing or un-fingerprintable executables are reported explicitly;
 fingerprinting identifies file contents but does not verify a publisher signature or trusted
-vendor identity. These commands do not change the environment.
+vendor identity. Human-readable output is the default; `doctor --json` returns the structured
+report. These commands do not change the environment.
 
 The confirmed `validate` execution path is intentionally limited:
 

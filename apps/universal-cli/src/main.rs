@@ -1745,13 +1745,70 @@ fn run_doctor(json: bool) -> Result<(), (i32, String)> {
     if json {
         print_json(&value);
     } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value)
-                .unwrap_or_else(|error| { format!("JSON formatting error: {error}") })
-        );
+        println!("{}", format_toolchain_report(&value)?);
     }
     Ok(())
+}
+
+fn format_toolchain_report(value: &serde_json::Value) -> Result<String, (i32, String)> {
+    let toolchains = value
+        .get("toolchains")
+        .and_then(serde_json::Value::as_object)
+        .ok_or((
+            EXIT_INTERNAL_ERROR,
+            "toolchain report is missing its toolchains object".to_string(),
+        ))?;
+    let mut lines = vec!["Local toolchain inventory".to_string()];
+    for (name, toolchain) in toolchains {
+        let status = toolchain
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .ok_or((
+                EXIT_INTERNAL_ERROR,
+                format!("toolchain report is missing the status for {name}"),
+            ))?;
+        lines.push(format!("{}: {status}", name.replace('_', " ")));
+
+        let commands = toolchain
+            .get("commands")
+            .and_then(serde_json::Value::as_object)
+            .ok_or((
+                EXIT_INTERNAL_ERROR,
+                format!("toolchain report is missing the commands for {name}"),
+            ))?;
+        for (command_name, command) in commands {
+            let command_status = command
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .ok_or((
+                    EXIT_INTERNAL_ERROR,
+                    format!("toolchain report is missing the status for {name}/{command_name}"),
+                ))?;
+            let version = command.get("version").and_then(serde_json::Value::as_str);
+            match version {
+                Some(version) => {
+                    lines.push(format!("  {command_name}: {command_status} - {version}"))
+                }
+                None => lines.push(format!("  {command_name}: {command_status}")),
+            }
+
+            if let Some(identity) = command.get("executable_identity") {
+                if let Some(path) = identity.get("path").and_then(serde_json::Value::as_str) {
+                    lines.push(format!("    executable: {path}"));
+                }
+                if let Some(sha256) = identity.get("sha256").and_then(serde_json::Value::as_str) {
+                    lines.push(format!("    SHA-256: {sha256}"));
+                }
+                if let Some(diagnostic) = identity
+                    .get("diagnostic")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    lines.push(format!("    identity: unavailable - {diagnostic}"));
+                }
+            }
+        }
+    }
+    Ok(lines.join("\n"))
 }
 
 fn toolchains_value() -> serde_json::Value {
@@ -1844,7 +1901,7 @@ fn probe_version(program: &str, argument: &str) -> serde_json::Value {
             return serde_json::json!({
                 "status":"not-detected",
                 "version":null,
-                "executable_identity":executable_identity(executable.as_deref())
+                "executable_identity":executable_identity(None)
             })
         }
         Err(error) => {
@@ -1944,13 +2001,12 @@ fn executable_candidates(
         let extensions = path_ext
             .map(|extensions| extensions.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-        std::iter::once(base.clone())
-            .chain(
-                extensions
-                    .split(';')
-                    .filter(|extension| !extension.is_empty())
-                    .map(|extension| base.with_extension(extension.trim_start_matches('.'))),
-            )
+        extensions
+            .split(';')
+            .filter(|extension| {
+                extension.eq_ignore_ascii_case(".COM") || extension.eq_ignore_ascii_case(".EXE")
+            })
+            .map(|extension| base.with_extension(extension.trim_start_matches('.')))
             .collect()
     }
     #[cfg(not(windows))]
@@ -5256,12 +5312,17 @@ mod tests {
     #[test]
     fn toolchain_doctor_fingerprints_the_resolved_executable() {
         let root = temporary_root();
-        let executable = root.join("compiler");
+        let executable = root.join("compiler.exe");
         let contents = b"sample compiler binary";
         std::fs::write(&executable, contents).unwrap();
+        let program = if cfg!(windows) {
+            "compiler"
+        } else {
+            "compiler.exe"
+        };
 
         let resolved = resolve_executable_from_path(
-            "compiler",
+            program,
             Some(root.as_os_str()),
             Some(std::ffi::OsStr::new(".EXE;.CMD")),
         )
@@ -5282,6 +5343,64 @@ mod tests {
         assert_eq!(missing["sha256"], serde_json::Value::Null);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toolchain_path_resolution_does_not_misidentify_command_shims() {
+        let root = temporary_root();
+        std::fs::write(root.join("npm"), b"shim without an executable extension").unwrap();
+        std::fs::write(root.join("npm.cmd"), b"@echo off").unwrap();
+
+        assert!(resolve_executable_from_path(
+            "npm",
+            Some(root.as_os_str()),
+            Some(std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD"))
+        )
+        .is_none());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn toolchain_doctor_formats_human_readable_inventory() {
+        let report = serde_json::json!({
+            "toolchains": {
+                "rust": {
+                    "status": "detected",
+                    "commands": {
+                        "rustc": {
+                            "status": "detected",
+                            "version": "rustc 1.90.0",
+                            "executable_identity": {
+                                "status": "fingerprinted",
+                                "path": "C:/tools/rustc.exe",
+                                "sha256": "abc123"
+                            }
+                        }
+                    }
+                },
+                "dart_flutter": {
+                    "status": "partially-probed",
+                    "commands": {
+                        "flutter": {
+                            "status": "not-probed",
+                            "version": null,
+                            "reason": "probe intentionally skipped"
+                        }
+                    }
+                }
+            }
+        });
+
+        let output = format_toolchain_report(&report).unwrap();
+        assert!(output.starts_with("Local toolchain inventory\n"));
+        assert!(output.contains("rust: detected"));
+        assert!(output.contains("rustc: detected - rustc 1.90.0"));
+        assert!(output.contains("executable: C:/tools/rustc.exe"));
+        assert!(output.contains("SHA-256: abc123"));
+        assert!(output.contains("flutter: not-probed"));
+        assert!(!output.contains('{'));
     }
 
     #[test]

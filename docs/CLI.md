@@ -27,8 +27,8 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `history [directory]` | List persisted scaffold/conversion manifests under a bounded scan (100,000 directory entries, 64 levels, 10,000 manifests, 32 MiB total manifest data); ignores build/dependency/cache directories. |
 | `report [path] [--json]` | Read the four bounded report artifacts from one generated output directory and enforce the startup/output path boundary. |
 | `restore <backup-path> --destination <path> --allow-destructive --confirm UNIVERSAL-RESTORE-CONFIRMED` | Restore a retained backup. |
-| `doctor [--json]` | Probe local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, and Dart commands; distinguishes detected, missing, and failed probes without installing anything. Flutter version probing is skipped to avoid implicit SDK bootstrap. |
-| `toolchains list` / `toolchains doctor` | Same local toolchain inventory as `doctor`. |
+| `doctor [--json]` | Probe local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, and Dart commands; prints grouped human-readable output by default and schema-versioned JSON with `--json`. Distinguishes detected, missing, and failed probes without installing anything. Flutter version probing is skipped to avoid implicit SDK bootstrap. |
+| `toolchains list` / `toolchains doctor` | Same human-readable local toolchain inventory as `doctor`. |
 | `toolchains install <toolchain-id>` | Fail closed; reports that installation is unavailable and never executes an installer. |
 | `mcp --stdio` | Start read-only MCP tools on stdio; new-output conversion is disabled. |
 | `mcp --stdio --allow-new-output` | Explicitly enable bounded, startup-root-confined DTO conversion jobs; replacement, restore, installs, and command execution remain unavailable. |
