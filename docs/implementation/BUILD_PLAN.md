@@ -269,16 +269,20 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
 - Added `docs/SEMANTIC-COMPATIBILITY.md`: a per-construct table for TS-Py, TS-Rs and
   Py-Rs (plus DTO slices), classified as preserved with behavior evidence, documented
   restriction, explicitly rejected, or not implemented. Unproven cases are not promoted.
-- Empirical probes found four cases where the Rust backend published uncompilable or
+- Empirical probes found several cases where the Rust backend published uncompilable or
   unfaithful code. It now refuses: indexing (numeric indices are not `usize`; `String`
   indexing has no faithful equivalent), `&&`/`||` (Rust is boolean-only while
   Python/TypeScript return operands), literal zero divisors (Python raises; Rust returns
-  infinity), and non-`Copy` let-bindings from an identifier (Rust moves where
-  Python/TypeScript alias). A regression test asserts each case fails with no output.
+  infinity), non-`Copy` let-bindings from an identifier (Rust moves where
+  Python/TypeScript alias), non-boolean conditions (numeric/collection truthiness differs
+  between Python and JavaScript), and integer literals outside `i64`. Proven boolean
+  conditions still convert. `Option` equality and optional returns now lower to
+  `is_none()`/`is_some()` and `None`/`Some(..)`; regression tests assert refusals publish
+  nothing and that the accepted cases compile with `rustc`.
 - Remaining: full audit suites for every advertised subset, fixes or refusals for
   map iteration order, Python-target aliasing/truthiness, integer precision/overflow,
   and minimized regressions for every newly discovered semantic bug.
-- Verification: full workspace suite green locally (166 tests, 32 suites), fmt, check and
+- Verification: full workspace suite green locally (168 tests, 32 suites), fmt, check and
   Clippy clean; no dependency change since the last green `cargo deny`/`cargo audit`.
 - Next exact task: Phase 7 IR review - evaluate generic declaration parameters and
   constraints, first-class interface/trait declarations, pattern matching beyond literal

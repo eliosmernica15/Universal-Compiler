@@ -47,15 +47,15 @@ covered separately at the end.
 
 | Construct | TS-Py | TS-Rs | Py-Rs | Restriction / evidence |
 |---|---|---|---|---|
-| Non-boolean truthiness in conditions | R | X | R | Array/collection truthiness is refused by the TypeScript frontend; Python truthiness (empty list is false) differs from JavaScript (empty array is true) in the Python target. |
+| Non-boolean truthiness in conditions | R | X | R | The Rust backend accepts only syntactically boolean conditions (comparisons, booleans, `!`, and identifiers/locals declared boolean); numeric or collection conditions are refused. Array/collection truthiness is also refused by the TypeScript frontend. Python truthiness (empty list is false) differs from JavaScript (empty array is true) in the Python target. |
 | `&&` / `\|\|` / `and` / `or` returning operands | R | X | X | Rust `&&`/`||` are boolean-only. The Rust backend now refuses them instead of emitting uncompilable code. Python `and`/`or` return operands but use Python truthiness. |
 | Division `/` | P | R | R | Rust emits `f64` division, matching Python/JavaScript float results for small numbers. Precision above 2^53 and division by zero differ (`ZeroDivisionError` vs infinity); a literal zero divisor is refused (`X`). |
 | Floor division `//` and `%` | N | N | N | Not represented in the IR; refused. |
-| Integer width and overflow | R | R | R | Python integers are arbitrary precision; Rust uses fixed-width integers. Overflow panics in debug builds and wraps in release. No range proof is performed. |
+| Integer width and overflow | R | R | R | Python integers are arbitrary precision; Rust uses fixed-width integers. Overflow panics in debug builds and wraps in release. No range proof is performed. Integer literals that cannot fit `i64` are refused (`X`). |
 | Indexing `value[index]` | P | X | X | Rust refused: JS/Python numeric indices are not `usize` and `String` indexing has no faithful equivalent. Element types are not tracked. |
 | String indexing and slicing | R | X | N | Python target string indexing works; Rust refuses. Slicing is not represented. |
 | Collection/object aliasing and mutation | R | X | X | Python/JavaScript assignment aliases heap values. Rust moves non-`Copy` values, so binding from an identifier with a non-`Copy` type is refused; index assignment is refused. |
-| `None`/`null`/`undefined` equality | P | P | P | Option equality is preserved; JS `null` versus `undefined` identity is not. |
+| `None`/`null`/`undefined` equality | P | P | P | `x == None` lowers to `is_none()`/`is_some()`; optional returns of `None` and literals lower to `None`/`Some(..)`. Returning an identifier from an optional function is refused because it may already be an `Option`. JS `null` versus `undefined` identity is not preserved. |
 | Identity (`is`, `===` on objects) | N | N | N | Not represented. |
 | Membership (`in`) | N | N | N | Not represented. |
 | Default arguments | X | X | X | Python frontend rejects defaults. |
@@ -85,8 +85,12 @@ covered separately at the end.
   truthiness edge cases.
 - Object/array aliasing in the Python target.
 - Map iteration ordering.
-- Python arbitrary-precision arithmetic and Rust overflow behavior.
+- Python arbitrary-precision arithmetic and Rust runtime overflow behavior.
 - Full property-based semantic comparison between source and generated code.
 
 Every newly discovered semantic bug should become a minimized regression
-fixture and either be fixed or explicitly refused.
+fixture and either be fixed or explicitly refused. The Rust-lowering probes in
+this audit found and closed: indexing, operand-returning logical operators,
+literal zero divisors, non-`Copy` aliasing bindings, numeric conditions,
+out-of-range integer literals, and `Option` equality/return handling. Each is
+covered by a regression test in `universal-application`.

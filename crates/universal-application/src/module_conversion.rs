@@ -216,6 +216,21 @@ impl ModuleTarget {
     }
 }
 
+/// Marker key recording that a declaration has boolean type. This keeps the
+/// boolean set inside the existing name map instead of threading a second map
+/// through every lowering function.
+fn boolean_marker(declaration_id: &str) -> String {
+    format!("@bool:{declaration_id}")
+}
+
+fn is_boolean_type(ty: &TypeRef) -> bool {
+    matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Boolean))
+}
+
+fn record_boolean(names: &mut BTreeMap<String, String>, id: &str) {
+    names.insert(boolean_marker(id), String::new());
+}
+
 fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
     let mut names = BTreeMap::new();
     for module in &ir.modules {
@@ -223,6 +238,9 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
             names.insert(declaration.id.clone(), declaration.name.clone());
             match &declaration.kind {
                 DeclarationKind::Function(function) => {
+                    if is_boolean_type(&function.return_type) {
+                        record_boolean(&mut names, &declaration.id);
+                    }
                     for parameter in &function.parameters {
                         names.insert(
                             parameter.id.clone(),
@@ -232,6 +250,9 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                                 parameter.name.clone()
                             },
                         );
+                        if is_boolean_type(&parameter.ty) {
+                            record_boolean(&mut names, &parameter.id);
+                        }
                     }
                     if let Some(body) = &function.body {
                         collect_statement_names(body, &mut names);
@@ -241,12 +262,18 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                     TypeDefinition::Struct { fields } => {
                         for field in fields {
                             names.insert(field.id.clone(), field.name.clone());
+                            if is_boolean_type(&field.ty) {
+                                record_boolean(&mut names, &field.id);
+                            }
                         }
                     }
                     TypeDefinition::Enum { variants } => {
                         for variant in variants {
                             for field in &variant.fields {
                                 names.insert(field.id.clone(), field.name.clone());
+                                if is_boolean_type(&field.ty) {
+                                    record_boolean(&mut names, &field.id);
+                                }
                             }
                         }
                     }
@@ -256,7 +283,11 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                     for member in &class.members {
                         names.insert(member.id.clone(), member.name.clone());
                         match &member.kind {
-                            ClassMemberKind::Field { .. } => {}
+                            ClassMemberKind::Field { ty, .. } => {
+                                if is_boolean_type(ty) {
+                                    record_boolean(&mut names, &member.id);
+                                }
+                            }
                             ClassMemberKind::Method(function)
                             | ClassMemberKind::Constructor(function) => {
                                 for parameter in &function.parameters {
@@ -268,6 +299,9 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                                             parameter.name.clone()
                                         },
                                     );
+                                    if is_boolean_type(&parameter.ty) {
+                                        record_boolean(&mut names, &parameter.id);
+                                    }
                                 }
                                 if let Some(body) = &function.body {
                                     collect_statement_names(body, &mut names);
@@ -292,6 +326,9 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
         }
         StatementKind::Let { binding, .. } => {
             names.insert(binding.id.clone(), binding.name.clone());
+            if binding.ty.as_ref().is_some_and(is_boolean_type) {
+                record_boolean(names, &binding.id);
+            }
         }
         StatementKind::Expression { .. } | StatementKind::Return { .. } => {}
         StatementKind::If {
@@ -316,6 +353,9 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
         }
         StatementKind::ForEach { binding, body, .. } => {
             names.insert(binding.id.clone(), binding.name.clone());
+            if binding.ty.as_ref().is_some_and(is_boolean_type) {
+                record_boolean(names, &binding.id);
+            }
             collect_statement_names(body, names);
         }
         StatementKind::Throw { .. } => {}
@@ -562,12 +602,54 @@ fn literal_is_zero(expression: &Expression) -> bool {
     }
 }
 
+/// Rust conditions must be `bool`. Python and JavaScript accept numbers,
+/// strings, collections and `None`, whose truthiness differs between the two
+/// languages, so only syntactically boolean expressions are accepted until
+/// types are tracked.
+fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+    match &expression.kind {
+        ExpressionKind::Literal {
+            value: LiteralValue::Boolean(_),
+        }
+        | ExpressionKind::Binary {
+            operator:
+                BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::LessThan
+                | BinaryOperator::LessThanOrEqual
+                | BinaryOperator::GreaterThan
+                | BinaryOperator::GreaterThanOrEqual,
+            ..
+        } => rust_expression(expression, names),
+        ExpressionKind::Unary {
+            operator: universal_core::UnaryOperator::Not,
+            operand,
+        } => Some(format!("!({})", rust_condition(operand, names)?)),
+        ExpressionKind::Identifier { declaration_id }
+            if names.contains_key(&boolean_marker(declaration_id)) =>
+        {
+            names.get(declaration_id).cloned()
+        }
+        _ => None,
+    }
+}
+
 fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
     Some(match &expression.kind {
         ExpressionKind::Literal { value } => match value {
             LiteralValue::Unit => "()".to_string(),
             LiteralValue::Boolean(value) => value.to_string(),
-            LiteralValue::Integer(value) => value.clone(),
+            LiteralValue::Integer(value) => {
+                // Rust integers are fixed-width; an out-of-range literal would
+                // not compile and cannot preserve Python's arbitrary precision.
+                if value
+                    .parse::<i128>()
+                    .map_or(true, |number| number > i64::MAX as i128)
+                {
+                    return None;
+                }
+                value.clone()
+            }
             LiteralValue::Float(value) => rust_float_literal(value),
             LiteralValue::String(value) => {
                 format!("String::from({})", serde_json::to_string(value).ok()?)
@@ -598,6 +680,30 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             // infinity. A literal zero divisor is always unsafe.
             if matches!(operator, BinaryOperator::Divide) && literal_is_zero(right) {
                 return None;
+            }
+            // `Option<T> == None` is not `Option<T> == ()` in Rust.
+            let unit_on_right = matches!(
+                right.kind,
+                ExpressionKind::Literal {
+                    value: LiteralValue::Unit
+                }
+            );
+            let unit_on_left = matches!(
+                left.kind,
+                ExpressionKind::Literal {
+                    value: LiteralValue::Unit
+                }
+            );
+            if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
+                && unit_on_right != unit_on_left
+            {
+                let operand = if unit_on_right { left } else { right };
+                let rendered = rust_expression(operand, names)?;
+                return Some(if matches!(operator, BinaryOperator::Equal) {
+                    format!("({rendered}).is_none()")
+                } else {
+                    format!("({rendered}).is_some()")
+                });
             }
             let left_is_string = matches!(
                 &left.kind,
@@ -964,6 +1070,7 @@ fn rust_block(
     lines: &mut Vec<String>,
     names: &BTreeMap<String, String>,
     assigned: &std::collections::BTreeSet<String>,
+    return_ty: Option<&TypeRef>,
 ) -> Option<()> {
     fn push_lines(
         statement: &Statement,
@@ -971,12 +1078,13 @@ fn rust_block(
         lines: &mut Vec<String>,
         names: &BTreeMap<String, String>,
         assigned: &std::collections::BTreeSet<String>,
+        return_ty: Option<&TypeRef>,
     ) -> Option<()> {
         let prefix = "    ".repeat(indent);
         match &statement.kind {
             StatementKind::Block { statements } => {
                 for statement in statements {
-                    push_lines(statement, indent, lines, names, assigned)?;
+                    push_lines(statement, indent, lines, names, assigned, return_ty)?;
                 }
             }
             StatementKind::Let {
@@ -1014,10 +1122,27 @@ fn rust_block(
                 lines.push(format!("{prefix}{};", rust_expression(expression, names)?))
             }
             StatementKind::Return { value } => match value {
-                Some(value) => lines.push(format!(
-                    "{prefix}return {};",
-                    rust_expression(value, names)?
-                )),
+                Some(value) => {
+                    // An optional return needs the Option variant: `None` for
+                    // unit and `Some(..)` for literals. Other expressions could
+                    // already be `Option`, which cannot be distinguished here.
+                    let rendered = if return_ty
+                        .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Optional(_)))
+                    {
+                        match &value.kind {
+                            ExpressionKind::Literal {
+                                value: LiteralValue::Unit,
+                            } => "None".to_string(),
+                            ExpressionKind::Literal { .. } => {
+                                format!("Some({})", rust_expression(value, names)?)
+                            }
+                            _ => return None,
+                        }
+                    } else {
+                        rust_expression(value, names)?
+                    };
+                    lines.push(format!("{prefix}return {rendered};"))
+                }
                 None => lines.push(format!("{prefix}return;")),
             },
             StatementKind::If {
@@ -1027,22 +1152,22 @@ fn rust_block(
             } => {
                 lines.push(format!(
                     "{prefix}if {} {{",
-                    rust_expression(condition, names)?
+                    rust_condition(condition, names)?
                 ));
-                push_lines(then_branch, indent + 1, lines, names, assigned)?;
+                push_lines(then_branch, indent + 1, lines, names, assigned, return_ty)?;
                 lines.push(format!("{prefix}}}"));
                 if let Some(branch) = else_branch {
                     lines.push(format!("{prefix}else {{"));
-                    push_lines(branch, indent + 1, lines, names, assigned)?;
+                    push_lines(branch, indent + 1, lines, names, assigned, return_ty)?;
                     lines.push(format!("{prefix}}}"));
                 }
             }
             StatementKind::While { condition, body } => {
                 lines.push(format!(
                     "{prefix}while {} {{",
-                    rust_expression(condition, names)?
+                    rust_condition(condition, names)?
                 ));
-                push_lines(body, indent + 1, lines, names, assigned)?;
+                push_lines(body, indent + 1, lines, names, assigned, return_ty)?;
                 lines.push(format!("{prefix}}}"));
             }
             StatementKind::Assignment { target, value } => lines.push(format!(
@@ -1057,18 +1182,18 @@ fn rust_block(
                 body,
             } => {
                 if let Some(initializer) = initializer {
-                    push_lines(initializer, indent, lines, names, assigned)?;
+                    push_lines(initializer, indent, lines, names, assigned, return_ty)?;
                 }
                 let condition = match condition
                     .as_ref()
-                    .map(|condition| rust_expression(condition, names))
+                    .map(|condition| rust_condition(condition, names))
                 {
                     Some(Some(condition)) => condition,
                     Some(None) => return None,
                     None => "true".to_string(),
                 };
                 lines.push(format!("{prefix}while {condition} {{"));
-                push_lines(body, indent + 1, lines, names, assigned)?;
+                push_lines(body, indent + 1, lines, names, assigned, return_ty)?;
                 if let Some(update) = update {
                     lines.push(format!(
                         "{}{};",
@@ -1088,7 +1213,7 @@ fn rust_block(
                     binding.name,
                     rust_expression(iterable, names)?
                 ));
-                push_lines(body, indent + 1, lines, names, assigned)?;
+                push_lines(body, indent + 1, lines, names, assigned, return_ty)?;
                 lines.push(format!("{prefix}}}"));
             }
             StatementKind::Break => lines.push(format!("{prefix}break;")),
@@ -1143,7 +1268,7 @@ fn rust_block(
                         case.statements.len()
                     };
                     for statement in &case.statements[..count] {
-                        push_lines(statement, indent + 1, lines, names, assigned)?;
+                        push_lines(statement, indent + 1, lines, names, assigned, return_ty)?;
                     }
                     lines.push(format!("{prefix}}}"));
                 }
@@ -1151,7 +1276,7 @@ fn rust_block(
         }
         Some(())
     }
-    push_lines(statement, indent, lines, names, assigned)?;
+    push_lines(statement, indent, lines, names, assigned, return_ty)?;
     Some(())
 }
 
@@ -1258,7 +1383,15 @@ fn rust_function(
         )
     };
     let mut lines = vec![signature];
-    rust_block(body, 1, &mut lines, names, &assigned).ok_or_else(|| {
+    rust_block(
+        body,
+        1,
+        &mut lines,
+        names,
+        &assigned,
+        Some(&function.return_type),
+    )
+    .ok_or_else(|| {
         PluginError::Unsupported(format!(
             "no Rust statement mapping for the body of `{}`",
             declaration.name
@@ -1497,7 +1630,15 @@ fn rust_method(
     }
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
-    rust_block(body, indent + 1, &mut lines, names, &assigned).ok_or_else(|| {
+    rust_block(
+        body,
+        indent + 1,
+        &mut lines,
+        names,
+        &assigned,
+        Some(&function.return_type),
+    )
+    .ok_or_else(|| {
         PluginError::Unsupported(format!("no Rust statement mapping for method `{name}`"))
     })?;
     lines.push(format!("{prefix}}}"));
@@ -4055,6 +4196,10 @@ export function classify(value: number): string {
                 "collection alias",
                 "export function probe(values: number[]): number[] { let copy: number[] = values; return copy; }\n",
             ),
+            (
+                "non-boolean condition",
+                "export function check(value: number): number { if (value) { return 1; } return 0; }\n",
+            ),
         ];
         for (index, (label, text)) in cases.iter().enumerate() {
             fs::write(source.join("models.ts"), text).unwrap();
@@ -4068,6 +4213,122 @@ export function classify(value: number): string {
             );
             assert!(!output.exists(), "{label}: output must not be published");
         }
+
+        // Boolean identifiers are provably valid Rust conditions.
+        fs::write(
+            source.join("models.ts"),
+            "export function check(flag: boolean): number { if (flag) { return 1; } return 0; }\n",
+        )
+        .unwrap();
+        let boolean_output = root.join("boolean-condition");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &rust_spec, &boolean_output)
+            .unwrap();
+        let generated = fs::read_to_string(boolean_output.join("backend/models.rs")).unwrap();
+        assert!(generated.contains("if flag {"), "{generated}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_unfaithful_python_rust_lowering_for_big_integers_and_truthy_conditions() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let rust_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "python-semantic-refusal".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let cases = [
+            (
+                "big integer",
+                "def big() -> int:\n    return 9223372036854775808\n",
+            ),
+            (
+                "numeric if",
+                "def check(value: int) -> int:\n    if value:\n        return 1\n    return 0\n",
+            ),
+            (
+                "numeric while",
+                "def count(value: int) -> int:\n    while value:\n        value = value - 1\n    return 0\n",
+            ),
+        ];
+        for (index, (label, text)) in cases.iter().enumerate() {
+            fs::write(source.join("models.py"), text).unwrap();
+            let output = root.join(format!("out-{index}"));
+            let error = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &rust_spec, &output)
+                .unwrap_err();
+            assert!(
+                matches!(error, ApplicationError::Unsupported(_)),
+                "{label}: {error}"
+            );
+            assert!(!output.exists(), "{label}: output must not be published");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn optional_none_comparisons_and_returns_lower_to_rust_option_semantics() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.py"),
+            "def check(value: int | None) -> bool:\n    return value == None\n\ndef maybe(flag: bool) -> int | None:\n    if flag:\n        return 1\n    return None\n",
+        )
+        .unwrap();
+        let output = root.join("generated");
+        UniversalApplication
+            .convert_typescript_module_for_spec(
+                &source,
+                &ArchitectureSpec {
+                    schema_version: 1,
+                    project_name: "optional-none".to_string(),
+                    mode: "convert".to_string(),
+                    targets: BTreeMap::from([(
+                        "backend".to_string(),
+                        TargetSpec {
+                            language: "rust".to_string(),
+                            framework: Some("module".to_string()),
+                            platform: Some("library".to_string()),
+                        },
+                    )]),
+                    output_strategy: "new-directory".to_string(),
+                },
+                &output,
+            )
+            .unwrap();
+        let generated = fs::read_to_string(output.join("backend/models.rs")).unwrap();
+        assert!(generated.contains(".is_none()"), "{generated}");
+        assert!(generated.contains("return None;"), "{generated}");
+        let compile = std::process::Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--crate-name=universal_optional_none",
+                "--out-dir",
+            ])
+            .arg(&root)
+            .arg(output.join("backend/models.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
