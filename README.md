@@ -9,10 +9,11 @@ It does not contain an AI model and does not send source code to hosted services
 > module trees (interfaces, aliases, enums, classes, typed functions), an rmcp-based MCP stdio
 > server with SEP-2663 tasks, progress, elicitation, external-client acceptance tests and
 > workspace-scoped authorization, journaled transactions with recovery, and a process-isolated
-> dynamic plugin runtime that can participate in conversion are implemented. General,
-> semantics-preserving project-wide conversion across languages is not implemented. Languages
-> other than TypeScript are identified from manifests and extensions but have no semantic
-> frontend yet.
+> dynamic plugin runtime that can participate in conversion are implemented. A Python semantic
+> frontend (partial) parses Python into the shared IR, and Python → Rust conversion is verified
+> by executing both the source and the generated program. General, semantics-preserving
+> project-wide conversion across all languages is not implemented. Languages other than
+> TypeScript and Python are identified from manifests and extensions only.
 
 ## Build and run
 

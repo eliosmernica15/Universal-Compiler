@@ -76,6 +76,41 @@ Starting commit `c319b32`; 135 tests reproduced at the start (31 suites, all pas
 - Fixtures, benchmarks, fuzzing: NOT STARTED beyond the existing tests and the IR property test.
 - Verification: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (139 tests, 31 suites), `cargo deny check`, and `cargo audit` pass locally on Windows. Remote CI remains BLOCKED by the GitHub account billing/runner limitation.
 
+## Phase 4 handoff (session ended at `8d45b88`)
+
+Phase 4 was started but not completed in the session that began at `8d45b88`. Baseline was
+re-confirmed (139 tests, 31 suites, fmt and Clippy clean), and the README's stale statement about
+non-TypeScript frontends was corrected to describe the partial Python frontend.
+
+Remaining Phase 4 work, in priority order, with nothing marked complete:
+
+1. Dynamic plugin frontend dispatch: NOT STARTED. Extend `ExternalBackend`-style injection with a
+   frontend trait, a `frontend.parse` protocol method returning IR plus diagnostics/features,
+   host-side IR and source-reference validation, and a fixture frontend plugin used by a real
+   conversion.
+2. Dependency-resolver plugin dispatch: NOT STARTED. Protocol method returning validated
+   source-to-target mappings with versions, compatibility and conflicts; wire into the wizard and
+   reports; fixture plugin with an end-to-end test.
+3. Validator plugin dispatch: NOT STARTED. Read-only staged-output access, structured diagnostics,
+   blocking errors that prevent publication; fixture validator that blocks a deliberately invalid
+   output.
+4. MCP Python workflow acceptance test: NOT STARTED. An independent rmcp client must drive
+   Python analysis, planning, task start/progress/result, diagnostics, cancellation, restart
+   recovery and authorization boundaries.
+5. Checked-in realistic multi-file fixture projects A–F: NOT STARTED. Existing tests build
+   temporary fixtures inline instead.
+6. Semantic-difference audit suites for Python→Rust (integer width, floor division/remainder,
+   truthiness of `and`/`or`, collection ordering/aliasing, string indexing) and TypeScript→Python/
+   Rust: IN PROGRESS. Current code refuses array truthiness, switch fallthrough, Rust field
+   mutation, Rust async, and ambiguous dataclass inheritance; the full audit and dedicated
+   compatibility suites remain.
+7. IR completion (generic declaration parameters/constraints, interface/trait declarations,
+   map/set expressions), plugin developer specification, fuzzing and benchmarks: NOT STARTED.
+
+Verification of any completed item must run the full local suite (`cargo fmt --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`,
+`cargo deny check`, `cargo audit`) on Windows. Linux/macOS verification remains BLOCKED.
+
 This checkpoint does not mark the master plan complete. Continue milestone work while clearly
 distinguishing implemented partial conversion and protocol subsets from the broader capabilities
 that remain unavailable.
