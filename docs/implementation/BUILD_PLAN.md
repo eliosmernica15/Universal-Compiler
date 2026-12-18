@@ -246,10 +246,28 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
   mark semantic conversion as partial instead of absent.
 - Remaining fixture families A, B, C (broader), D, E and F are still Phase 5 work.
 
-Remaining master-plan phases (5-14) are NOT STARTED or PARTIAL: checked-in fixtures A-F,
-semantic preservation audit, IR completion, fuzzing/benchmarks, CLI audit,
-security/transaction audit, cross-platform CI, release engineering, PR/main merge (requires
-explicit owner authorization) and post-merge verification.
+### Phase 5 - checked-in real-world fixtures: IMPLEMENTED for A-F
+
+- `apps/universal-cli/tests/fixtures/` now contains an indexed, documented set:
+  A `typescript_multimodule` (multi-file relative imports, interfaces, enum, typed
+  functions, control flow; Python target executed, Rust target compiled),
+  B `python_multipackage` (package modules, relative imports, dataclass, enum, typed
+  functions, loops; Rust target compiled), C `typescript_unsupported` and
+  `python_unsupported` (structured refusal, no output), D `plugin_frontend` (fixture
+  process returns real IR consumed by a backend), E `plugin_resolver` (valid mapping plus
+  malformed response), and F `plugin_validator` (plain/warn/invalid/malformed/downgrade/
+  escape).
+- Every fixture has a README with intent and expected behavior and is exercised by an
+  automated test asserting observable output, not file existence.
+- Gaps: the fixtures are small and focused rather than large "real-world" applications,
+  and provider plugin kinds still have no runtime fixtures.
+- Verification: full workspace suite green locally (165 tests, 32 suites), fmt, check and
+  Clippy clean; no dependency change since the previous `cargo deny`/`cargo audit` runs.
+
+Remaining master-plan phases (6-14) are NOT STARTED: semantic preservation audit, IR
+completion, fuzzing/benchmarks, CLI audit, security/transaction audit, cross-platform CI,
+release engineering, PR/main merge (requires explicit owner authorization) and post-merge
+verification.
 
 ## Major risks
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added the indexed checked-in fixture families A-F (TypeScript multi-module, Python
+  multi-package, unsupported semantics, frontend plugin, dependency resolver and
+  validator) and integration tests that execute generated Python, compile generated
+  Rust, or assert structured refusal without publication.
 - Added an independent rmcp-client Python-to-Rust MCP acceptance workflow covering discovery,
   analysis, compatibility, planning, tasks with progress, report retrieval, Rust compilation,
   unsupported-source refusal, cancellation, output confinement, approval rejection and restart

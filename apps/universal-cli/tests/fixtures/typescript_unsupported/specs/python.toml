@@ -1,0 +1,13 @@
+schema_version = 1
+
+[project]
+name = "typescript-unsupported"
+mode = "convert"
+
+[targets.backend]
+language = "python"
+framework = "dataclasses"
+platform = "server"
+
+[output]
+strategy = "new-directory"

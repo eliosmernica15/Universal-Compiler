@@ -1,0 +1,7 @@
+{
+  "name": "resolver-malformed-fixture",
+  "private": true,
+  "dependencies": {
+    "malformed-package": "1.0.0"
+  }
+}

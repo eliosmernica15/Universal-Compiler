@@ -1,0 +1,8 @@
+{
+  "name": "resolver-fixture",
+  "private": true,
+  "dependencies": {
+    "express": "^4.18.0",
+    "unknown-package": "1.0.0"
+  }
+}

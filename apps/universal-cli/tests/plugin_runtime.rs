@@ -34,6 +34,16 @@ fn state_environment(root: &Path) -> (&'static str, PathBuf) {
     }
 }
 
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn copy_fixture(source: &str, destination: &Path) {
+    std::fs::copy(fixture_path(source), destination).unwrap();
+}
+
 fn write_bundle(root: &Path, fixture: &Path, id: &str, kind: &str) -> PathBuf {
     let bundle = root.join(format!("bundle-{id}"));
     std::fs::create_dir_all(bundle.join("bin")).unwrap();
@@ -196,7 +206,10 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
     );
     let fixture_source = root.join("fixture-source");
     std::fs::create_dir(&fixture_source).unwrap();
-    std::fs::write(fixture_source.join("input.fixture"), "fixture source\n").unwrap();
+    copy_fixture(
+        "plugin_frontend/input.fixture",
+        &fixture_source.join("input.fixture"),
+    );
     let module_spec = root.join("module.toml");
     std::fs::write(
         &module_spec,
@@ -247,16 +260,14 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
     );
     let resolver_source = root.join("resolver-source");
     std::fs::create_dir(&resolver_source).unwrap();
-    std::fs::write(
-        resolver_source.join("models.ts"),
-        "export interface Resolved { id: string; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        resolver_source.join("package.json"),
-        r#"{"dependencies":{"express":"^4.18.0","unknown-package":"1.0.0"}}"#,
-    )
-    .unwrap();
+    copy_fixture(
+        "plugin_resolver/valid/models.ts",
+        &resolver_source.join("models.ts"),
+    );
+    copy_fixture(
+        "plugin_resolver/valid/package.json",
+        &resolver_source.join("package.json"),
+    );
     let resolver_spec = root.join("resolver.toml");
     std::fs::write(
         &resolver_spec,
@@ -336,11 +347,10 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
     assert!(report.contains("## Dependency mapping"), "{report}");
     assert!(report.contains("fixture-express-pip"), "{report}");
 
-    std::fs::write(
-        resolver_source.join("package.json"),
-        r#"{"dependencies":{"malformed-package":"1.0.0"}}"#,
-    )
-    .unwrap();
+    copy_fixture(
+        "plugin_resolver/malformed/package.json",
+        &resolver_source.join("package.json"),
+    );
     let rejected_output = root.join("resolver-rejected");
     let rejected = run(
         &root,
@@ -386,12 +396,11 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
         "schema_version = 1\n\n[project]\nname = \"validator-conversion\"\nmode = \"convert\"\n\n[targets.backend]\nlanguage = \"python\"\nframework = \"dataclasses\"\nplatform = \"server\"\n\n[output]\nstrategy = \"new-directory\"\n",
     )
     .unwrap();
-    let convert_with_validator = |output: &Path, marker: &str| {
-        std::fs::write(
-            validator_source.join("models.ts"),
-            format!("export function marker(): string {{ return \"{marker}\"; }}\n"),
-        )
-        .unwrap();
+    let convert_with_validator = |output: &Path, fixture: &str| {
+        copy_fixture(
+            &format!("plugin_validator/{fixture}.ts"),
+            &validator_source.join("models.ts"),
+        );
         run(
             &root,
             state_name,
@@ -422,7 +431,7 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
     assert_eq!(valid["data"]["validation_status"], "passed");
 
     let warned_output = root.join("validator-warned");
-    let warned = convert_with_validator(&warned_output, "UNIVERSAL_WARN");
+    let warned = convert_with_validator(&warned_output, "warn");
     assert!(
         warned.status.success(),
         "warning validator conversion failed: {}",
@@ -436,14 +445,24 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
         .any(|diagnostic| diagnostic["code"] == "fixture-warning"));
 
     let invalid_output = root.join("validator-invalid");
-    let invalid = convert_with_validator(&invalid_output, "UNIVERSAL_INVALID");
+    let invalid = convert_with_validator(&invalid_output, "invalid");
     assert_eq!(invalid.status.code(), Some(3));
     assert!(!invalid_output.exists());
 
     let malformed_output = root.join("validator-malformed");
-    let malformed = convert_with_validator(&malformed_output, "UNIVERSAL_MALFORMED");
+    let malformed = convert_with_validator(&malformed_output, "malformed");
     assert_eq!(malformed.status.code(), Some(3));
     assert!(!malformed_output.exists());
+
+    let downgraded_output = root.join("validator-downgraded");
+    let downgraded = convert_with_validator(&downgraded_output, "downgrade");
+    assert_eq!(downgraded.status.code(), Some(3));
+    assert!(!downgraded_output.exists());
+
+    let escaped_output = root.join("validator-escaped");
+    let escaped = convert_with_validator(&escaped_output, "escape");
+    assert_eq!(escaped.status.code(), Some(7));
+    assert!(!escaped_output.exists());
 
     let duplicate = run(
         &root,
