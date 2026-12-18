@@ -188,11 +188,34 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
 - Verification: full workspace suite green locally (150 tests, 31 suites), fmt, check,
   Clippy, `cargo deny check` and `cargo audit` clean.
 
-Remaining master-plan phases (2-14) are NOT STARTED: validator plugin dispatch and publication
-gating, plugin developer specification, independent MCP Python acceptance, checked-in
-fixtures A-F, semantic preservation audit, IR completion, fuzzing/benchmarks, CLI audit,
-security/transaction audit, cross-platform CI, release engineering, PR/main merge (requires
-explicit owner authorization) and post-merge verification.
+### Phase 2 - validator plugin dispatch and publication gating: IMPLEMENTED, TESTED
+
+- `universal-plugin-runtime` accepts the new `validator` plugin kind; manifests still require
+  `filesystem = "none"` and no network/process permissions.
+- `universal-application::validator` defines `ExternalValidator`, a versioned
+  `validator.validate` request carrying bounded read-only staged content (512 files, 1 MiB per
+  file, 8 MiB total, UTF-8 only), and strict host validation: protocol version, plugin identity,
+  status vocabulary, staged-relative paths, severity/code/message vocabulary, zero line/column
+  rejection, at most 256 diagnostics, and deterministic finding order.
+- Publication policy belongs to the host: `status = failed`, `error` severity, or
+  `blocks_publication = true` blocks, so a plugin cannot downgrade an error. Permitted
+  warnings are published and recorded in the result, manifest, provenance, diagnostics and
+  report. A blocked conversion creates no destination and the staging guard removes all files.
+- CLI: `--validator-plugin <id>` on `convert` plus an optional validator prompt in the module
+  wizard. The fixture plugin implements `validator.validate` with valid, warning, blocking,
+  downgraded-error, path-escape and malformed responses.
+- Tests added: 8 validator contract/policy/bounds tests, 3 module-conversion tests (warning
+  publication, blocking cleanup, downgrade/escape/malformed refusal), and CLI end-to-end
+  assertions (valid publishes, warning is reported, invalid and malformed exit 3 with no
+  output).
+- Verification: full workspace suite green locally (161 tests, 31 suites), fmt, check, Clippy,
+  `cargo deny check` and `cargo audit` clean.
+
+Remaining master-plan phases (3-14) are NOT STARTED: plugin developer specification,
+independent MCP Python acceptance, checked-in fixtures A-F, semantic preservation audit, IR
+completion, fuzzing/benchmarks, CLI audit, security/transaction audit, cross-platform CI,
+release engineering, PR/main merge (requires explicit owner authorization) and post-merge
+verification.
 
 ## Major risks
 

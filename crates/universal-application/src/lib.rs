@@ -43,6 +43,13 @@ pub use dependency_resolver::{
     MAX_RESOLVER_DEPENDENCIES, MAX_RESOLVER_MAPPINGS,
 };
 
+mod validator;
+pub use validator::{
+    run_staged_validation, validate_validator_response, ExternalValidator, ValidatorFile,
+    ValidatorFinding, ValidatorReport, ValidatorRequest, MAX_VALIDATOR_DIAGNOSTICS,
+    MAX_VALIDATOR_FILES, VALIDATOR_PROTOCOL_VERSION,
+};
+
 mod transactions;
 pub use transactions::{RecoveryRecord, RecoveryReport, TransactionJournal, RECOVERY_CONFIRMATION};
 

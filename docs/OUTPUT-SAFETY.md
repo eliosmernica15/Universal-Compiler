@@ -29,3 +29,10 @@ selected backup.
 
 The TypeScript DTO converter also writes only to a new destination and stages its generated
 directory before publishing. It does not modify the source project.
+
+Module conversion can run a process-isolated validator over read-only staged file contents
+before the staging directory is renamed. The host owns the publication decision (failed status,
+error severity or an explicit blocking flag stops publication), so a blocked conversion leaves
+no destination and its staging directory is removed. Validators receive no writable output
+path. This is a protocol restriction, not an OS sandbox: an installed plugin executable still
+runs with the invoking user's permissions, which is why installation is explicit.

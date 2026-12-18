@@ -105,7 +105,7 @@ pub struct DynamicPluginManifest {
     pub version: String,
     pub api_version: u32,
     /// One of language_frontend, framework_frontend, target_backend,
-    /// dependency_mapper, build_provider, formatter_provider.
+    /// dependency_mapper, validator, build_provider, formatter_provider.
     pub kind: String,
     pub license: String,
     /// Relative path of the plugin executable inside its bundle.
@@ -155,6 +155,7 @@ impl DynamicPluginManifest {
                 | "framework_frontend"
                 | "target_backend"
                 | "dependency_mapper"
+                | "validator"
                 | "build_provider"
                 | "formatter_provider"
         ) {

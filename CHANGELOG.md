@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Dispatched installed validator plugins from module conversion (`--validator-plugin`,
+  interactive wizard) with read-only bounded staged content, strict host validation of
+  paths/severities/codes/bounds, and host-owned publication policy: failed status, error
+  severity or an explicit blocking flag prevents publication, while permitted warnings are
+  recorded in the result, manifest, provenance, diagnostics and report.
 - Dispatched installed dependency-mapper plugins from `universal plan` and module
   conversion (`--dependency-plugin`, interactive wizard), with host validation of
   protocol version, ecosystems, references, duplicates, statuses, package identities,

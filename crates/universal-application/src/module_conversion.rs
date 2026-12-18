@@ -21,8 +21,9 @@ use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError}
 use universal_project::extract_typescript_semantic_ir;
 
 use crate::{
-    resolve_project_dependencies, target_ecosystems, unique_operation_nonce, write_file,
-    ApplicationError, ExternalDependencyResolver, StagingDirectory, UniversalApplication,
+    resolve_project_dependencies, run_staged_validation, target_ecosystems, unique_operation_nonce,
+    write_file, ApplicationError, ExternalDependencyResolver, ExternalValidator, StagingDirectory,
+    UniversalApplication,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct ModulePluginSet<'a> {
     pub frontend: Option<&'a dyn ExternalFrontend>,
     pub backend: Option<&'a dyn ExternalBackend>,
     pub dependency_resolver: Option<&'a dyn ExternalDependencyResolver>,
+    pub validator: Option<&'a dyn ExternalValidator>,
 }
 
 struct ConversionHooks<'a, C, P> {
@@ -64,6 +66,7 @@ struct ConversionHooks<'a, C, P> {
     before_publish: &'a P,
     external_frontend: Option<&'a dyn ExternalFrontend>,
     external_resolver: Option<&'a dyn ExternalDependencyResolver>,
+    external_validator: Option<&'a dyn ExternalValidator>,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
@@ -2438,6 +2441,8 @@ pub struct ModuleConversionResult {
     pub test_status: String,
     pub dependency_resolver: Option<String>,
     pub dependency_mappings: Vec<DependencyMapping>,
+    pub validator: Option<String>,
+    pub validation_status: String,
 }
 
 impl Serialize for ModuleConversionResult {
@@ -2446,7 +2451,7 @@ impl Serialize for ModuleConversionResult {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ModuleConversionResult", 13)?;
+        let mut state = serializer.serialize_struct("ModuleConversionResult", 15)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("destination", &self.destination)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -2460,6 +2465,8 @@ impl Serialize for ModuleConversionResult {
         state.serialize_field("test_status", &self.test_status)?;
         state.serialize_field("dependency_resolver", &self.dependency_resolver)?;
         state.serialize_field("dependency_mappings", &self.dependency_mappings)?;
+        state.serialize_field("validator", &self.validator)?;
+        state.serialize_field("validation_status", &self.validation_status)?;
         state.end()
     }
 }
@@ -2519,6 +2526,7 @@ impl UniversalApplication {
                 before_publish: &before_publish,
                 external_frontend: None,
                 external_resolver: None,
+                external_validator: None,
             },
             None,
         )
@@ -2541,6 +2549,7 @@ impl UniversalApplication {
                 before_publish: &|| {},
                 external_frontend: None,
                 external_resolver: None,
+                external_validator: None,
             },
             Some(backend),
         )
@@ -2563,6 +2572,7 @@ impl UniversalApplication {
                 before_publish: &|| {},
                 external_frontend: Some(frontend),
                 external_resolver: None,
+                external_validator: None,
             },
             None,
         )
@@ -2587,6 +2597,7 @@ impl UniversalApplication {
                 before_publish: &|| {},
                 external_frontend: plugins.frontend,
                 external_resolver: plugins.dependency_resolver,
+                external_validator: plugins.validator,
             },
             plugins.backend,
         )
@@ -2615,6 +2626,7 @@ impl UniversalApplication {
                 before_publish: &before_publish,
                 external_frontend: None,
                 external_resolver: None,
+                external_validator: None,
             },
             None,
         )
@@ -2636,6 +2648,7 @@ impl UniversalApplication {
         let (is_cancelled, before_publish) = (hooks.is_cancelled, hooks.before_publish);
         let external_frontend = hooks.external_frontend;
         let external_resolver = hooks.external_resolver;
+        let external_validator = hooks.external_validator;
         self.validate_module_spec(spec)?;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
@@ -2835,6 +2848,60 @@ impl UniversalApplication {
                 "target": target.target_id()
             }));
         }
+        let target_ids = targets
+            .iter()
+            .map(|(_, target)| target.target_id())
+            .collect::<Vec<_>>();
+
+        // Validators receive read-only copies of the generated staged files.
+        // A blocking finding returns before any report artifact or destination
+        // is created, so the staging guard removes every partial file.
+        let validator_report = match external_validator {
+            Some(validator) => {
+                let staged = files
+                    .iter()
+                    .map(|relative| {
+                        let contents = fs::read(staging_guard.path().join(relative))?;
+                        Ok((relative.clone(), contents))
+                    })
+                    .collect::<Result<Vec<_>, std::io::Error>>()?;
+                Some(run_staged_validation(
+                    validator,
+                    &target_ids.join(","),
+                    &staged,
+                )?)
+            }
+            None => None,
+        };
+        if let Some(report) = &validator_report {
+            if report.blocks_publication {
+                let details = report
+                    .blocking_findings()
+                    .iter()
+                    .map(|finding| {
+                        format!(
+                            "{} {}:{}: {}",
+                            finding.code,
+                            finding.path,
+                            finding.line.unwrap_or(0),
+                            finding.message
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ApplicationError::Unsupported(format!(
+                    "validator `{}` blocked publication: {details}",
+                    report.validator
+                )));
+            }
+        }
+        let validator_identity = validator_report
+            .as_ref()
+            .map(|report| report.validator.clone());
+        let validation_status = validator_report
+            .as_ref()
+            .map(|report| report.status.clone())
+            .unwrap_or_else(|| "not-run".to_string());
 
         let config_fingerprint = hex::encode(Sha256::digest(
             serde_json::to_vec(&serde_json::json!({
@@ -2843,14 +2910,12 @@ impl UniversalApplication {
                 "source": "typescript-semantic-ir",
                 "targets": &report_targets,
                 "dependency_resolver": &dependency_resolver_identity,
-                "dependency_mappings": &dependency_mappings
+                "dependency_mappings": &dependency_mappings,
+                "validator": &validator_identity,
+                "validation_status": &validation_status
             }))
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
         ));
-        let target_ids = targets
-            .iter()
-            .map(|(_, target)| target.target_id())
-            .collect::<Vec<_>>();
         let operation_id = if targets.len() == 1 {
             match &targets[0].1 {
                 ModuleTarget::PythonDataclasses => "typescript-to-python-module",
@@ -2878,6 +2943,8 @@ impl UniversalApplication {
             "targets": &report_targets,
             "dependency_resolver": &dependency_resolver_identity,
             "dependency_mappings": &dependency_mappings,
+            "validator": &validator_identity,
+            "validation_status": &validation_status,
             "source_fingerprint": source_fingerprint,
             "config_fingerprint": config_fingerprint,
             "declaration_count": declaration_count,
@@ -2906,6 +2973,14 @@ impl UniversalApplication {
                 );
             }
         }
+        if let Some(report) = &validator_report {
+            for finding in &report.findings {
+                output_diagnostics.push(
+                    serde_json::to_value(finding.as_diagnostic())
+                        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+                );
+            }
+        }
         write_file(
             &staging_guard.path().join("diagnostics.json"),
             &serde_json::to_string_pretty(&output_diagnostics)
@@ -2920,6 +2995,8 @@ impl UniversalApplication {
                 "targets": &report_targets,
                 "dependency_resolver": &dependency_resolver_identity,
                 "dependency_mappings": &dependency_mappings,
+                "validator": &validator_identity,
+                "validation_status": &validation_status,
                 "source_fingerprint": source_fingerprint,
                 "config_fingerprint": config_fingerprint,
                 "ir_version": ir.metadata.ir_version,
@@ -2950,10 +3027,38 @@ impl UniversalApplication {
             "\n## Dependency mapping\n\n- Resolver: {}\n{dependency_lines}\n",
             dependency_resolver_identity.as_deref().unwrap_or("builtin")
         );
+        let validator_section = match &validator_report {
+            Some(report) => {
+                let findings = if report.findings.is_empty() {
+                    "- (no findings)".to_string()
+                } else {
+                    report
+                        .findings
+                        .iter()
+                        .map(|finding| {
+                            format!(
+                                "- [{}] {} {}:{} {}",
+                                finding.severity,
+                                finding.code,
+                                finding.path,
+                                finding.line.unwrap_or(0),
+                                finding.message
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                format!(
+                    "\n## Validator\n\n- Validator: {}\n- Status: {}\n{findings}\n",
+                    report.validator, report.status
+                )
+            }
+            None => String::new(),
+        };
         write_file(
             &staging_guard.path().join("universal-report.md"),
             &format!(
-                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n{dependency_section}\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
+                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n{dependency_section}{validator_section}\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
                 target_ids.join(", ")
             ),
         )?;
@@ -2982,22 +3087,27 @@ impl UniversalApplication {
             test_status: "not-run".to_string(),
             dependency_resolver: dependency_resolver_identity,
             dependency_mappings,
+            validator: validator_identity,
+            validation_status,
         };
+        let mut envelope_diagnostics = vec![universal_core::Diagnostic {
+            code: "partial-module-conversion".to_string(),
+            severity: universal_core::Severity::Warning,
+            stage: "lowering".to_string(),
+            message: "Only the supported TypeScript declaration subset was converted.".to_string(),
+            remediation: Some(
+                "Review unsupported constructs before integrating generated code.".to_string(),
+            ),
+        }];
+        if let Some(report) = &validator_report {
+            envelope_diagnostics.extend(report.findings.iter().map(|f| f.as_diagnostic()));
+        }
         Ok(Envelope {
             ok: true,
             status: "converted".to_string(),
             request_id: None,
             data: result,
-            diagnostics: vec![universal_core::Diagnostic {
-                code: "partial-module-conversion".to_string(),
-                severity: universal_core::Severity::Warning,
-                stage: "lowering".to_string(),
-                message: "Only the supported TypeScript declaration subset was converted."
-                    .to_string(),
-                remediation: Some(
-                    "Review unsupported constructs before integrating generated code.".to_string(),
-                ),
-            }],
+            diagnostics: envelope_diagnostics,
             next_actions: vec!["run explicit local validation before integration".to_string()],
         })
     }
@@ -3801,6 +3911,7 @@ export function classify(value: number): string {
                     frontend: None,
                     backend: None,
                     dependency_resolver: Some(&resolver),
+                    validator: None,
                 },
             )
             .unwrap();
@@ -3857,11 +3968,179 @@ export function classify(value: number): string {
                     frontend: None,
                     backend: None,
                     dependency_resolver: Some(&resolver),
+                    validator: None,
                 },
             )
             .unwrap_err();
         assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
         assert!(!output.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum ValidatorMode {
+        Warning,
+        Blocking,
+        DowngradedError,
+        Escape,
+        Malformed,
+    }
+
+    struct FixtureValidator {
+        mode: ValidatorMode,
+    }
+
+    impl crate::ExternalValidator for FixtureValidator {
+        fn id(&self) -> &str {
+            "fixture-validator"
+        }
+
+        fn version(&self) -> &str {
+            "0.1.0"
+        }
+
+        fn validate(&self, request: &crate::ValidatorRequest) -> Result<serde_json::Value, String> {
+            let path = request
+                .files
+                .first()
+                .map(|file| file.path.clone())
+                .unwrap_or_default();
+            let diagnostics = match self.mode {
+                ValidatorMode::Warning => vec![serde_json::json!({
+                    "severity": "warning",
+                    "code": "fixture-warning",
+                    "path": path,
+                    "message": "fixture warning"
+                })],
+                ValidatorMode::Blocking => vec![serde_json::json!({
+                    "severity": "error",
+                    "code": "fixture-error",
+                    "path": path,
+                    "message": "fixture error",
+                    "blocks_publication": true
+                })],
+                ValidatorMode::DowngradedError => vec![serde_json::json!({
+                    "severity": "error",
+                    "code": "fixture-error",
+                    "path": path,
+                    "message": "fixture error that claims not to block",
+                    "blocks_publication": false
+                })],
+                ValidatorMode::Escape => vec![serde_json::json!({
+                    "severity": "error",
+                    "code": "fixture-escape",
+                    "path": "../escape.txt",
+                    "message": "fixture escape"
+                })],
+                ValidatorMode::Malformed => {
+                    return Ok(serde_json::json!({
+                        "protocol_version": 1,
+                        "plugin": {"id": "fixture-validator", "version": "0.1.0"},
+                        "status": "not-a-status",
+                        "diagnostics": []
+                    }))
+                }
+            };
+            Ok(serde_json::json!({
+                "protocol_version": 1,
+                "plugin": {"id": "fixture-validator", "version": "0.1.0"},
+                "status": "passed",
+                "diagnostics": diagnostics
+            }))
+        }
+    }
+
+    fn convert_with_validator(
+        root: &std::path::Path,
+        output: &std::path::Path,
+        mode: ValidatorMode,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Model { id: string; }\n",
+        )
+        .unwrap();
+        let validator = FixtureValidator { mode };
+        UniversalApplication.convert_typescript_module_for_spec_with_plugins(
+            &source,
+            &spec(),
+            output,
+            ModulePluginSet {
+                frontend: None,
+                backend: None,
+                dependency_resolver: None,
+                validator: Some(&validator),
+            },
+        )
+    }
+
+    #[test]
+    fn validator_warnings_are_recorded_and_output_is_published() {
+        let root = temp_dir();
+        let output = root.join("generated");
+        let result = convert_with_validator(&root, &output, ValidatorMode::Warning).unwrap();
+        assert_eq!(
+            result.data.validator.as_deref(),
+            Some("fixture-validator@0.1.0")
+        );
+        assert_eq!(result.data.validation_status, "passed");
+        assert!(output.is_dir());
+        let diagnostics = fs::read_to_string(output.join("diagnostics.json")).unwrap();
+        assert!(diagnostics.contains("fixture-warning"), "{diagnostics}");
+        let report = fs::read_to_string(output.join("universal-report.md")).unwrap();
+        assert!(report.contains("## Validator"), "{report}");
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "fixture-warning"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocking_validator_prevents_publication_and_cleans_staging() {
+        let root = temp_dir();
+        let output = root.join("generated");
+        let error = convert_with_validator(&root, &output, ValidatorMode::Blocking).unwrap_err();
+        assert!(error.to_string().contains("blocked publication"), "{error}");
+        assert!(!output.exists());
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".universal-module-staging-")
+        }));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn validator_errors_cannot_be_downgraded_and_bad_responses_publish_nothing() {
+        let root = temp_dir();
+
+        let downgraded = root.join("downgraded");
+        let error =
+            convert_with_validator(&root, &downgraded, ValidatorMode::DowngradedError).unwrap_err();
+        assert!(error.to_string().contains("blocked publication"), "{error}");
+        assert!(!downgraded.exists());
+
+        let escaped = root.join("escaped");
+        let error = convert_with_validator(&root, &escaped, ValidatorMode::Escape).unwrap_err();
+        assert!(
+            matches!(error, ApplicationError::UnsafeOutput(_)),
+            "{error}"
+        );
+        assert!(!escaped.exists());
+
+        let malformed = root.join("malformed");
+        let error =
+            convert_with_validator(&root, &malformed, ValidatorMode::Malformed).unwrap_err();
+        assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
+        assert!(!malformed.exists());
 
         fs::remove_dir_all(root).unwrap();
     }

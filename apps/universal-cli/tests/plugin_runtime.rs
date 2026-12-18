@@ -53,6 +53,8 @@ fn write_bundle(root: &Path, fixture: &Path, id: &str, kind: &str) -> PathBuf {
     } else if kind == "dependency_mapper" {
         manifest["source"] = serde_json::json!("npm");
         manifest["target"] = serde_json::json!("pip");
+    } else if kind == "validator" {
+        // Validators have no source/target dimension.
     } else {
         manifest["target"] = serde_json::json!("fixture-target");
     }
@@ -358,6 +360,90 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
     );
     assert_eq!(rejected.status.code(), Some(3));
     assert!(!rejected_output.exists());
+
+    let validator_bundle = write_bundle(&root, &fixture, "fixture-validator", "validator");
+    let installed_validator = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "install",
+            validator_bundle.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        installed_validator.status.success(),
+        "validator install failed: {}",
+        String::from_utf8_lossy(&installed_validator.stderr)
+    );
+    let validator_source = root.join("validator-source");
+    std::fs::create_dir(&validator_source).unwrap();
+    let validator_spec = root.join("validator.toml");
+    std::fs::write(
+        &validator_spec,
+        "schema_version = 1\n\n[project]\nname = \"validator-conversion\"\nmode = \"convert\"\n\n[targets.backend]\nlanguage = \"python\"\nframework = \"dataclasses\"\nplatform = \"server\"\n\n[output]\nstrategy = \"new-directory\"\n",
+    )
+    .unwrap();
+    let convert_with_validator = |output: &Path, marker: &str| {
+        std::fs::write(
+            validator_source.join("models.ts"),
+            format!("export function marker(): string {{ return \"{marker}\"; }}\n"),
+        )
+        .unwrap();
+        run(
+            &root,
+            state_name,
+            &state_root,
+            &[
+                "convert",
+                validator_source.to_str().unwrap(),
+                "--spec",
+                validator_spec.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+                "--validator-plugin",
+                "fixture-validator",
+                "--json",
+            ],
+        )
+    };
+
+    let valid_output = root.join("validator-valid");
+    let valid = convert_with_validator(&valid_output, "plain");
+    assert!(
+        valid.status.success(),
+        "validator conversion failed: {}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let valid: serde_json::Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(valid["data"]["validator"], "fixture-validator@0.1.0");
+    assert_eq!(valid["data"]["validation_status"], "passed");
+
+    let warned_output = root.join("validator-warned");
+    let warned = convert_with_validator(&warned_output, "UNIVERSAL_WARN");
+    assert!(
+        warned.status.success(),
+        "warning validator conversion failed: {}",
+        String::from_utf8_lossy(&warned.stderr)
+    );
+    let warned: serde_json::Value = serde_json::from_slice(&warned.stdout).unwrap();
+    assert!(warned["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "fixture-warning"));
+
+    let invalid_output = root.join("validator-invalid");
+    let invalid = convert_with_validator(&invalid_output, "UNIVERSAL_INVALID");
+    assert_eq!(invalid.status.code(), Some(3));
+    assert!(!invalid_output.exists());
+
+    let malformed_output = root.join("validator-malformed");
+    let malformed = convert_with_validator(&malformed_output, "UNIVERSAL_MALFORMED");
+    assert_eq!(malformed.status.code(), Some(3));
+    assert!(!malformed_output.exists());
 
     let duplicate = run(
         &root,

@@ -82,6 +82,7 @@ enum Commands {
         bool,
         Option<String>,
         Option<String>,
+        Option<String>,
     ),
     Watch(Option<PathBuf>, Option<PathBuf>, bool, bool),
     Validate(PathBuf, bool, bool, bool, Option<String>),
@@ -144,7 +145,7 @@ fn print_help() {
            spec validate <file> [--json]\n\
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
@@ -200,7 +201,8 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
             | "--confirm"
             | "--destination"
             | "--frontend-plugin"
-            | "--dependency-plugin" => {
+            | "--dependency-plugin"
+            | "--validator-plugin" => {
                 if values.contains_key(current) {
                     return Err(format!("option {current} was provided more than once"));
                 }
@@ -339,6 +341,7 @@ fn parse_cli() -> Result<Option<Commands>, String> {
                 json,
                 options.get("--frontend-plugin").cloned(),
                 options.get("--dependency-plugin").cloned(),
+                options.get("--validator-plugin").cloned(),
             )
         }
         "watch" => {
@@ -1093,17 +1096,26 @@ async fn run() -> Result<(), (i32, String)> {
         Some(Commands::Plan(path, spec, output, json, dependency_plugin)) => {
             run_plan(&app, path, spec, output, json, dependency_plugin.as_deref())
         }
-        Some(Commands::Convert(path, spec, output, json, frontend_plugin, dependency_plugin)) => {
-            run_convert(
-                &app,
-                path,
-                spec,
-                output,
-                json,
-                frontend_plugin.as_deref(),
-                dependency_plugin.as_deref(),
-            )
-        }
+        Some(Commands::Convert(
+            path,
+            spec,
+            output,
+            json,
+            frontend_plugin,
+            dependency_plugin,
+            validator_plugin,
+        )) => run_convert(
+            &app,
+            path,
+            spec,
+            output,
+            json,
+            ConvertPlugins {
+                frontend: frontend_plugin.as_deref(),
+                dependency: dependency_plugin.as_deref(),
+                validator: validator_plugin.as_deref(),
+            },
+        ),
         Some(Commands::Watch(path, spec, json, once)) => run_watch(&app, path, spec, json, once),
         Some(Commands::Validate(path, json, allow, run, confirmation)) => {
             run_validate(&path, json, allow, run, confirmation.as_deref())
@@ -1672,15 +1684,25 @@ fn run_plan(
     Ok(())
 }
 
+struct ConvertPlugins<'a> {
+    frontend: Option<&'a str>,
+    dependency: Option<&'a str>,
+    validator: Option<&'a str>,
+}
+
 fn run_convert(
     app: &UniversalApplication,
     path: Option<PathBuf>,
     spec_path: Option<PathBuf>,
     output: Option<PathBuf>,
     json: bool,
-    frontend_plugin: Option<&str>,
-    dependency_plugin: Option<&str>,
+    plugins: ConvertPlugins<'_>,
 ) -> Result<(), (i32, String)> {
+    let ConvertPlugins {
+        frontend: frontend_plugin,
+        dependency: dependency_plugin,
+        validator: validator_plugin,
+    } = plugins;
     let spec_path = spec_path.ok_or((EXIT_INVALID_ARGUMENT, "--spec is required".to_string()))?;
     let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
     let base = resolve_path(path);
@@ -1715,6 +1737,12 @@ fn run_convert(
                 ),
                 None => None,
             };
+            let validator = match validator_plugin {
+                Some(plugin_id) => Some(
+                    dynamic_validator(plugin_id).map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+                ),
+                None => None,
+            };
             let backend = if frontend.is_none() {
                 match external_module_plugin_id(&spec) {
                     Some(plugin_id) => Some(
@@ -1726,7 +1754,11 @@ fn run_convert(
             } else {
                 None
             };
-            let result = if frontend.is_some() || resolver.is_some() || backend.is_some() {
+            let result = if frontend.is_some()
+                || resolver.is_some()
+                || validator.is_some()
+                || backend.is_some()
+            {
                 let plugins = universal_application::ModulePluginSet {
                     frontend: frontend
                         .as_ref()
@@ -1736,6 +1768,9 @@ fn run_convert(
                         .map(|backend| backend as &dyn universal_application::ExternalBackend),
                     dependency_resolver: resolver.as_ref().map(|resolver| {
                         resolver as &dyn universal_application::ExternalDependencyResolver
+                    }),
+                    validator: validator.as_ref().map(|validator| {
+                        validator as &dyn universal_application::ExternalValidator
                     }),
                 };
                 app.convert_typescript_module_for_spec_with_plugins(
@@ -1762,10 +1797,10 @@ fn run_convert(
             }
             return Ok(());
         }
-        if dependency_plugin.is_some() {
+        if dependency_plugin.is_some() || validator_plugin.is_some() {
             return Err((
                 EXIT_INVALID_ARGUMENT,
-                "--dependency-plugin is dispatched by module conversion and `universal plan`; this DTO conversion has no dependency plan to report".to_string(),
+                "--dependency-plugin and --validator-plugin are dispatched by module conversion; this DTO conversion has no dependency plan or validator stage to report".to_string(),
             ));
         }
         let result = app
@@ -3074,19 +3109,30 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         }
     };
 
-    let resolver = if universal_application::is_module_spec(&spec) {
+    let (resolver, validator) = if universal_application::is_module_spec(&spec) {
         let resolver_id = prompt_line("Dependency resolver plugin [none]: ", Some(""))
             .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
-        if resolver_id.trim().is_empty() {
+        let resolver = if resolver_id.trim().is_empty() {
             None
         } else {
             Some(
                 dynamic_dependency_resolver(resolver_id.trim())
                     .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
             )
-        }
+        };
+        let validator_id = prompt_line("Output validator plugin [none]: ", Some(""))
+            .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+        let validator = if validator_id.trim().is_empty() {
+            None
+        } else {
+            Some(
+                dynamic_validator(validator_id.trim())
+                    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+            )
+        };
+        (resolver, validator)
     } else {
-        None
+        (None, None)
     };
 
     println!("Dependency mapping:");
@@ -3172,18 +3218,24 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     }
 
     let target = if universal_application::is_module_spec(&spec) {
-        let result = match resolver.as_ref() {
-            Some(resolver) => app.convert_typescript_module_for_spec_with_plugins(
+        let result = if resolver.is_some() || validator.is_some() {
+            app.convert_typescript_module_for_spec_with_plugins(
                 root,
                 &spec,
                 &destination,
                 universal_application::ModulePluginSet {
                     frontend: None,
                     backend: None,
-                    dependency_resolver: Some(resolver),
+                    dependency_resolver: resolver.as_ref().map(|resolver| {
+                        resolver as &dyn universal_application::ExternalDependencyResolver
+                    }),
+                    validator: validator.as_ref().map(|validator| {
+                        validator as &dyn universal_application::ExternalValidator
+                    }),
                 },
-            ),
-            None => app.convert_typescript_module_for_spec(root, &spec, &destination),
+            )
+        } else {
+            app.convert_typescript_module_for_spec(root, &spec, &destination)
         }
         .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
         result.data.target
@@ -5654,6 +5706,58 @@ fn dynamic_dependency_resolver(plugin_id: &str) -> Result<PluginDependencyResolv
     )
     .map_err(|error| error.to_string())?;
     Ok(PluginDependencyResolver {
+        plugin_id: plugin_id.to_string(),
+        version: plugin.manifest.version,
+        process: std::cell::RefCell::new(process),
+    })
+}
+
+/// Adapter that lets an installed process-isolated plugin validate staged
+/// output. The host, not the plugin, decides whether publication proceeds.
+struct PluginValidator {
+    plugin_id: String,
+    version: String,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+}
+
+impl universal_application::ExternalValidator for PluginValidator {
+    fn id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn version(&self) -> &str {
+        &self.version
+    }
+
+    fn validate(
+        &self,
+        request: &universal_application::ValidatorRequest,
+    ) -> Result<serde_json::Value, String> {
+        let params = serde_json::to_value(request)
+            .map_err(|error| format!("validator request could not be serialized: {error}"))?;
+        self.process
+            .borrow_mut()
+            .request("validator.validate", Some(&params))
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn dynamic_validator(plugin_id: &str) -> Result<PluginValidator, String> {
+    let store = plugin_store()?;
+    let plugins = store.discover().map_err(|error| error.to_string())?;
+    let plugin = plugins
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == plugin_id)
+        .ok_or_else(|| format!("plugin `{plugin_id}` is not installed"))?;
+    if plugin.manifest.kind != "validator" {
+        return Err(format!("plugin `{plugin_id}` is not a validator"));
+    }
+    let process = universal_plugin_runtime::PluginProcess::spawn(
+        &plugin.entrypoint(),
+        universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(PluginValidator {
         plugin_id: plugin_id.to_string(),
         version: plugin.manifest.version,
         process: std::cell::RefCell::new(process),

@@ -136,6 +136,76 @@ fn main() {
                     "mappings": mappings
                 }))
             }
+            "validator.validate" => {
+                let files = request["params"]["files"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut diagnostics = Vec::new();
+                let mut malformed = false;
+                for file in &files {
+                    let path = file["path"].as_str().unwrap_or("");
+                    let contents = file["contents"].as_str().unwrap_or("");
+                    if contents.contains("UNIVERSAL_MALFORMED") {
+                        malformed = true;
+                    }
+                    if contents.contains("UNIVERSAL_ESCAPE") {
+                        diagnostics.push(serde_json::json!({
+                            "severity": "error",
+                            "code": "fixture-escape",
+                            "path": "../escape.txt",
+                            "message": "Fixture validator reported a path outside the staged output."
+                        }));
+                    }
+                    if contents.contains("UNIVERSAL_INVALID") {
+                        diagnostics.push(serde_json::json!({
+                            "severity": "error",
+                            "code": "fixture-invalid",
+                            "path": path,
+                            "line": 1,
+                            "column": 1,
+                            "message": "Fixture validator rejected intentionally invalid output.",
+                            "blocks_publication": true
+                        }));
+                    }
+                    if contents.contains("UNIVERSAL_DOWNGRADE") {
+                        diagnostics.push(serde_json::json!({
+                            "severity": "error",
+                            "code": "fixture-downgrade",
+                            "path": path,
+                            "message": "Fixture error that claims not to block publication.",
+                            "blocks_publication": false
+                        }));
+                    }
+                    if contents.contains("UNIVERSAL_WARN") {
+                        diagnostics.push(serde_json::json!({
+                            "severity": "warning",
+                            "code": "fixture-warning",
+                            "path": path,
+                            "message": "Fixture validator warning."
+                        }));
+                    }
+                }
+                if malformed {
+                    Ok(serde_json::json!({
+                        "protocol_version": 1,
+                        "plugin": {"id": "fixture-plugin", "version": "0.1.0"},
+                        "status": "not-a-status",
+                        "diagnostics": []
+                    }))
+                } else {
+                    let failed = diagnostics.iter().any(|diagnostic| {
+                        diagnostic["severity"] == "error"
+                            || diagnostic["blocks_publication"] == true
+                    });
+                    Ok(serde_json::json!({
+                        "protocol_version": 1,
+                        "plugin": {"id": "fixture-plugin", "version": "0.1.0"},
+                        "status": if failed { "failed" } else { "passed" },
+                        "diagnostics": diagnostics
+                    }))
+                }
+            }
             "backend.generate" => Ok(serde_json::json!({
                 "files": [{
                     "relative_path": "backend/fixture.txt",
