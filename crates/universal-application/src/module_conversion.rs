@@ -544,6 +544,24 @@ fn rust_float_literal(value: &str) -> String {
     }
 }
 
+/// Rust types whose assignment copies instead of moving.
+fn is_rust_copy_type(ty: &TypeRef) -> bool {
+    match &ty.kind {
+        TypeRefKind::Primitive(_) => true,
+        TypeRefKind::Optional(inner) => is_rust_copy_type(inner),
+        _ => false,
+    }
+}
+
+fn literal_is_zero(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Literal {
+            value: LiteralValue::Integer(value) | LiteralValue::Float(value),
+        } => value.parse::<f64>().is_ok_and(|number| number == 0.0),
+        _ => false,
+    }
+}
+
 fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
     Some(match &expression.kind {
         ExpressionKind::Literal { value } => match value {
@@ -570,6 +588,17 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             left,
             right,
         } => {
+            // Rust's `&&`/`||` are boolean-only, while Python and TypeScript
+            // return an operand. Without element types, refuse rather than emit
+            // code that cannot compile for non-boolean operands.
+            if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                return None;
+            }
+            // Python raises on division by zero; Rust float division returns
+            // infinity. A literal zero divisor is always unsafe.
+            if matches!(operator, BinaryOperator::Divide) && literal_is_zero(right) {
+                return None;
+            }
             let left_is_string = matches!(
                 &left.kind,
                 ExpressionKind::Literal {
@@ -624,11 +653,10 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             },
             rust_expression(operand, names)?
         ),
-        ExpressionKind::Index { target, index } => format!(
-            "{}[{}]",
-            rust_expression(target, names)?,
-            rust_expression(index, names)?
-        ),
+        // Numeric indices need an integer cast and `String` indexing has no
+        // faithful Rust equivalent. Element types are not tracked here, so
+        // refuse instead of emitting uncompilable or lossy code.
+        ExpressionKind::Index { .. } => return None,
         ExpressionKind::Await { value } => {
             format!("{}.await", rust_expression(value, names)?)
         }
@@ -955,7 +983,16 @@ fn rust_block(
                 binding,
                 initializer,
             } => {
-                let ty = rust_type(binding.ty.as_ref()?, names)?;
+                let binding_ty = binding.ty.as_ref()?;
+                let ty = rust_type(binding_ty, names)?;
+                // Python/TypeScript assignment aliases heap values; Rust moves
+                // non-Copy values. Refuse rather than change observable aliasing.
+                if initializer.as_ref().is_some_and(|initializer| {
+                    matches!(initializer.kind, ExpressionKind::Identifier { .. })
+                        && !is_rust_copy_type(binding_ty)
+                }) {
+                    return None;
+                }
                 let mutability = if assigned.contains(&binding.id) {
                     "mut "
                 } else {
@@ -3975,6 +4012,62 @@ export function classify(value: number): string {
         assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
         assert!(!output.exists());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_unfaithful_rust_lowering_for_indexing_logical_operands_and_zero_division() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let rust_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "semantic-refusal".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let cases = [
+            (
+                "array index",
+                "export function first(values: number[]): number { return values[0]; }\n",
+            ),
+            (
+                "string index",
+                "export function first(s: string): string { return s[0]; }\n",
+            ),
+            (
+                "logical operand",
+                "export function pick(a: number, b: number): number { return a && b; }\n",
+            ),
+            (
+                "zero division",
+                "export function half(x: number): number { return x / 0; }\n",
+            ),
+            (
+                "collection alias",
+                "export function probe(values: number[]): number[] { let copy: number[] = values; return copy; }\n",
+            ),
+        ];
+        for (index, (label, text)) in cases.iter().enumerate() {
+            fs::write(source.join("models.ts"), text).unwrap();
+            let output = root.join(format!("out-{index}"));
+            let error = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &rust_spec, &output)
+                .unwrap_err();
+            assert!(
+                matches!(error, ApplicationError::Unsupported(_)),
+                "{label}: {error}"
+            );
+            assert!(!output.exists(), "{label}: output must not be published");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

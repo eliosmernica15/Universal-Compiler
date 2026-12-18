@@ -264,8 +264,32 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
 - Verification: full workspace suite green locally (165 tests, 32 suites), fmt, check and
   Clippy clean; no dependency change since the previous `cargo deny`/`cargo audit` runs.
 
-Remaining master-plan phases (6-14) are NOT STARTED: semantic preservation audit, IR
-completion, fuzzing/benchmarks, CLI audit, security/transaction audit, cross-platform CI,
+### Phase 6 - semantic preservation audit: PARTIAL
+
+- Added `docs/SEMANTIC-COMPATIBILITY.md`: a per-construct table for TS-Py, TS-Rs and
+  Py-Rs (plus DTO slices), classified as preserved with behavior evidence, documented
+  restriction, explicitly rejected, or not implemented. Unproven cases are not promoted.
+- Empirical probes found four cases where the Rust backend published uncompilable or
+  unfaithful code. It now refuses: indexing (numeric indices are not `usize`; `String`
+  indexing has no faithful equivalent), `&&`/`||` (Rust is boolean-only while
+  Python/TypeScript return operands), literal zero divisors (Python raises; Rust returns
+  infinity), and non-`Copy` let-bindings from an identifier (Rust moves where
+  Python/TypeScript alias). A regression test asserts each case fails with no output.
+- Remaining: full audit suites for every advertised subset, fixes or refusals for
+  map iteration order, Python-target aliasing/truthiness, integer precision/overflow,
+  and minimized regressions for every newly discovered semantic bug.
+- Verification: full workspace suite green locally (166 tests, 32 suites), fmt, check and
+  Clippy clean; no dependency change since the last green `cargo deny`/`cargo audit`.
+- Next exact task: Phase 7 IR review - evaluate generic declaration parameters and
+  constraints, first-class interface/trait declarations, pattern matching beyond literal
+  switch cases, map/set expressions, ownership/mutability semantics and complete source
+  mapping against actual frontend/backend needs; for each required node add versioned
+  serialization, strict deserialization, structural validation, source spans, stable
+  diagnostics, round-trip/property tests, frontend lowering and backend support or an
+  explicit unsupported status, and document why non-required features are deferred.
+
+Remaining master-plan phases (7-14) are NOT STARTED: IR completion,
+fuzzing/benchmarks, CLI audit, security/transaction audit, cross-platform CI,
 release engineering, PR/main merge (requires explicit owner authorization) and post-merge
 verification.
 

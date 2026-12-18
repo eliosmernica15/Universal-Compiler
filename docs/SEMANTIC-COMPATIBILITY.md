@@ -1,0 +1,92 @@
+# Semantic Compatibility
+
+A program that compiles is not necessarily equivalent. This table records what
+UNIVERSAL actually knows about each conversion pair. It is deliberately
+conservative: a case is marked `P` only when a behavior-based test demonstrates
+it, and unproven cases are not promoted.
+
+Legend:
+
+- **P** - preserved for the tested subset, with a behavior test (executed
+  Python, compiled/run Rust, or equivalent assertions).
+- **R** - converts with a documented restriction that can change behavior.
+  Review before production use.
+- **X** - explicitly rejected: conversion fails with a diagnostic and publishes
+  no output.
+- **N** - not implemented: the construct is not represented or has no target
+  support.
+
+Columns: `TS-Py` TypeScript module to Python dataclasses, `TS-Rs` TypeScript
+module to Rust module, `Py-Rs` Python module to Rust module. DTO slices are
+covered separately at the end.
+
+## Language constructs
+
+| Construct | TS-Py | TS-Rs | Py-Rs | Restriction / evidence |
+|---|---|---|---|---|
+| Primitive fields and parameters | P | P | P | Generated Python is executed and generated Rust is compiled by the workspace tests. |
+| Interfaces / structs | P | P | P | Simple field records. |
+| Optional and nullable fields | P | P | P | Both `null` and `undefined` collapse to `Option`/`None`; the distinction is lost (`R` for TS sources). |
+| Arrays as fields and parameters | P | P | R | Rust `Vec<T>`; Python `list[T]`. Python `list[T]` *annotations* are rejected by the frontend (`X`), list literals work. |
+| Map and set type references | R | R | N | IR supports `Map`/`Set`; Rust uses `HashMap`/`HashSet`, which do not preserve insertion order. Iteration-order-sensitive code must be reviewed. |
+| Union types | P | X | X | Python target emits `A | B`; Rust backend refuses unions. |
+| Generic type arguments | R | R | N | Type references are preserved; generic *declarations* and constraints are not implemented. |
+| Enums | P | P | P | Unit variants. |
+| Type aliases | P | P | P | |
+| Typed functions | P | P | P | Parameter, return and local types are required. |
+| Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; `&self` methods cannot mutate fields (`X`). |
+| Inheritance | P | X | X | Python target preserves base ordering; Rust refuses inheritance. |
+| Exceptions (`try`/`catch`/`throw`) | P | X | X | Rust has no exception semantics. |
+| `async`/`await` | P | X | X | Rust has no generated async runtime. |
+| `while`, `for`, `for ... of` | P | P | P | Loop bindings are scoped. |
+| `switch` without fallthrough | P | P | P | Lowered to `if`/`elif` or `if`/`else` chains. |
+| `switch` with fallthrough | X | X | X | Refused. |
+| `break` / `continue` | P | P | P | |
+
+## Expression semantics
+
+| Construct | TS-Py | TS-Rs | Py-Rs | Restriction / evidence |
+|---|---|---|---|---|
+| Non-boolean truthiness in conditions | R | X | R | Array/collection truthiness is refused by the TypeScript frontend; Python truthiness (empty list is false) differs from JavaScript (empty array is true) in the Python target. |
+| `&&` / `\|\|` / `and` / `or` returning operands | R | X | X | Rust `&&`/`||` are boolean-only. The Rust backend now refuses them instead of emitting uncompilable code. Python `and`/`or` return operands but use Python truthiness. |
+| Division `/` | P | R | R | Rust emits `f64` division, matching Python/JavaScript float results for small numbers. Precision above 2^53 and division by zero differ (`ZeroDivisionError` vs infinity); a literal zero divisor is refused (`X`). |
+| Floor division `//` and `%` | N | N | N | Not represented in the IR; refused. |
+| Integer width and overflow | R | R | R | Python integers are arbitrary precision; Rust uses fixed-width integers. Overflow panics in debug builds and wraps in release. No range proof is performed. |
+| Indexing `value[index]` | P | X | X | Rust refused: JS/Python numeric indices are not `usize` and `String` indexing has no faithful equivalent. Element types are not tracked. |
+| String indexing and slicing | R | X | N | Python target string indexing works; Rust refuses. Slicing is not represented. |
+| Collection/object aliasing and mutation | R | X | X | Python/JavaScript assignment aliases heap values. Rust moves non-`Copy` values, so binding from an identifier with a non-`Copy` type is refused; index assignment is refused. |
+| `None`/`null`/`undefined` equality | P | P | P | Option equality is preserved; JS `null` versus `undefined` identity is not. |
+| Identity (`is`, `===` on objects) | N | N | N | Not represented. |
+| Membership (`in`) | N | N | N | Not represented. |
+| Default arguments | X | X | X | Python frontend rejects defaults. |
+| Unknown built-ins | X | X | X | Only documented built-ins convert. |
+| JS `NaN` / infinities | R | R | R | IEEE-754 floats are preserved, but JavaScript number semantics are not fully modeled. |
+| Loose versus strict equality | N | N | N | Only the represented equality operator converts. |
+| Sparse arrays | N | N | N | Not modeled. |
+| Object key ordering | R | R | R | Rust maps are unordered; Python dictionaries and JS objects preserve insertion order. |
+| Evaluation order and side effects | R | R | R | Left-to-right is assumed, not proved for every expression. |
+| Promise / asynchronous return | N | X | X | Rust async is refused; Promise semantics are not modeled. |
+| `undefined` return values | R | R | R | Mapped to `None` / `()`; no JS `undefined` identity. |
+
+## DTO slices (TypeScript interfaces)
+
+| Construct | Pydantic | Rust DTO | Notes |
+|---|---|---|---|
+| Primitive properties | P | P | string, number, boolean. |
+| Primitive arrays | P | P | |
+| Optional / union-null properties | P | P | `Option<T>` in Rust. |
+| Same-file and unique relative-import references | P | P | Unresolved, ambiguous or package imports block (`X`). |
+| Other union types | X | X | |
+| By-value recursive Rust types | - | X | Array-indirected recursion is supported. |
+
+## Known open audit work
+
+- Operand-returning logical expressions for the Python target with JavaScript
+  truthiness edge cases.
+- Object/array aliasing in the Python target.
+- Map iteration ordering.
+- Python arbitrary-precision arithmetic and Rust overflow behavior.
+- Full property-based semantic comparison between source and generated code.
+
+Every newly discovered semantic bug should become a minimized regression
+fixture and either be fixed or explicitly refused.

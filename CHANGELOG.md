@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added `docs/SEMANTIC-COMPATIBILITY.md` and closed four Rust-lowering gaps found by
+  probing: indexing, operand-returning logical operators, literal zero divisors and
+  non-`Copy` aliasing bindings are now refused with no published output instead of
+  emitting uncompilable or unfaithful Rust.
 - Added the indexed checked-in fixture families A-F (TypeScript multi-module, Python
   multi-package, unsupported semantics, frontend plugin, dependency resolver and
   validator) and integration tests that execute generated Python, compile generated

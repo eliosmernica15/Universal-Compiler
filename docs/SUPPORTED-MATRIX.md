@@ -1,5 +1,8 @@
 # Supported Matrix
 
+Per-construct semantic classifications and known restrictions are recorded in
+[`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).
+
 | Capability | Status | Notes |
 |---|---|---|
 | Extension-based language hints | Implemented | C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Rust, Swift. This is not parsing. |
