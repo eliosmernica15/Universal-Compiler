@@ -1,0 +1,432 @@
+# Plugin Developer Guide
+
+UNIVERSAL has two independent extension surfaces. They share vocabulary but
+not code, and they have different trust models.
+
+| Surface | Runs | Stability | Use when |
+|---|---|---|---|
+| Compile-time API (`universal-plugin-api`) | Inside the host process | Experimental, pre-1.0 | You are building UNIVERSAL itself or an in-process conformance fixture. |
+| Dynamic plugin runtime (`universal-plugin-runtime`) | Separate executable over stdio | Protocol/API version 1 | You want to install, replace and run a plugin without rebuilding UNIVERSAL. |
+
+This guide covers both. Everything here is implemented in this repository; the
+conformance instructions use real commands.
+
+## 1. Dynamic plugin quick start
+
+A dynamic plugin is a directory bundle:
+
+```text
+my-plugin/
+  plugin.json
+  bin/
+    my-plugin          # executable entrypoint
+```
+
+`plugin.json`:
+
+```json
+{
+  "schema_version": 1,
+  "id": "acme-python-frontend",
+  "version": "0.1.0",
+  "api_version": 1,
+  "kind": "language_frontend",
+  "license": "MIT",
+  "entrypoint": "bin/my-plugin",
+  "source": "python",
+  "capabilities": ["frontend.parse"],
+  "permissions": { "filesystem": "none" }
+}
+```
+
+Rules enforced by the host:
+
+- `id` is lowercase ASCII letters, digits and `-`.
+- `schema_version`, `api_version` and `protocol_version` are all `1`.
+- `kind` is one of `language_frontend`, `framework_frontend`, `target_backend`,
+  `dependency_mapper`, `validator`, `build_provider`, `formatter_provider`.
+- Frontends declare `source`; backends declare `target`; dependency mappers
+  declare both. Validators, build providers and formatter providers need
+  neither.
+- `entrypoint` is a safe relative path inside the bundle.
+- `permissions.filesystem` must be `"none"`; `network` and `process` must be
+  false or absent. The manifest cannot grant capabilities the runtime does not
+  implement.
+- Bundles may not contain symlinks, are capped at 64 MiB and 4096 files, and
+  `plugin.json` is capped at 64 KiB.
+
+Install and inspect:
+
+```text
+universal plugins install path/to/my-plugin
+universal plugins
+universal plugins info acme-python-frontend
+universal plugins conformance acme-python-frontend
+universal plugins remove acme-python-frontend --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED
+```
+
+Replacement requires `--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED`.
+Installation is atomic: the bundle is copied into a staging directory and renamed
+into the user-scoped store. The MCP server can list plugins but cannot install,
+remove or run conformance.
+
+## 2. Wire protocol
+
+The host spawns the entrypoint with:
+
+- A cleared environment, except the minimal platform keys `SYSTEMROOT`,
+  `WINDIR`, `TEMP`, `TMP` and `TMPDIR` when present.
+- An empty temporary sandbox directory as the working directory.
+- stdout connected to the protocol and stderr discarded.
+
+Messages are one JSON object per line. The host writes:
+
+```json
+{"id": 1, "method": "frontend.parse", "params": {"files": [{"path": "src/models.py", "contents": "..."}]}}
+```
+
+The plugin answers on stdout:
+
+```json
+{"id": 1, "result": {"ir": {}}}
+```
+
+or:
+
+```json
+{"id": 1, "error": {"kind": "unsupported", "message": "unsupported syntax at line 3"}}
+```
+
+A response with a different `id` is ignored while waiting for the current one.
+Requests and responses are capped at 1 MiB each, and the default request
+timeout is 30 seconds. On timeout, oversized output, malformed JSON or EOF the
+host terminates the child. `error.kind` is a short plugin-defined label; the
+message is shown to the user.
+
+The host does not require an initialization handshake. `manifest` is an
+optional introspection method:
+
+```json
+{"id": 1, "method": "manifest"}
+```
+
+```json
+{"id": 1, "result": {"schema_version": 1, "id": "acme-python-frontend", "protocol_version": 1}}
+```
+
+### 2.1 Method summary
+
+| Kind | Method | Host entry point |
+|---|---|---|
+| any | `manifest` | none; diagnostic convenience |
+| `language_frontend` | `frontend.parse` | `universal convert --frontend-plugin <id>` |
+| `target_backend` | `backend.generate` | spec target `framework = "plugin:<id>"` |
+| `dependency_mapper` | `dependency.resolve` | `universal plan/convert --dependency-plugin <id>`, wizard |
+| `validator` | `validator.validate` | `universal convert --validator-plugin <id>`, wizard |
+| any | `conformance.run` | `universal plugins conformance <id>` |
+
+### 2.2 `frontend.parse`
+
+Params:
+
+```json
+{"files": [{"path": "src/models.py", "contents": "class User:\n    id: int\n"}]}
+```
+
+Result:
+
+```json
+{
+  "ir": { "metadata": {}, "modules": [] },
+  "diagnostics": [],
+  "features": ["python-modules"],
+  "capabilities": ["frontend.parse"]
+}
+```
+
+The host reads only `ir`, deserializes it strictly as the versioned semantic IR,
+runs structural validation, and checks every module and span `source_id`
+against the submitted file paths. Unknown fields, an invalid schema, or a span
+that references a file the host did not send are rejected. The other result
+fields are informational and are not trusted.
+
+### 2.3 `backend.generate`
+
+Params carry the validated IR and the plugin target:
+
+```json
+{"ir": {"metadata": {}, "modules": []}, "target": "acme-rust-backend"}
+```
+
+Result:
+
+```json
+{"files": [{"relative_path": "backend/models.rs", "contents": "pub struct User { pub id: i64 }\n"}]}
+```
+
+Every path must be relative, must not contain `..`, a drive prefix or NUL, and
+must be unique on a case-insensitive filesystem. Module conversion expects paths
+under `backend/`; the host re-roots them into the selected target role directory.
+
+### 2.4 `dependency.resolve`
+
+Params:
+
+```json
+{
+  "protocol_version": 1,
+  "source_ecosystem": "npm",
+  "target_ecosystem": "pip",
+  "dependencies": [
+    {"ecosystem": "npm", "name": "express", "version": null, "manifest": null}
+  ]
+}
+```
+
+Result:
+
+```json
+{
+  "protocol_version": 1,
+  "plugin": {"id": "acme-resolver", "version": "0.1.0"},
+  "mappings": [
+    {
+      "source_ecosystem": "npm",
+      "source": "express",
+      "source_version": "^4.18.0",
+      "target_ecosystem": "pip",
+      "target": "fastapi",
+      "target_version": ">=0.115",
+      "status": "compatible",
+      "rationale": "HTTP routing maps to FastAPI; middleware needs review."
+    }
+  ]
+}
+```
+
+`status` is one of `exact`, `compatible`, `partial`, `unavailable`,
+`unsupported`. `exact`, `compatible` and `partial` require a target package.
+The host rejects duplicate source entries, unknown sources, mismatched
+ecosystems, unknown statuses, invalid package identities or version
+constraints, and more than 512 mappings. Accepted rows are sorted, stamped with
+host-assigned provenance, and merged over the built-in table; a disagreement
+with a concrete built-in target emits a `dependency-mapping-conflict` warning.
+Resolution never installs packages or runs package managers.
+
+### 2.5 `validator.validate`
+
+Params:
+
+```json
+{
+  "protocol_version": 1,
+  "target": "python-dataclasses",
+  "files": [{"path": "backend/models.py", "contents": "class User: pass\n"}]
+}
+```
+
+Result:
+
+```json
+{
+  "protocol_version": 1,
+  "plugin": {"id": "acme-validator", "version": "0.1.0"},
+  "status": "passed",
+  "diagnostics": [
+    {
+      "severity": "warning",
+      "code": "unused-import",
+      "path": "backend/models.py",
+      "line": 1,
+      "column": 1,
+      "message": "import is never used",
+      "blocks_publication": false
+    }
+  ]
+}
+```
+
+Files are read-only content: the plugin receives no output path and no
+filesystem permission. The host rejects diagnostic paths that are not in the
+staged set, unknown severities or statuses, malformed codes or messages, zero
+line/column values, and more than 256 diagnostics. At most 512 files, 1 MiB per
+file and 8 MiB total are sent, and only UTF-8 files can be validated.
+
+Publication policy belongs to the host:
+
+- `status = "failed"` blocks.
+- Any `error` severity blocks, even when `blocks_publication` is false.
+- Any `blocks_publication = true` finding blocks.
+- Permitted warnings are published and recorded in the result, manifest,
+  provenance, `diagnostics.json` and `universal-report.md`.
+
+A blocked conversion creates no destination and removes its staging directory.
+
+### 2.6 `conformance.run`
+
+The host sends no params and expects:
+
+```json
+{"cases": [{"name": "manifest", "passed": true}, {"name": "backend", "passed": true}]}
+```
+
+Any case whose `passed` is not true, a missing `cases` array, or a plugin error
+fails the command with exit code 6. The fixture in this repository implements a
+deterministic passing suite.
+
+## 3. Compile-time API
+
+Add the crate as a path dependency in this workspace:
+
+```toml
+[dependencies]
+universal-plugin-api = { path = "../../crates/universal-plugin-api" }
+```
+
+Every compile-time plugin implements `Plugin` and one or more extension traits:
+
+```rust
+use universal_plugin_api::{
+    validate_manifest, GeneratedFile, LanguageFrontend, Plugin, PluginError, PluginKind,
+    PluginManifest, PluginTrust, ProjectSnapshot, PLUGIN_API_VERSION,
+};
+
+struct MarkdownFrontend {
+    manifest: PluginManifest,
+}
+
+impl MarkdownFrontend {
+    fn new() -> Self {
+        Self {
+            manifest: PluginManifest {
+                id: "acme-markdown-frontend".to_string(),
+                version: "0.1.0".to_string(),
+                api_version: PLUGIN_API_VERSION,
+                kind: PluginKind::LanguageFrontend,
+                source: Some("markdown".to_string()),
+                target: None,
+                language_or_framework_versions: vec!["CommonMark 0.31".to_string()],
+                capabilities: vec!["parse-markdown".to_string()],
+                license: "MIT".to_string(),
+                trust: PluginTrust::ThirdParty,
+                dependencies: Vec::new(),
+                toolchain_requirements: Vec::new(),
+                conformance_suite: vec!["parses-headings".to_string()],
+            },
+        }
+    }
+}
+
+impl Plugin for MarkdownFrontend {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+}
+
+impl LanguageFrontend for MarkdownFrontend {
+    type Ir = Vec<(u8, String)>; // (heading level, title)
+
+    fn parse(&self, project: &ProjectSnapshot) -> Result<Self::Ir, PluginError> {
+        let mut headings = Vec::new();
+        for file in &project.files {
+            if let Err(error) = file.validate_path() {
+                return Err(error);
+            }
+            for line in file.contents.lines() {
+                if let Some(title) = line.strip_prefix("# ") {
+                    headings.push((1, title.to_string()));
+                }
+            }
+        }
+        Ok(headings)
+    }
+}
+
+fn main() {
+    let frontend = MarkdownFrontend::new();
+    validate_manifest(frontend.manifest()).unwrap();
+}
+```
+
+A backend implements `TargetBackend<I>` and returns `Vec<GeneratedFile>`; the
+host validates those paths with `validate_generated_files`. A dependency mapper
+implements `DependencyMapper` and returns `DependencyResolution` (`Direct`,
+`Adapter`, `Manual` or `Unsupported`) instead of inventing an equivalent.
+`FrameworkFrontend`, `BuildProvider` and `FormatterProvider` complete the
+compile-time surface; provider `CommandPlan`s are validated as data and are
+never executed by UNIVERSAL.
+
+## 4. Conformance
+
+The `universal-plugin-conformance` crate provides fixture runners:
+
+- `check_frontend(&plugin, cases)` with `FrontendExpectation::{Parsed, Error}`.
+- `check_backend(&plugin, cases)` with `BackendExpectation::{Generated, Error}`.
+- `check_framework_frontend`, `check_dependency_mapper`, `check_build_provider`,
+  `check_formatter_provider` with `ExpectedOutput`.
+
+Each runner validates the manifest, rejects an empty suite, compares exact
+results, and checks generated paths. Provider commands are asserted as data and
+never executed. An independently implemented integration plugin in this
+repository uses only the public API; copy its structure rather than internal
+host code.
+
+## 5. Kind status matrix
+
+| Kind | Dynamic runtime | Compile-time API | Conformance runner |
+|---|---|---|---|
+| `language_frontend` | Dispatched by `--frontend-plugin` | `LanguageFrontend` | Yes |
+| `target_backend` | Dispatched by `plugin:<id>` target | `TargetBackend` | Yes |
+| `dependency_mapper` | Dispatched by `--dependency-plugin` and wizard | `DependencyMapper` | Yes |
+| `validator` | Dispatched by `--validator-plugin` and wizard | Not yet defined | No |
+| `framework_frontend` | Manifest accepted; no host dispatch | `FrameworkFrontend` | Yes |
+| `build_provider` | Manifest accepted; no host dispatch | `BuildProvider` | Yes |
+| `formatter_provider` | Manifest accepted; no host dispatch | `FormatterProvider` | Yes |
+
+"Manifest accepted" means the runtime can install and introspect the bundle,
+but no product pipeline calls it. Do not describe those kinds as integrated.
+
+## 6. Security model
+
+- Treat the source project as read-only. Plugin output is untrusted input to the
+  host.
+- Dynamic plugins run as the invoking user. Process isolation, a cleared
+  environment, an empty working directory and bounded messages are enforced,
+  but this is not an OS-level security sandbox. Install only plugins you trust.
+- The manifest cannot grant filesystem, network or process capabilities.
+- Validators and dependency resolvers receive data over the protocol, never a
+  writable output path. The host validates every returned path and value.
+- The MCP client cannot install plugins or approve its own destructive action;
+  installation and removal are local CLI operations with typed confirmations.
+- Secrets in the host environment are not passed to plugin processes. Do not put
+  credentials in manifests, plugin bundles or generated output.
+
+## 7. Compatibility policy
+
+- `PLUGIN_API_VERSION`, `PLUGIN_PROTOCOL_VERSION` and
+  `PLUGIN_MANIFEST_SCHEMA_VERSION` start at 1.
+- A host accepts only the exact versions it implements and reports a mismatch as
+  an unsupported operation; it never silently negotiates a different schema.
+- Additive optional fields are preferred. Removing fields, changing meanings, or
+  tightening required fields requires a version bump.
+- Dynamic manifests and plugin responses use `deny_unknown_fields`, so extra
+  fields are a protocol error rather than being ignored.
+- The semantic IR has its own `SEMANTIC_IR_VERSION` and strict deserialization;
+  frontends must emit the version the host documents.
+
+## 8. Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `plugin ... is not installed` | Install the bundle, and check the ID with `universal plugins`. |
+| `plugin ... is not a language frontend` | The manifest `kind` does not match the flag you used. |
+| `plugin.json must be a regular file` | The manifest is missing, a symlink, or not a file. |
+| `entrypoint ... unsafe` | Use a relative path inside the bundle without `..`. |
+| `plugin did not answer within ... ms` | The plugin blocked or the default 30 s timeout is too short for its work. |
+| `response exceeds the ... limit` | Stream smaller results; one message is capped at 1 MiB. |
+| `plugin returned invalid semantic IR` | Emit the versioned IR schema and validate it before responding. |
+| `validator referenced a path outside the staged output` | Report only paths the host sent in the request. |
+| `dependency resolver reported duplicate mappings` | One mapping per source dependency per request. |
+
+Run `universal plugins conformance <id>` and the repository test suite
+(`cargo test --workspace --locked`) before publishing a plugin.

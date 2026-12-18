@@ -211,11 +211,26 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
 - Verification: full workspace suite green locally (161 tests, 31 suites), fmt, check, Clippy,
   `cargo deny check` and `cargo audit` clean.
 
-Remaining master-plan phases (3-14) are NOT STARTED: plugin developer specification,
-independent MCP Python acceptance, checked-in fixtures A-F, semantic preservation audit, IR
-completion, fuzzing/benchmarks, CLI audit, security/transaction audit, cross-platform CI,
-release engineering, PR/main merge (requires explicit owner authorization) and post-merge
-verification.
+### Phase 3 - plugin platform completion and developer specification: PARTIAL
+
+- Added `docs/PLUGIN-DEVELOPMENT.md`: dynamic bundle/manifest reference, wire-protocol
+  framing and lifecycle, method schemas for `frontend.parse`, `backend.generate`,
+  `dependency.resolve`, `validator.validate`, `conformance.run` and `manifest`, host
+  validation rules, compile-time API examples, conformance runner usage, a kind-status
+  matrix, security model, compatibility policy and troubleshooting.
+- The kind-status matrix separates runtime-dispatched kinds (language frontend, target
+  backend, dependency mapper, validator) from compile-time/conformance-only kinds
+  (framework frontend, build provider, formatter provider). No kind is claimed as
+  integrated when only its manifest is accepted.
+- Frontend dispatch remains covered by the end-to-end CLI plugin test alongside the new
+  resolver and validator paths.
+- Gaps: a compile-time validator trait, runtime dispatch for framework/build/formatter
+  providers, and an external developer package outside this repository are NOT STARTED.
+
+Remaining master-plan phases (4-14) are NOT STARTED: independent MCP Python acceptance,
+checked-in fixtures A-F, semantic preservation audit, IR completion, fuzzing/benchmarks,
+CLI audit, security/transaction audit, cross-platform CI, release engineering, PR/main
+merge (requires explicit owner authorization) and post-merge verification.
 
 ## Major risks
 

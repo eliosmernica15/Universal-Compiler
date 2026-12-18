@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added `docs/PLUGIN-DEVELOPMENT.md`, a complete plugin developer guide covering the
+  dynamic manifest and wire protocol, host validation, compile-time API examples,
+  conformance runners, kind-status matrix, security model and troubleshooting.
 - Dispatched installed validator plugins from module conversion (`--validator-plugin`,
   interactive wizard) with read-only bounded staged content, strict host validation of
   paths/severities/codes/bounds, and host-owned publication policy: failed status, error

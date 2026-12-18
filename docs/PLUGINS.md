@@ -1,5 +1,9 @@
 # Plugins
 
+See [`PLUGIN-DEVELOPMENT.md`](PLUGIN-DEVELOPMENT.md) for the complete developer
+guide: manifest reference, wire protocol schemas, compile-time API examples,
+conformance instructions, kind status matrix, security model and troubleshooting.
+
 The current registry exposes built-in capability records for the implemented scaffold
 generators, bounded TypeScript interface frontend, and DTO backends. These records support
 discovery in CLI and MCP output, but are still maintained separately from trait manifests.
