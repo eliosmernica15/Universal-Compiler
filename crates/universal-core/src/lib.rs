@@ -189,6 +189,46 @@ impl Serialize for ProjectAnalysis {
     }
 }
 
+/// One explicit dependency mapping produced by the built-in table or a
+/// dependency-resolver plugin. The host validates plugin rows before they are
+/// accepted; a plugin never decides on its own that a mapping is valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyMapping {
+    pub source_ecosystem: String,
+    pub source: String,
+    pub source_version: Option<String>,
+    pub target_ecosystem: String,
+    pub target: Option<String>,
+    pub target_version: Option<String>,
+    /// One of direct, adapter, manual, or unsupported.
+    pub resolution: String,
+    /// One of exact, compatible, partial, unavailable, or unsupported.
+    pub status: String,
+    pub note: String,
+    /// `builtin` or an installed plugin identity such as `resolver@1.2.0`.
+    pub provenance: String,
+}
+
+impl Serialize for DependencyMapping {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("DependencyMapping", 10)?;
+        state.serialize_field("source_ecosystem", &self.source_ecosystem)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("source_version", &self.source_version)?;
+        state.serialize_field("target_ecosystem", &self.target_ecosystem)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("target_version", &self.target_version)?;
+        state.serialize_field("resolution", &self.resolution)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("note", &self.note)?;
+        state.serialize_field("provenance", &self.provenance)?;
+        state.end()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetSpec {
     pub language: String,
@@ -315,6 +355,7 @@ pub struct CompilerPlan {
     pub compatibility: String,
     pub diagnostics: Vec<Diagnostic>,
     pub cache_status: String,
+    pub dependency_mappings: Vec<DependencyMapping>,
 }
 
 impl Serialize for CompilerPlan {
@@ -322,7 +363,7 @@ impl Serialize for CompilerPlan {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("CompilerPlan", 12)?;
+        let mut state = serializer.serialize_struct("CompilerPlan", 13)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("plan_id", &self.plan_id)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -335,6 +376,7 @@ impl Serialize for CompilerPlan {
         state.serialize_field("compatibility", &self.compatibility)?;
         state.serialize_field("diagnostics", &self.diagnostics)?;
         state.serialize_field("cache_status", &self.cache_status)?;
+        state.serialize_field("dependency_mappings", &self.dependency_mappings)?;
         state.end()
     }
 }

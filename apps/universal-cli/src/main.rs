@@ -68,12 +68,19 @@ enum Commands {
     Compare(PathBuf, PathBuf, bool),
     Compatibility(String, String),
     SpecValidate(PathBuf, bool),
-    Plan(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, bool),
+    Plan(
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        bool,
+        Option<String>,
+    ),
     Convert(
         Option<PathBuf>,
         Option<PathBuf>,
         Option<PathBuf>,
         bool,
+        Option<String>,
         Option<String>,
     ),
     Watch(Option<PathBuf>, Option<PathBuf>, bool, bool),
@@ -135,9 +142,9 @@ fn print_help() {
            compare <path-a> <path-b> [--json]\n\
            compatibility <source> <target>\n\
            spec validate <file> [--json]\n\
-           plan [path] --spec <file> [--output <path>] [--json]\n\
+           plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
@@ -188,7 +195,12 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
             "--once" => once = true,
             "--editor" => editor = true,
             "--allow-destructive" => allow_destructive = true,
-            "--spec" | "--output" | "--confirm" | "--destination" | "--frontend-plugin" => {
+            "--spec"
+            | "--output"
+            | "--confirm"
+            | "--destination"
+            | "--frontend-plugin"
+            | "--dependency-plugin" => {
                 if values.contains_key(current) {
                     return Err(format!("option {current} was provided more than once"));
                 }
@@ -310,7 +322,13 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         }
         "plan" => {
             let path = one_or_zero_positionals(&positionals, "plan")?;
-            Commands::Plan(path, option_path("--spec"), option_path("--output"), json)
+            Commands::Plan(
+                path,
+                option_path("--spec"),
+                option_path("--output"),
+                json,
+                options.get("--dependency-plugin").cloned(),
+            )
         }
         "convert" => {
             let path = one_or_zero_positionals(&positionals, "convert")?;
@@ -320,6 +338,7 @@ fn parse_cli() -> Result<Option<Commands>, String> {
                 option_path("--output"),
                 json,
                 options.get("--frontend-plugin").cloned(),
+                options.get("--dependency-plugin").cloned(),
             )
         }
         "watch" => {
@@ -1071,9 +1090,19 @@ async fn run() -> Result<(), (i32, String)> {
             }
             Err(error) => Err((EXIT_INVALID_ARGUMENT, error.to_string())),
         },
-        Some(Commands::Plan(path, spec, output, json)) => run_plan(&app, path, spec, output, json),
-        Some(Commands::Convert(path, spec, output, json, frontend_plugin)) => {
-            run_convert(&app, path, spec, output, json, frontend_plugin.as_deref())
+        Some(Commands::Plan(path, spec, output, json, dependency_plugin)) => {
+            run_plan(&app, path, spec, output, json, dependency_plugin.as_deref())
+        }
+        Some(Commands::Convert(path, spec, output, json, frontend_plugin, dependency_plugin)) => {
+            run_convert(
+                &app,
+                path,
+                spec,
+                output,
+                json,
+                frontend_plugin.as_deref(),
+                dependency_plugin.as_deref(),
+            )
         }
         Some(Commands::Watch(path, spec, json, once)) => run_watch(&app, path, spec, json, once),
         Some(Commands::Validate(path, json, allow, run, confirmation)) => {
@@ -1552,6 +1581,7 @@ fn run_plan(
     spec_path: Option<PathBuf>,
     output: Option<PathBuf>,
     json: bool,
+    dependency_plugin: Option<&str>,
 ) -> Result<(), (i32, String)> {
     let path = resolve_path(path);
     let spec_path = spec_path.ok_or((
@@ -1593,9 +1623,18 @@ fn run_plan(
     let analysis = app
         .analyze(&path)
         .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
-    let plan = app
-        .create_plan(&path, &spec)
-        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    let resolver = match dependency_plugin {
+        Some(plugin_id) => Some(
+            dynamic_dependency_resolver(plugin_id)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+        ),
+        None => None,
+    };
+    let plan = match resolver.as_ref() {
+        Some(resolver) => app.create_plan_with_dependency_resolver(&path, &spec, resolver),
+        None => app.create_plan(&path, &spec),
+    }
+    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
     let data = serde_json::json!({
         "ok": plan.ok,
         "status": plan.status,
@@ -1612,6 +1651,18 @@ fn run_plan(
         println!("Plan ID: {}", data["plan"]["plan_id"]);
         println!("Output: {}", destination.display());
         println!("Compatibility: {}", data["plan"]["compatibility"]);
+        if let Some(mappings) = data["plan"]["dependency_mappings"].as_array() {
+            for mapping in mappings {
+                println!(
+                    "Dependency {} ({} -> {}): {} [{}]",
+                    mapping["source"].as_str().unwrap_or("-"),
+                    mapping["source_ecosystem"].as_str().unwrap_or("-"),
+                    mapping["target_ecosystem"].as_str().unwrap_or("-"),
+                    mapping["target"].as_str().unwrap_or("-"),
+                    mapping["status"].as_str().unwrap_or("-")
+                );
+            }
+        }
         if spec.mode == "convert" {
             println!("Warning: Only the supported TypeScript DTO subset is lowered.");
         } else {
@@ -1628,6 +1679,7 @@ fn run_convert(
     output: Option<PathBuf>,
     json: bool,
     frontend_plugin: Option<&str>,
+    dependency_plugin: Option<&str>,
 ) -> Result<(), (i32, String)> {
     let spec_path = spec_path.ok_or((EXIT_INVALID_ARGUMENT, "--spec is required".to_string()))?;
     let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
@@ -1650,34 +1702,52 @@ fn run_convert(
                 }
                 _ => (EXIT_INTERNAL_ERROR, error.to_string()),
             };
-            let result = match frontend_plugin {
-                Some(plugin_id) => {
-                    let frontend = dynamic_frontend(plugin_id)
-                        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
-                    app.convert_typescript_module_for_spec_with_frontend(
-                        &base,
-                        &spec,
-                        &destination,
-                        &frontend,
-                    )
-                    .map_err(map_error)?
+            let frontend = match frontend_plugin {
+                Some(plugin_id) => Some(
+                    dynamic_frontend(plugin_id).map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+                ),
+                None => None,
+            };
+            let resolver = match dependency_plugin {
+                Some(plugin_id) => Some(
+                    dynamic_dependency_resolver(plugin_id)
+                        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+                ),
+                None => None,
+            };
+            let backend = if frontend.is_none() {
+                match external_module_plugin_id(&spec) {
+                    Some(plugin_id) => Some(
+                        dynamic_backend(&plugin_id)
+                            .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+                    ),
+                    None => None,
                 }
-                None => match external_module_plugin_id(&spec) {
-                    Some(plugin_id) => {
-                        let backend = dynamic_backend(&plugin_id)
-                            .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
-                        app.convert_typescript_module_for_spec_with_backend(
-                            &base,
-                            &spec,
-                            &destination,
-                            &backend,
-                        )
-                        .map_err(map_error)?
-                    }
-                    None => app
-                        .convert_typescript_module_for_spec(&base, &spec, &destination)
-                        .map_err(map_error)?,
-                },
+            } else {
+                None
+            };
+            let result = if frontend.is_some() || resolver.is_some() || backend.is_some() {
+                let plugins = universal_application::ModulePluginSet {
+                    frontend: frontend
+                        .as_ref()
+                        .map(|frontend| frontend as &dyn universal_application::ExternalFrontend),
+                    backend: backend
+                        .as_ref()
+                        .map(|backend| backend as &dyn universal_application::ExternalBackend),
+                    dependency_resolver: resolver.as_ref().map(|resolver| {
+                        resolver as &dyn universal_application::ExternalDependencyResolver
+                    }),
+                };
+                app.convert_typescript_module_for_spec_with_plugins(
+                    &base,
+                    &spec,
+                    &destination,
+                    plugins,
+                )
+                .map_err(map_error)?
+            } else {
+                app.convert_typescript_module_for_spec(&base, &spec, &destination)
+                    .map_err(map_error)?
             };
             if json {
                 print_json(&result);
@@ -1691,6 +1761,12 @@ fn run_convert(
                 }
             }
             return Ok(());
+        }
+        if dependency_plugin.is_some() {
+            return Err((
+                EXIT_INVALID_ARGUMENT,
+                "--dependency-plugin is dispatched by module conversion and `universal plan`; this DTO conversion has no dependency plan to report".to_string(),
+            ));
         }
         let result = app
             .convert_typescript_dtos_for_spec(&base, &spec, &destination)
@@ -2998,11 +3074,47 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         }
     };
 
+    let resolver = if universal_application::is_module_spec(&spec) {
+        let resolver_id = prompt_line("Dependency resolver plugin [none]: ", Some(""))
+            .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+        if resolver_id.trim().is_empty() {
+            None
+        } else {
+            Some(
+                dynamic_dependency_resolver(resolver_id.trim())
+                    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+            )
+        }
+    } else {
+        None
+    };
+
     println!("Dependency mapping:");
-    let source_ecosystem = inferred_source_ecosystem(&analysis.data);
     if analysis.data.dependencies.is_empty() {
         println!("  (no dependencies were inventoried)");
+    } else if let Some(resolver) = &resolver {
+        let resolution = universal_application::resolve_project_dependencies(
+            resolver,
+            &analysis.data,
+            &universal_application::target_ecosystems(&spec),
+        )
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+        for mapping in &resolution.mappings {
+            println!(
+                "  {} ({} -> {}): {} [{}] {}",
+                mapping.source,
+                mapping.source_ecosystem,
+                mapping.target_ecosystem,
+                mapping.target.as_deref().unwrap_or("-"),
+                mapping.status,
+                mapping.note
+            );
+        }
+        for diagnostic in &resolution.diagnostics {
+            println!("  {}: {}", diagnostic.code, diagnostic.message);
+        }
     } else {
+        let source_ecosystem = inferred_source_ecosystem(&analysis.data);
         for ecosystem in target_ecosystems(&spec) {
             for mapping in universal_application::map_dependencies(
                 &analysis.data.dependencies,
@@ -3022,9 +3134,11 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         }
     }
 
-    let plan = app
-        .create_plan(root, &spec)
-        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    let plan = match resolver.as_ref() {
+        Some(resolver) => app.create_plan_with_dependency_resolver(root, &spec, resolver),
+        None => app.create_plan(root, &spec),
+    }
+    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
     println!("Conversion plan preview:");
     println!("  Plan ID: {}", plan.data.plan_id);
     println!("  Compatibility: {}", plan.data.compatibility);
@@ -3058,10 +3172,21 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     }
 
     let target = if universal_application::is_module_spec(&spec) {
-        app.convert_typescript_module_for_spec(root, &spec, &destination)
-            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
-            .data
-            .target
+        let result = match resolver.as_ref() {
+            Some(resolver) => app.convert_typescript_module_for_spec_with_plugins(
+                root,
+                &spec,
+                &destination,
+                universal_application::ModulePluginSet {
+                    frontend: None,
+                    backend: None,
+                    dependency_resolver: Some(resolver),
+                },
+            ),
+            None => app.convert_typescript_module_for_spec(root, &spec, &destination),
+        }
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+        result.data.target
     } else {
         app.convert_typescript_dtos_for_spec(root, &spec, &destination)
             .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
@@ -5479,6 +5604,58 @@ fn dynamic_frontend(plugin_id: &str) -> Result<PluginFrontend, String> {
     .map_err(|error| error.to_string())?;
     Ok(PluginFrontend {
         plugin_id: plugin_id.to_string(),
+        process: std::cell::RefCell::new(process),
+    })
+}
+
+/// Adapter that lets an installed process-isolated plugin propose dependency
+/// mappings. Every proposal is validated by the host before use.
+struct PluginDependencyResolver {
+    plugin_id: String,
+    version: String,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+}
+
+impl universal_application::ExternalDependencyResolver for PluginDependencyResolver {
+    fn id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn version(&self) -> &str {
+        &self.version
+    }
+
+    fn resolve(
+        &self,
+        request: &universal_application::DependencyResolutionRequest,
+    ) -> Result<serde_json::Value, String> {
+        let params = serde_json::to_value(request)
+            .map_err(|error| format!("dependency request could not be serialized: {error}"))?;
+        self.process
+            .borrow_mut()
+            .request("dependency.resolve", Some(&params))
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn dynamic_dependency_resolver(plugin_id: &str) -> Result<PluginDependencyResolver, String> {
+    let store = plugin_store()?;
+    let plugins = store.discover().map_err(|error| error.to_string())?;
+    let plugin = plugins
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == plugin_id)
+        .ok_or_else(|| format!("plugin `{plugin_id}` is not installed"))?;
+    if plugin.manifest.kind != "dependency_mapper" {
+        return Err(format!("plugin `{plugin_id}` is not a dependency mapper"));
+    }
+    let process = universal_plugin_runtime::PluginProcess::spawn(
+        &plugin.entrypoint(),
+        universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(PluginDependencyResolver {
+        plugin_id: plugin_id.to_string(),
+        version: plugin.manifest.version,
         process: std::cell::RefCell::new(process),
     })
 }

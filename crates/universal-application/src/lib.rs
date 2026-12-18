@@ -26,11 +26,22 @@ use universal_project::{
 mod module_conversion;
 pub use module_conversion::{
     is_module_spec, module_targets, ExternalBackend, ExternalFrontend, ModuleConversionResult,
-    ModuleTarget,
+    ModulePluginSet, ModuleTarget,
 };
 
 mod dependency_mapping;
-pub use dependency_mapping::{map_dependencies, DependencyMapping};
+pub use dependency_mapping::{
+    map_dependencies, merge_dependency_mappings, sort_dependency_mappings, DependencyMapping,
+    BUILTIN_MAPPING_PROVENANCE,
+};
+
+mod dependency_resolver;
+pub use dependency_resolver::{
+    infer_source_ecosystem, resolve_project_dependencies, target_ecosystem, target_ecosystems,
+    validate_dependency_resolution, DependencyResolutionReport, DependencyResolutionRequest,
+    ExternalDependencyResolver, SourceDependency, DEPENDENCY_RESOLVER_PROTOCOL_VERSION,
+    MAX_RESOLVER_DEPENDENCIES, MAX_RESOLVER_MAPPINGS,
+};
 
 mod transactions;
 pub use transactions::{RecoveryRecord, RecoveryReport, TransactionJournal, RECOVERY_CONFIRMATION};
@@ -1910,6 +1921,28 @@ impl UniversalApplication {
         source: &Path,
         spec: &ArchitectureSpec,
     ) -> Result<Envelope<CompilerPlan>, ApplicationError> {
+        self.create_plan_inner(source, spec, None)
+    }
+
+    /// Create a conversion plan with an installed dependency-resolver plugin.
+    ///
+    /// Accepted mappings and resolver diagnostics are part of the plan, and the
+    /// resolver identity participates in the deterministic plan ID.
+    pub fn create_plan_with_dependency_resolver(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        resolver: &dyn ExternalDependencyResolver,
+    ) -> Result<Envelope<CompilerPlan>, ApplicationError> {
+        self.create_plan_inner(source, spec, Some(resolver))
+    }
+
+    fn create_plan_inner(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        dependency_resolver: Option<&dyn ExternalDependencyResolver>,
+    ) -> Result<Envelope<CompilerPlan>, ApplicationError> {
         self.validate_supported_spec(spec)?;
         let source_fingerprint = file_fingerprint(source)?;
         let spec_json = serde_json::to_vec(spec)
@@ -2012,9 +2045,6 @@ impl UniversalApplication {
             unsupported_features.push(format!("target compatibility gap: {gap}"));
         }
 
-        let plugin_fingerprint = plan_plugin_fingerprint(spec)?;
-        let plan_id =
-            deterministic_plan_id(&source_fingerprint, &spec_fingerprint, &plugin_fingerprint);
         let mut diagnostics = vec![Diagnostic {
             code: if spec.mode == "convert" {
                 "partial-conversion".to_string()
@@ -2067,6 +2097,22 @@ impl UniversalApplication {
                 ),
             });
         }
+        let mut dependency_mappings = Vec::new();
+        let mut resolver_fingerprint = String::new();
+        if let Some(resolver) = dependency_resolver {
+            let analysis = self.analyze(source)?.data;
+            let ecosystems = target_ecosystems(spec);
+            if !ecosystems.is_empty() {
+                let resolution = resolve_project_dependencies(resolver, &analysis, &ecosystems)?;
+                dependency_mappings = resolution.mappings;
+                diagnostics.extend(resolution.diagnostics);
+            }
+            resolver_fingerprint = format!("{}@{}", resolver.id(), resolver.version());
+        }
+        let plugin_fingerprint = plan_plugin_fingerprint(spec)?;
+        let plugin_fingerprint = format!("{plugin_fingerprint}:{resolver_fingerprint}");
+        let plan_id =
+            deterministic_plan_id(&source_fingerprint, &spec_fingerprint, &plugin_fingerprint);
         let plan = CompilerPlan {
             schema_version: SCHEMA_VERSION,
             plan_id,
@@ -2100,6 +2146,7 @@ impl UniversalApplication {
             },
             diagnostics,
             cache_status: "miss".to_string(),
+            dependency_mappings,
         };
         let cache_root = std::env::temp_dir()
             .join(".universal-cache")
@@ -3958,6 +4005,104 @@ mod tests {
             Err(ApplicationError::Unsupported(_))
         ));
         assert!(!duplicate_interface_output.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct PlanFixtureResolver;
+
+    impl ExternalDependencyResolver for PlanFixtureResolver {
+        fn id(&self) -> &str {
+            "fixture-resolver"
+        }
+
+        fn version(&self) -> &str {
+            "0.1.0"
+        }
+
+        fn resolve(
+            &self,
+            request: &DependencyResolutionRequest,
+        ) -> Result<serde_json::Value, String> {
+            let mappings = request
+                .dependencies
+                .iter()
+                .map(|dependency| {
+                    serde_json::json!({
+                        "source_ecosystem": request.source_ecosystem,
+                        "source": dependency.name,
+                        "target_ecosystem": request.target_ecosystem,
+                        "target": format!("fixture-{}", request.target_ecosystem),
+                        "status": "compatible",
+                        "rationale": "fixture mapping"
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(serde_json::json!({
+                "protocol_version": 1,
+                "plugin": {"id": "fixture-resolver", "version": "0.1.0"},
+                "mappings": mappings
+            }))
+        }
+    }
+
+    #[test]
+    fn dependency_resolver_participates_in_plan_identity_and_diagnostics() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface User { id: string; }",
+        )
+        .unwrap();
+        fs::write(
+            source.join("package.json"),
+            r#"{"dependencies":{"express":"^4.18.0"}}"#,
+        )
+        .unwrap();
+        let spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "resolver-plan".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "python".to_string(),
+                    framework: Some("pydantic".to_string()),
+                    platform: Some("server".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let app = UniversalApplication;
+        let without = app.create_plan(&source, &spec).unwrap();
+        let with = app
+            .create_plan_with_dependency_resolver(&source, &spec, &PlanFixtureResolver)
+            .unwrap();
+        assert_ne!(without.data.plan_id, with.data.plan_id);
+        let express = with
+            .data
+            .dependency_mappings
+            .iter()
+            .find(|mapping| mapping.source == "express")
+            .unwrap();
+        assert_eq!(express.target.as_deref(), Some("fixture-pip"));
+        assert_eq!(express.provenance, "fixture-resolver@0.1.0");
+        assert!(with
+            .data
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "dependency-mapping-conflict"));
+
+        let repeated = app
+            .create_plan_with_dependency_resolver(&source, &spec, &PlanFixtureResolver)
+            .unwrap();
+        assert_eq!(with.data.plan_id, repeated.data.plan_id);
+        assert_eq!(
+            with.data.dependency_mappings,
+            repeated.data.dependency_mappings
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

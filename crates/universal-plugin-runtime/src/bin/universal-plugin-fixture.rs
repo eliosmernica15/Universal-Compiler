@@ -71,6 +71,71 @@ fn main() {
                     "capabilities": ["frontend.parse"]
                 }))
             }
+            "dependency.resolve" => {
+                let source_ecosystem = request["params"]["source_ecosystem"]
+                    .as_str()
+                    .unwrap_or("npm")
+                    .to_string();
+                let target_ecosystem = request["params"]["target_ecosystem"]
+                    .as_str()
+                    .unwrap_or("pip")
+                    .to_string();
+                let dependencies = request["params"]["dependencies"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut mappings = Vec::new();
+                for dependency in dependencies {
+                    let name = dependency["name"].as_str().unwrap_or("").to_string();
+                    let base = serde_json::json!({
+                        "source_ecosystem": source_ecosystem,
+                        "source": name,
+                        "target_ecosystem": target_ecosystem,
+                    });
+                    match name.as_str() {
+                        "malformed-package" => {
+                            mappings.push(serde_json::json!({
+                                "source_ecosystem": source_ecosystem,
+                                "source": name,
+                                "target_ecosystem": target_ecosystem,
+                                "status": "not-a-status"
+                            }));
+                        }
+                        "conflicting-package" => {
+                            for target in ["fixture-conflict-a", "fixture-conflict-b"] {
+                                let mut mapping = base.clone();
+                                mapping["target"] = serde_json::json!(target);
+                                mapping["status"] = serde_json::json!("compatible");
+                                mappings.push(mapping);
+                            }
+                        }
+                        "express" => {
+                            let mut mapping = base.clone();
+                            mapping["source_version"] = serde_json::json!("^4.18.0");
+                            mapping["target"] =
+                                serde_json::json!(format!("fixture-express-{target_ecosystem}"));
+                            mapping["target_version"] = serde_json::json!("1.0");
+                            mapping["status"] = serde_json::json!("compatible");
+                            mapping["rationale"] =
+                                serde_json::json!("Fixture resolver maps express explicitly.");
+                            mappings.push(mapping);
+                        }
+                        _ => {
+                            let mut mapping = base.clone();
+                            mapping["status"] = serde_json::json!("unavailable");
+                            mapping["rationale"] = serde_json::json!(
+                                "The fixture resolver has no mapping for this dependency."
+                            );
+                            mappings.push(mapping);
+                        }
+                    }
+                }
+                Ok(serde_json::json!({
+                    "protocol_version": 1,
+                    "plugin": {"id": "fixture-plugin", "version": "0.1.0"},
+                    "mappings": mappings
+                }))
+            }
             "backend.generate" => Ok(serde_json::json!({
                 "files": [{
                     "relative_path": "backend/fixture.txt",

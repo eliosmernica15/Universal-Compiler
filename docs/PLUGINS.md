@@ -28,6 +28,18 @@ universal plugins conformance <plugin-id>
 
 Replacing an installed plugin and removing one require the same explicit destructive flags and typed confirmations as other destructive operations. An installed backend plugin participates in conversion when a spec target uses `framework = "plugin:<plugin-id>"`: the host sends the validated semantic IR over the protocol and accepts only generated files whose relative paths pass the same output contract as built-in backends. The MCP server exposes plugin listing and metadata only; it has no install, remove, or conformance execution tool. The universal-plugin-conformance crate remains the fixture runner for in-process plugin authors.
 
+### Runtime protocol methods
+
+| Method | Direction | Result |
+|---|---|---|
+| `manifest` | host → plugin | Plugin schema/identity record. |
+| `frontend.parse` | host → plugin | Semantic IR plus diagnostics and feature claims for bounded project sources. |
+| `backend.generate` | host → plugin | Generated files for validated semantic IR. |
+| `dependency.resolve` | host → plugin | Mapping proposals for bounded source dependency metadata. |
+| `conformance.run` | host → plugin | Declared conformance cases. |
+
+`dependency.resolve` requests carry `protocol_version = 1`, the source and target package ecosystems, and at most 512 sorted dependency records. A response must declare the same protocol version, a plugin identity, and at most 512 mappings. The host rejects unknown fields, unknown source dependencies, duplicate mappings, mismatched ecosystems, unsupported statuses, missing targets for `exact`/`compatible`/`partial`, unsafe package identities, invalid version syntax and over-long rationales. Accepted mappings are deterministic, carry host-assigned provenance (`<plugin>@<version>`), and are merged over the built-in table with a `dependency-mapping-conflict` warning when they disagree. Resolver dispatch participates in `universal plan` and in module conversion; accepted mappings appear in the conversion result, manifest, provenance, diagnostics and Markdown report. DTO conversion does not publish a dependency plan.
+
 Use `universal plugins` to inspect the built-in records and [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md)
 to see which operations are actually implemented.
 

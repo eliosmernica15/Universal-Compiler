@@ -141,6 +141,59 @@ that remain unavailable.
 The choice and boundaries of the two DTO slices are recorded in
 [`0004-bounded-typescript-dto-slices.md`](../architecture/decisions/0004-bounded-typescript-dto-slices.md).
 
+## Master completion plan execution (2026-12-18)
+
+Starting state: `d0ff9ac` (documentation handoff commit on top of the verified code checkpoint
+`465e1ab`), clean tree, `implementation/productionization` 34 commits ahead of and 0 behind
+`origin/main`. Windows toolchain Rust 1.99.1. Baseline reproduced before changes: fmt/check
+clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clean.
+
+### Phase 0 - repository reconciliation: COMPLETE
+
+- Fetched origin and recorded branch, HEAD, origin HEAD and the decorated log.
+- Confirmed the working tree was clean and no user work was overwritten.
+- Corrected this file's current checkpoint: the master handoff was written at `465e1ab`; HEAD
+  advanced to `d0ff9ac` only by that handoff documentation commit.
+- Reproduced the 139-test baseline.
+
+### Phase 1 - dependency-resolver plugin dispatch: IMPLEMENTED, TESTED
+
+- `universal-core::DependencyMapping` is now a typed, serialized contract with source/target
+  versions, status, resolution, note and provenance; `CompilerPlan` carries
+  `dependency_mappings` as an additive plan field.
+- `universal-application::dependency_resolver` defines `ExternalDependencyResolver`, the
+  versioned `dependency.resolve` request (`protocol_version = 1`, bounded sorted dependency
+  metadata), and strict host validation of responses: protocol version, plugin identity,
+  ecosystems, source references, duplicates, status vocabulary, target presence, package
+  identity charset/length, version-constraint charset/length, bounded mapping count and
+  rationale. Provenance is assigned by the host, not trusted from the plugin.
+- Accepted mappings merge over the built-in table deterministically; disagreement with a
+  concrete built-in target produces a `dependency-mapping-conflict` warning. Unavailable
+  mappings produce `dependency-unavailable` warnings.
+- Pipeline: `create_plan_with_dependency_resolver` includes mappings and diagnostics in the
+  plan and resolver identity in the deterministic plan ID. Module conversion
+  (`ModulePluginSet`) runs resolution before staging and writes mappings to the result,
+  `universal.manifest.json`, `provenance.json`, `diagnostics.json` and `universal-report.md`;
+  resolver identity and mappings participate in the config fingerprint.
+- CLI: `--dependency-plugin <id>` on `plan` and `convert`, plus an optional resolver prompt in
+  the interactive wizard for module targets. DTO conversion rejects the flag explicitly
+  because it publishes no dependency plan.
+- Fixture: `universal-plugin-fixture` implements `dependency.resolve`, including valid,
+  unavailable, duplicate/conflicting and malformed responses.
+- Tests added: host-validation/merge tests (including oversized responses), two
+  module-conversion tests (mapping publication; malformed response publishes nothing), one
+  plan test (identity, mappings, conflict diagnostics, determinism), and CLI end-to-end
+  assertions for `plan` and `convert` (accepted mappings in JSON/report; malformed response
+  exits 3 without output).
+- Verification: full workspace suite green locally (150 tests, 31 suites), fmt, check,
+  Clippy, `cargo deny check` and `cargo audit` clean.
+
+Remaining master-plan phases (2-14) are NOT STARTED: validator plugin dispatch and publication
+gating, plugin developer specification, independent MCP Python acceptance, checked-in
+fixtures A-F, semantic preservation audit, IR completion, fuzzing/benchmarks, CLI audit,
+security/transaction audit, cross-platform CI, release engineering, PR/main merge (requires
+explicit owner authorization) and post-merge verification.
+
 ## Major risks
 
 - Oxc is not integrated because its inspected dependency graph includes Unicode-3.0 terms outside the approved allowlist.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Dispatched installed dependency-mapper plugins from `universal plan` and module
+  conversion (`--dependency-plugin`, interactive wizard), with host validation of
+  protocol version, ecosystems, references, duplicates, statuses, package identities,
+  version syntax and bounds; accepted mappings are deterministic and appear in plan
+  results, conversion results, manifests, provenance, diagnostics and reports.
 - Added project analysis, strict versioned TOML specs, deterministic React/TypeScript and
   Python/FastAPI scaffolds, plus bounded TypeScript-interface-to-Pydantic and Rust DTO conversions.
 - Added an experimental compile-time plugin API with backend contracts, manifest validation,

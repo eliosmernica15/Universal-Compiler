@@ -50,6 +50,9 @@ fn write_bundle(root: &Path, fixture: &Path, id: &str, kind: &str) -> PathBuf {
     });
     if kind == "language_frontend" {
         manifest["source"] = serde_json::json!("fixture-source");
+    } else if kind == "dependency_mapper" {
+        manifest["source"] = serde_json::json!("npm");
+        manifest["target"] = serde_json::json!("pip");
     } else {
         manifest["target"] = serde_json::json!("fixture-target");
     }
@@ -222,6 +225,139 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
     );
     let generated = std::fs::read_to_string(frontend_output.join("backend/input.rs")).unwrap();
     assert!(generated.contains("pub struct FixtureModel"), "{generated}");
+
+    let resolver_bundle = write_bundle(&root, &fixture, "fixture-resolver", "dependency_mapper");
+    let installed_resolver = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "install",
+            resolver_bundle.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        installed_resolver.status.success(),
+        "resolver install failed: {}",
+        String::from_utf8_lossy(&installed_resolver.stderr)
+    );
+    let resolver_source = root.join("resolver-source");
+    std::fs::create_dir(&resolver_source).unwrap();
+    std::fs::write(
+        resolver_source.join("models.ts"),
+        "export interface Resolved { id: string; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        resolver_source.join("package.json"),
+        r#"{"dependencies":{"express":"^4.18.0","unknown-package":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let resolver_spec = root.join("resolver.toml");
+    std::fs::write(
+        &resolver_spec,
+        "schema_version = 1\n\n[project]\nname = \"resolver-conversion\"\nmode = \"convert\"\n\n[targets.backend]\nlanguage = \"python\"\nframework = \"dataclasses\"\nplatform = \"server\"\n\n[output]\nstrategy = \"new-directory\"\n",
+    )
+    .unwrap();
+    let planned = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plan",
+            resolver_source.to_str().unwrap(),
+            "--spec",
+            resolver_spec.to_str().unwrap(),
+            "--output",
+            root.join("planned-output").to_str().unwrap(),
+            "--dependency-plugin",
+            "fixture-resolver",
+            "--json",
+        ],
+    );
+    assert!(
+        planned.status.success(),
+        "resolver plan failed: {}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
+    let planned: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
+    let planned_express = planned["plan"]["dependency_mappings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mapping| mapping["source"] == "express")
+        .unwrap();
+    assert_eq!(planned_express["target"], "fixture-express-pip");
+    assert!(planned["plan"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|diagnostic| diagnostic["code"] == "dependency-mapping-conflict"));
+
+    let resolver_output = root.join("resolver-output");
+    let resolved = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "convert",
+            resolver_source.to_str().unwrap(),
+            "--spec",
+            resolver_spec.to_str().unwrap(),
+            "--output",
+            resolver_output.to_str().unwrap(),
+            "--dependency-plugin",
+            "fixture-resolver",
+            "--json",
+        ],
+    );
+    assert!(
+        resolved.status.success(),
+        "resolver conversion failed: {}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    let resolved: serde_json::Value = serde_json::from_slice(&resolved.stdout).unwrap();
+    assert_eq!(
+        resolved["data"]["dependency_resolver"],
+        "fixture-resolver@0.1.0"
+    );
+    let mappings = resolved["data"]["dependency_mappings"].as_array().unwrap();
+    let express = mappings
+        .iter()
+        .find(|mapping| mapping["source"] == "express")
+        .unwrap();
+    assert_eq!(express["target"], "fixture-express-pip");
+    assert_eq!(express["status"], "compatible");
+    let report = std::fs::read_to_string(resolver_output.join("universal-report.md")).unwrap();
+    assert!(report.contains("## Dependency mapping"), "{report}");
+    assert!(report.contains("fixture-express-pip"), "{report}");
+
+    std::fs::write(
+        resolver_source.join("package.json"),
+        r#"{"dependencies":{"malformed-package":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let rejected_output = root.join("resolver-rejected");
+    let rejected = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "convert",
+            resolver_source.to_str().unwrap(),
+            "--spec",
+            resolver_spec.to_str().unwrap(),
+            "--output",
+            rejected_output.to_str().unwrap(),
+            "--dependency-plugin",
+            "fixture-resolver",
+            "--json",
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(3));
+    assert!(!rejected_output.exists());
 
     let duplicate = run(
         &root,

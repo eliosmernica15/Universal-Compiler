@@ -4,17 +4,37 @@
 //! substituted: unmapped dependencies are reported as `manual`, and packages
 //! with no faithful equivalent are reported as `unsupported` with a reason.
 
-use serde::Serialize;
+pub use universal_core::DependencyMapping;
+use universal_core::{Diagnostic, Severity};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DependencyMapping {
-    pub source_ecosystem: String,
-    pub source: String,
-    pub target_ecosystem: String,
-    pub target: Option<String>,
-    /// One of direct, adapter, manual, or unsupported.
-    pub resolution: String,
-    pub note: String,
+pub const BUILTIN_MAPPING_PROVENANCE: &str = "builtin";
+
+fn builtin_mapping(
+    source_ecosystem: &str,
+    source: &str,
+    target_ecosystem: &str,
+    target: Option<&str>,
+    resolution: &str,
+    note: &str,
+) -> DependencyMapping {
+    let status = match resolution {
+        "direct" => "exact",
+        "adapter" => "compatible",
+        "manual" => "partial",
+        _ => "unavailable",
+    };
+    DependencyMapping {
+        source_ecosystem: source_ecosystem.to_string(),
+        source: source.to_string(),
+        source_version: None,
+        target_ecosystem: target_ecosystem.to_string(),
+        target: target.map(str::to_string),
+        target_version: None,
+        resolution: resolution.to_string(),
+        status: status.to_string(),
+        note: note.to_string(),
+        provenance: BUILTIN_MAPPING_PROVENANCE.to_string(),
+    }
 }
 
 struct MappingRow {
@@ -164,41 +184,107 @@ pub fn map_dependencies(
         .iter()
         .map(|dependency| {
             if source_ecosystem == target_ecosystem {
-                return DependencyMapping {
-                    source_ecosystem: source_ecosystem.to_string(),
-                    source: dependency.clone(),
-                    target_ecosystem: target_ecosystem.to_string(),
-                    target: Some(dependency.clone()),
-                    resolution: "direct".to_string(),
-                    note: "Same ecosystem; the dependency is kept as-is.".to_string(),
-                };
+                return builtin_mapping(
+                    source_ecosystem,
+                    dependency,
+                    target_ecosystem,
+                    Some(dependency),
+                    "direct",
+                    "Same ecosystem; the dependency is kept as-is.",
+                );
             }
             match MAPPINGS.iter().find(|row| {
                 row.source_ecosystem == source_ecosystem
                     && row.source == dependency
                     && row.target_ecosystem == target_ecosystem
             }) {
-                Some(row) => DependencyMapping {
-                    source_ecosystem: source_ecosystem.to_string(),
-                    source: dependency.clone(),
-                    target_ecosystem: target_ecosystem.to_string(),
-                    target: row.target.map(str::to_string),
-                    resolution: row.resolution.to_string(),
-                    note: row.note.to_string(),
-                },
-                None => DependencyMapping {
-                    source_ecosystem: source_ecosystem.to_string(),
-                    source: dependency.clone(),
-                    target_ecosystem: target_ecosystem.to_string(),
-                    target: None,
-                    resolution: "manual".to_string(),
-                    note: "No documented mapping; review this dependency manually.".to_string(),
-                },
+                Some(row) => builtin_mapping(
+                    source_ecosystem,
+                    dependency,
+                    target_ecosystem,
+                    row.target,
+                    row.resolution,
+                    row.note,
+                ),
+                None => builtin_mapping(
+                    source_ecosystem,
+                    dependency,
+                    target_ecosystem,
+                    None,
+                    "manual",
+                    "No documented mapping; review this dependency manually.",
+                ),
             }
         })
         .collect::<Vec<_>>();
-    mappings.sort_by(|left, right| left.source.cmp(&right.source));
+    sort_dependency_mappings(&mut mappings);
     mappings
+}
+
+pub fn sort_dependency_mappings(mappings: &mut [DependencyMapping]) {
+    mappings.sort_by(|left, right| {
+        (
+            &left.target_ecosystem,
+            &left.source_ecosystem,
+            &left.source,
+            &left.target,
+        )
+            .cmp(&(
+                &right.target_ecosystem,
+                &right.source_ecosystem,
+                &right.source,
+                &right.target,
+            ))
+    });
+}
+
+/// Merge accepted plugin mappings over the built-in table.
+///
+/// A plugin row replaces the built-in row for the same
+/// (source ecosystem, source, target ecosystem) key. A disagreement with a
+/// concrete built-in target is surfaced as a warning instead of being applied
+/// silently; the plugin row wins deterministically because it is an explicit
+/// proposal from an installed, validated plugin.
+pub fn merge_dependency_mappings(
+    base: &mut Vec<DependencyMapping>,
+    plugin_mappings: Vec<DependencyMapping>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for mapping in plugin_mappings {
+        let key_matches = |candidate: &DependencyMapping| {
+            candidate.source_ecosystem == mapping.source_ecosystem
+                && candidate.source == mapping.source
+                && candidate.target_ecosystem == mapping.target_ecosystem
+        };
+        if let Some(existing) = base.iter_mut().find(|candidate| key_matches(candidate)) {
+            if existing.target.is_some()
+                && mapping.target.is_some()
+                && existing.target != mapping.target
+            {
+                diagnostics.push(Diagnostic {
+                    code: "dependency-mapping-conflict".to_string(),
+                    severity: Severity::Warning,
+                    stage: "dependency-resolution".to_string(),
+                    message: format!(
+                        "Dependency `{}` maps to `{}` in the built-in table but `{}` according to `{}`; the validated plugin proposal is used.",
+                        mapping.source,
+                        existing.target.as_deref().unwrap_or("-"),
+                        mapping.target.as_deref().unwrap_or("-"),
+                        mapping.provenance
+                    ),
+                    remediation: Some(
+                        "Review the plugin mapping before integrating the generated project."
+                            .to_string(),
+                    ),
+                });
+            }
+            *existing = mapping;
+        } else {
+            base.push(mapping);
+        }
+    }
+    sort_dependency_mappings(base);
+    diagnostics
 }
 
 #[cfg(test)]

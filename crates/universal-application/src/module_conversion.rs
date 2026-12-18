@@ -12,15 +12,17 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use universal_core::{
-    ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind, Envelope,
-    Expression, ExpressionKind, LiteralValue, PrimitiveType, SemanticIr, Statement, StatementKind,
-    TargetSpec, TypeDefinition, TypeRef, TypeRefKind, SCHEMA_VERSION,
+    ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind,
+    DependencyMapping, Envelope, Expression, ExpressionKind, LiteralValue, PrimitiveType,
+    SemanticIr, Statement, StatementKind, TargetSpec, TypeDefinition, TypeRef, TypeRefKind,
+    SCHEMA_VERSION,
 };
 use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
 use universal_project::extract_typescript_semantic_ir;
 
 use crate::{
-    unique_operation_nonce, write_file, ApplicationError, StagingDirectory, UniversalApplication,
+    resolve_project_dependencies, target_ecosystems, unique_operation_nonce, write_file,
+    ApplicationError, ExternalDependencyResolver, StagingDirectory, UniversalApplication,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,10 +51,19 @@ pub trait ExternalFrontend {
     fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<SemanticIr, String>;
 }
 
+/// Optional process-isolated plugins for one module conversion.
+#[derive(Clone, Copy, Default)]
+pub struct ModulePluginSet<'a> {
+    pub frontend: Option<&'a dyn ExternalFrontend>,
+    pub backend: Option<&'a dyn ExternalBackend>,
+    pub dependency_resolver: Option<&'a dyn ExternalDependencyResolver>,
+}
+
 struct ConversionHooks<'a, C, P> {
     is_cancelled: &'a C,
     before_publish: &'a P,
     external_frontend: Option<&'a dyn ExternalFrontend>,
+    external_resolver: Option<&'a dyn ExternalDependencyResolver>,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
@@ -2425,6 +2436,8 @@ pub struct ModuleConversionResult {
     pub ir_cache_status: String,
     pub build_status: String,
     pub test_status: String,
+    pub dependency_resolver: Option<String>,
+    pub dependency_mappings: Vec<DependencyMapping>,
 }
 
 impl Serialize for ModuleConversionResult {
@@ -2433,7 +2446,7 @@ impl Serialize for ModuleConversionResult {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ModuleConversionResult", 11)?;
+        let mut state = serializer.serialize_struct("ModuleConversionResult", 13)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("destination", &self.destination)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -2445,6 +2458,8 @@ impl Serialize for ModuleConversionResult {
         state.serialize_field("ir_cache_status", &self.ir_cache_status)?;
         state.serialize_field("build_status", &self.build_status)?;
         state.serialize_field("test_status", &self.test_status)?;
+        state.serialize_field("dependency_resolver", &self.dependency_resolver)?;
+        state.serialize_field("dependency_mappings", &self.dependency_mappings)?;
         state.end()
     }
 }
@@ -2503,6 +2518,7 @@ impl UniversalApplication {
                 is_cancelled: &is_cancelled,
                 before_publish: &before_publish,
                 external_frontend: None,
+                external_resolver: None,
             },
             None,
         )
@@ -2524,6 +2540,7 @@ impl UniversalApplication {
                 is_cancelled: &|| false,
                 before_publish: &|| {},
                 external_frontend: None,
+                external_resolver: None,
             },
             Some(backend),
         )
@@ -2545,8 +2562,33 @@ impl UniversalApplication {
                 is_cancelled: &|| false,
                 before_publish: &|| {},
                 external_frontend: Some(frontend),
+                external_resolver: None,
             },
             None,
+        )
+    }
+
+    /// Convert with any combination of process-isolated frontend and
+    /// dependency-resolver plugins. Every plugin result is host-validated.
+    pub fn convert_typescript_module_for_spec_with_plugins(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        plugins: ModulePluginSet<'_>,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            spec,
+            destination,
+            None,
+            ConversionHooks {
+                is_cancelled: &|| false,
+                before_publish: &|| {},
+                external_frontend: plugins.frontend,
+                external_resolver: plugins.dependency_resolver,
+            },
+            plugins.backend,
         )
     }
 
@@ -2572,6 +2614,7 @@ impl UniversalApplication {
                 is_cancelled: &is_cancelled,
                 before_publish: &before_publish,
                 external_frontend: None,
+                external_resolver: None,
             },
             None,
         )
@@ -2592,6 +2635,7 @@ impl UniversalApplication {
     {
         let (is_cancelled, before_publish) = (hooks.is_cancelled, hooks.before_publish);
         let external_frontend = hooks.external_frontend;
+        let external_resolver = hooks.external_resolver;
         self.validate_module_spec(spec)?;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
@@ -2657,6 +2701,28 @@ impl UniversalApplication {
             .iter()
             .map(|module| module.declarations.len())
             .sum();
+
+        // Dependency resolution runs before staging is created, so a malformed
+        // or failed plugin response can never leave partial output behind.
+        let dependency_resolution = match external_resolver {
+            Some(resolver) => {
+                let analysis = self.analyze(source)?.data;
+                let ecosystems = target_ecosystems(spec);
+                Some(resolve_project_dependencies(
+                    resolver,
+                    &analysis,
+                    &ecosystems,
+                )?)
+            }
+            None => None,
+        };
+        let dependency_resolver_identity = dependency_resolution
+            .as_ref()
+            .and_then(|resolution| resolution.resolver.clone());
+        let dependency_mappings = dependency_resolution
+            .as_ref()
+            .map(|resolution| resolution.mappings.clone())
+            .unwrap_or_default();
 
         let parent = destination
             .parent()
@@ -2775,7 +2841,9 @@ impl UniversalApplication {
                 "schema_version": SCHEMA_VERSION,
                 "project_name": spec.project_name,
                 "source": "typescript-semantic-ir",
-                "targets": &report_targets
+                "targets": &report_targets,
+                "dependency_resolver": &dependency_resolver_identity,
+                "dependency_mappings": &dependency_mappings
             }))
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
         ));
@@ -2808,6 +2876,8 @@ impl UniversalApplication {
             "operation": operation_id,
             "target": target_ids.join(","),
             "targets": &report_targets,
+            "dependency_resolver": &dependency_resolver_identity,
+            "dependency_mappings": &dependency_mappings,
             "source_fingerprint": source_fingerprint,
             "config_fingerprint": config_fingerprint,
             "declaration_count": declaration_count,
@@ -2821,16 +2891,25 @@ impl UniversalApplication {
             &serde_json::to_string_pretty(&manifest)
                 .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
         )?;
+        let mut output_diagnostics = vec![serde_json::json!({
+            "code":"partial-module-conversion",
+            "severity":"warning",
+            "stage":"lowering",
+            "message":"Only declarations representable in the selected target were converted.",
+            "remediation":"Review the frontend support boundary before integration."
+        })];
+        if let Some(resolution) = &dependency_resolution {
+            for diagnostic in &resolution.diagnostics {
+                output_diagnostics.push(
+                    serde_json::to_value(diagnostic)
+                        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+                );
+            }
+        }
         write_file(
             &staging_guard.path().join("diagnostics.json"),
-            &serde_json::to_string_pretty(&serde_json::json!([{
-                "code":"partial-module-conversion",
-                "severity":"warning",
-                "stage":"lowering",
-                "message":"Only declarations representable in the selected target were converted.",
-                "remediation":"Review the frontend support boundary before integration."
-            }]))
-            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+            &serde_json::to_string_pretty(&output_diagnostics)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
         )?;
         write_file(
             &staging_guard.path().join("provenance.json"),
@@ -2839,6 +2918,8 @@ impl UniversalApplication {
                 "operation": operation_id,
                 "source": "typescript-semantic-ir",
                 "targets": &report_targets,
+                "dependency_resolver": &dependency_resolver_identity,
+                "dependency_mappings": &dependency_mappings,
                 "source_fingerprint": source_fingerprint,
                 "config_fingerprint": config_fingerprint,
                 "ir_version": ir.metadata.ir_version,
@@ -2846,10 +2927,33 @@ impl UniversalApplication {
             }))
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
         )?;
+        let dependency_lines = if dependency_mappings.is_empty() {
+            "- (no dependency mappings)".to_string()
+        } else {
+            dependency_mappings
+                .iter()
+                .map(|mapping| {
+                    format!(
+                        "- `{}` ({} -> {}): {} [{}] {}",
+                        mapping.source,
+                        mapping.source_ecosystem,
+                        mapping.target_ecosystem,
+                        mapping.target.as_deref().unwrap_or("-"),
+                        mapping.status,
+                        mapping.note
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let dependency_section = format!(
+            "\n## Dependency mapping\n\n- Resolver: {}\n{dependency_lines}\n",
+            dependency_resolver_identity.as_deref().unwrap_or("builtin")
+        );
         write_file(
             &staging_guard.path().join("universal-report.md"),
             &format!(
-                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
+                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n{dependency_section}\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
                 target_ids.join(", ")
             ),
         )?;
@@ -2876,6 +2980,8 @@ impl UniversalApplication {
             ir_cache_status: ir_cache_status.to_string(),
             build_status: "not-run".to_string(),
             test_status: "not-run".to_string(),
+            dependency_resolver: dependency_resolver_identity,
+            dependency_mappings,
         };
         Ok(Envelope {
             ok: true,
@@ -3601,6 +3707,161 @@ export function classify(value: number): string {
             "generated Rust failed: {}",
             String::from_utf8_lossy(&run.stderr)
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct FixtureDependencyResolver {
+        invalid_status: bool,
+    }
+
+    impl crate::ExternalDependencyResolver for FixtureDependencyResolver {
+        fn id(&self) -> &str {
+            "fixture-resolver"
+        }
+
+        fn version(&self) -> &str {
+            "0.1.0"
+        }
+
+        fn resolve(
+            &self,
+            request: &crate::DependencyResolutionRequest,
+        ) -> Result<serde_json::Value, String> {
+            let mappings = request
+                .dependencies
+                .iter()
+                .map(|dependency| {
+                    if self.invalid_status {
+                        return serde_json::json!({
+                            "source_ecosystem": request.source_ecosystem,
+                            "source": dependency.name,
+                            "target_ecosystem": request.target_ecosystem,
+                            "status": "bogus"
+                        });
+                    }
+                    if dependency.name == "express" {
+                        serde_json::json!({
+                            "source_ecosystem": request.source_ecosystem,
+                            "source": dependency.name,
+                            "target_ecosystem": request.target_ecosystem,
+                            "target": format!("fixture-express-{}", request.target_ecosystem),
+                            "status": "compatible",
+                            "rationale": "fixture mapping"
+                        })
+                    } else {
+                        serde_json::json!({
+                            "source_ecosystem": request.source_ecosystem,
+                            "source": dependency.name,
+                            "target_ecosystem": request.target_ecosystem,
+                            "status": "unavailable",
+                            "rationale": "no fixture mapping"
+                        })
+                    }
+                })
+                .collect::<Vec<_>>();
+            Ok(serde_json::json!({
+                "protocol_version": 1,
+                "plugin": {"id": "fixture-resolver", "version": "0.1.0"},
+                "mappings": mappings
+            }))
+        }
+    }
+
+    fn write_resolver_source(root: &std::path::Path) -> std::path::PathBuf {
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Model { id: string; }\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("package.json"),
+            r#"{"dependencies":{"express":"^4.18.0","unknown-package":"1.0.0"}}"#,
+        )
+        .unwrap();
+        source
+    }
+
+    #[test]
+    fn dependency_resolver_mappings_reach_result_manifest_and_report() {
+        let root = temp_dir();
+        let source = write_resolver_source(&root);
+        let output = root.join("generated");
+        let resolver = FixtureDependencyResolver {
+            invalid_status: false,
+        };
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec_with_plugins(
+                &source,
+                &spec(),
+                &output,
+                ModulePluginSet {
+                    frontend: None,
+                    backend: None,
+                    dependency_resolver: Some(&resolver),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            result.data.dependency_resolver.as_deref(),
+            Some("fixture-resolver@0.1.0")
+        );
+        let express = result
+            .data
+            .dependency_mappings
+            .iter()
+            .find(|mapping| mapping.source == "express")
+            .unwrap();
+        assert!(
+            express
+                .target
+                .as_deref()
+                .unwrap()
+                .starts_with("fixture-express-"),
+            "{express:?}"
+        );
+        assert_eq!(express.provenance, "fixture-resolver@0.1.0");
+
+        let manifest = fs::read_to_string(output.join("universal.manifest.json")).unwrap();
+        assert!(manifest.contains("fixture-express-pip"), "{manifest}");
+        assert!(manifest.contains("fixture-express-cargo"), "{manifest}");
+        let report = fs::read_to_string(output.join("universal-report.md")).unwrap();
+        assert!(report.contains("## Dependency mapping"), "{report}");
+        assert!(report.contains("fixture-express-pip"), "{report}");
+        let diagnostics = fs::read_to_string(output.join("diagnostics.json")).unwrap();
+        assert!(
+            diagnostics.contains("dependency-unavailable"),
+            "{diagnostics}"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejected_dependency_resolver_response_publishes_nothing() {
+        let root = temp_dir();
+        let source = write_resolver_source(&root);
+        let output = root.join("generated");
+        let resolver = FixtureDependencyResolver {
+            invalid_status: true,
+        };
+        let error = UniversalApplication
+            .convert_typescript_module_for_spec_with_plugins(
+                &source,
+                &spec(),
+                &output,
+                ModulePluginSet {
+                    frontend: None,
+                    backend: None,
+                    dependency_resolver: Some(&resolver),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
+        assert!(!output.exists());
 
         fs::remove_dir_all(root).unwrap();
     }
