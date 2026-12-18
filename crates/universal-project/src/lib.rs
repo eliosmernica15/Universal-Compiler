@@ -15,6 +15,45 @@ use walkdir::WalkDir;
 mod typescript_semantic;
 pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
 
+mod python_semantic;
+pub use python_semantic::{extract_python_semantic_ir, read_python_sources};
+
+/// Source language detected from the files present in a project directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceLanguage {
+    TypeScript,
+    Python,
+}
+
+impl SourceLanguage {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::TypeScript => "typescript",
+            Self::Python => "python",
+        }
+    }
+}
+
+/// Detected source language plus the files read for it.
+pub type ProjectSources = (SourceLanguage, Vec<(String, Vec<u8>)>);
+
+/// Read the convertible sources of a project, requiring a single language.
+pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, ProjectError> {
+    let typescript = read_typescript_sources(path)?;
+    let python = read_python_sources(path)?;
+    match (typescript.is_empty(), python.is_empty()) {
+        (false, true) => Ok((SourceLanguage::TypeScript, typescript)),
+        (true, false) => Ok((SourceLanguage::Python, python)),
+        (false, false) => Err(ProjectError::Unsupported(
+            "a project containing both TypeScript and Python sources needs an explicit source language"
+                .to_string(),
+        )),
+        (true, true) => Err(ProjectError::Scan(
+            "no TypeScript or Python source files were found".to_string(),
+        )),
+    }
+}
+
 const MAX_DIRECTORY_ENTRIES: usize = 500_000;
 const MAX_PACKAGE_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SYNTAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;

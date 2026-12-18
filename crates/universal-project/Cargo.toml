@@ -14,3 +14,4 @@ sha2.workspace = true
 hex.workspace = true
 tree-sitter.workspace = true
 tree-sitter-typescript.workspace = true
+tree-sitter-python.workspace = true

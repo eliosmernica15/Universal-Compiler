@@ -63,6 +63,19 @@ Status by required area:
 - Testing: IN PROGRESS. 135 tests pass locally, including behavior-based Python execution, Rust compilation, MCP external-client flows, plugin subprocess flows, multi-file project conversion, recovery, and IR property tests. Fuzzing, dedicated benchmarks, and larger realistic application fixtures remain.
 - Documentation/delivery: IN PROGRESS. This checkpoint and the support matrix are updated; Windows checks pass locally; GitHub Actions remains blocked by account billing and no tagged release has run.
 
+## Phase 3 checkpoint (2026-12-18)
+
+Starting commit `c319b32`; 135 tests reproduced at the start (31 suites, all passing locally).
+
+- Semantic IR: IMPLEMENTED additions for map and set type references (`Map`/`Set`) with serialization, strict deserialization, validation and round-trip coverage; classes, async functions, exceptions, switch, collections, unions, generics, loops, assignment, unary/index expressions already present from the prior phase. Generic declaration parameters and constraints, first-class interface/trait declarations, and pattern matching beyond literal switch cases remain NOT STARTED.
+- TypeScript correctness: IMPLEMENTED refusals for array/collection truthiness conditions, switch fallthrough, and Rust field mutation through `&self`; member assignment now reaches the backends; dangling class inheritance order and dataclass inheritance gaps are blocked. Rust async functions are now refused because no runtime is generated. Verified by regression tests that assert no output is published on failure.
+- Python semantic frontend: IMPLEMENTED (`tree-sitter-python`, MIT, parsed in-process). Supports modules/packages, relative and resolvable absolute imports, typed functions, classes with annotated fields, `__init__` (pure `self.x = x` initialization folded into fields), instance methods, `@dataclass`, `Enum` classes with `auto()`, `if`/`elif`/`else`, `while`, `for ... in`, `break`, `continue`, `return`, `raise`, single `try/except/finally`, typed locals, annotated module constants, and expressions over primitives, strings, lists, string-keyed dicts, optionals, unions and named types. Dynamic constructs are rejected with file/line/column diagnostics.
+- Python → Rust conversion: IMPLEMENTED for the shared IR subset. A Python fixture class plus function converts to a Rust module; the Python source and the generated Rust are both executed with equivalent assertions. Inheritance, exceptions, async, untyped/dynamic code and unknown builtins are refused.
+- Plugin extension points: PARTIAL. Backend dispatch through `plugin:<id>` remains implemented; frontend, dependency-resolver and validator dispatch are NOT STARTED in this phase.
+- MCP: the existing task/progress/elicitation/authorization features are preserved; a dedicated Python workflow acceptance test was NOT added in this phase.
+- Fixtures, benchmarks, fuzzing: NOT STARTED beyond the existing tests and the IR property test.
+- Verification: `cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (139 tests, 31 suites), `cargo deny check`, and `cargo audit` pass locally on Windows. Remote CI remains BLOCKED by the GitHub account billing/runner limitation.
+
 This checkpoint does not mark the master plan complete. Continue milestone work while clearly
 distinguishing implemented partial conversion and protocol subsets from the broader capabilities
 that remain unavailable.

@@ -224,6 +224,15 @@ fn type_json(ty: &TypeRef) -> serde_json::Value {
             "base": type_json(base),
             "arguments": arguments.iter().map(type_json).collect::<Vec<_>>(),
         }),
+        TypeRefKind::Map { key, value } => serde_json::json!({
+            "kind": "map",
+            "key": type_json(key),
+            "value": type_json(value),
+        }),
+        TypeRefKind::Set(element) => serde_json::json!({
+            "kind": "set",
+            "element": type_json(element),
+        }),
     };
     serde_json::json!({
         "span": span_json(&ty.span),
@@ -614,6 +623,11 @@ pub enum TypeRefKind {
         base: Box<TypeRef>,
         arguments: Vec<TypeRef>,
     },
+    Map {
+        key: Box<TypeRef>,
+        value: Box<TypeRef>,
+    },
+    Set(Box<TypeRef>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,6 +1092,11 @@ impl<'a> Validator<'a> {
                     self.collect_type(argument);
                 }
             }
+            TypeRefKind::Map { key, value } => {
+                self.collect_type(key);
+                self.collect_type(value);
+            }
+            TypeRefKind::Set(element) => self.collect_type(element),
             TypeRefKind::Function { parameters, result } => {
                 for parameter in parameters {
                     self.collect_type(parameter);
@@ -1793,6 +1812,26 @@ fn ir_type_ref(value: &serde_json::Value, path: &str) -> Result<TypeRef, String>
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             }
+        }
+        "map" => {
+            ir_reject_unknown(kind_object, &["kind", "key", "value"], &kind_path)?;
+            TypeRefKind::Map {
+                key: Box::new(ir_type_ref(
+                    ir_required(kind_object, "key", &kind_path)?,
+                    &format!("{kind_path}.key"),
+                )?),
+                value: Box::new(ir_type_ref(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+            }
+        }
+        "set" => {
+            ir_reject_unknown(kind_object, &["kind", "element"], &kind_path)?;
+            TypeRefKind::Set(Box::new(ir_type_ref(
+                ir_required(kind_object, "element", &kind_path)?,
+                &format!("{kind_path}.element"),
+            )?))
         }
         other => return Err(format!("{kind_path}.kind has unsupported value `{other}`")),
     };

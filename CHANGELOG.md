@@ -83,3 +83,17 @@
   unattended new-output conversion; destructive approvals remain local-only.
 - Added IR deserialization property tests and fixed a staging-name collision race shared by
   concurrent conversions.
+
+## Phase 3
+
+- Added map and set type references to the semantic IR with strict round-trip coverage.
+- Added a real Python semantic frontend (in-process Tree-sitter parsing) covering modules,
+  imports, typed functions, classes, dataclasses, enums, control flow, collections and
+  optionals/unions, with precise rejection of dynamic constructs.
+- Added Python → Rust conversion through the shared IR, verified by compiling and running the
+  generated Rust alongside the source Python.
+- Added semantic refusals for array truthiness, switch fallthrough, Rust field mutation,
+  Rust async without a runtime, and ambiguous dataclass inheritance; member assignment now
+  reaches the backends.
+- Source-language detection now selects the TypeScript or Python frontend and rejects mixed
+  projects without an explicit choice.

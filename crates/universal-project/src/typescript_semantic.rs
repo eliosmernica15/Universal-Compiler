@@ -527,6 +527,39 @@ impl<'a> FunctionLowering<'a> {
         None
     }
 
+    /// Reject conditions whose truthiness differs between TypeScript and the
+    /// supported target languages. TypeScript treats empty arrays and objects
+    /// as truthy; Python treats them as falsy.
+    fn ensure_condition_supported(&self, node: tree_sitter::Node<'_>) -> Result<(), ProjectError> {
+        let mut node = node;
+        while node.kind() == "parenthesized_expression" {
+            let Some(child) = node.named_child(0) else {
+                break;
+            };
+            node = child;
+        }
+        if matches!(node.kind(), "array" | "object") {
+            return Err(location(
+                self.file,
+                node,
+                "array/object truthiness differs between TypeScript and the target languages",
+            ));
+        }
+        if node.kind() == "identifier" {
+            let name = text(self.file, node).trim();
+            if let Some((_, ty)) = self.resolve_value(name) {
+                if matches!(ty.kind, TypeRefKind::Array(_) | TypeRefKind::Generic { .. }) {
+                    return Err(location(
+                        self.file,
+                        node,
+                        "array/collection truthiness differs between TypeScript and the target languages",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn lower_expression(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -1033,6 +1066,7 @@ impl<'a> FunctionLowering<'a> {
                 let condition = node
                     .child_by_field_name("condition")
                     .ok_or_else(|| location(self.file, node, "if statement has no condition"))?;
+                self.ensure_condition_supported(condition)?;
                 let consequence = node
                     .child_by_field_name("consequence")
                     .ok_or_else(|| location(self.file, node, "if statement has no consequence"))?;
@@ -1066,6 +1100,7 @@ impl<'a> FunctionLowering<'a> {
                 let condition = node
                     .child_by_field_name("condition")
                     .ok_or_else(|| location(self.file, node, "while statement has no condition"))?;
+                self.ensure_condition_supported(condition)?;
                 let body = node
                     .child_by_field_name("body")
                     .ok_or_else(|| location(self.file, node, "while statement has no body"))?;
@@ -1177,13 +1212,6 @@ impl<'a> FunctionLowering<'a> {
                     let target = child
                         .child_by_field_name("left")
                         .ok_or_else(|| location(self.file, child, "assignment has no target"))?;
-                    if target.kind() != "identifier" {
-                        return Err(location(
-                            self.file,
-                            target,
-                            "only assignment to a named binding is supported",
-                        ));
-                    }
                     let value = child
                         .child_by_field_name("right")
                         .ok_or_else(|| location(self.file, child, "assignment has no value"))?;

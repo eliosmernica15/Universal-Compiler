@@ -21,7 +21,6 @@ use universal_plugin_api::{
 use universal_project::{
     analyze_project, extract_typescript_dtos, extract_typescript_dtos_from_sources,
     extract_typescript_semantic_ir, file_fingerprint, parse_typescript_syntax,
-    read_typescript_sources,
 };
 
 mod module_conversion;
@@ -748,6 +747,11 @@ fn collect_named_type_ids(ty: &TypeRef, ids: &mut BTreeSet<String>) {
                 collect_named_type_ids(argument, ids);
             }
         }
+        TypeRefKind::Map { key, value } => {
+            collect_named_type_ids(key, ids);
+            collect_named_type_ids(value, ids);
+        }
+        TypeRefKind::Set(element) => collect_named_type_ids(element, ids),
         TypeRefKind::Function { parameters, result } => {
             for parameter in parameters {
                 collect_named_type_ids(parameter, ids);
@@ -1959,11 +1963,18 @@ impl UniversalApplication {
 
         let (semantic_ir, semantic_ir_gap) = if spec.mode == "convert" {
             if module_conversion {
-                match read_typescript_sources(source) {
-                    Ok(sources) => match extract_typescript_semantic_ir(&sources) {
-                        Ok(ir) => (Some(ir), None),
-                        Err(error) => (None, Some(error.to_string())),
-                    },
+                match universal_project::read_module_sources(source) {
+                    Ok((language, sources)) => {
+                        let extracted = if language == universal_project::SourceLanguage::Python {
+                            universal_project::extract_python_semantic_ir(&sources)
+                        } else {
+                            extract_typescript_semantic_ir(&sources)
+                        };
+                        match extracted {
+                            Ok(ir) => (Some(ir), None),
+                            Err(error) => (None, Some(error.to_string())),
+                        }
+                    }
                     Err(error) => (None, Some(error.to_string())),
                 }
             } else {

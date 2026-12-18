@@ -17,7 +17,7 @@ use universal_core::{
     TargetSpec, TypeDefinition, TypeRef, TypeRefKind, SCHEMA_VERSION,
 };
 use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
-use universal_project::{extract_typescript_semantic_ir, read_typescript_sources};
+use universal_project::extract_typescript_semantic_ir;
 
 use crate::{
     unique_operation_nonce, write_file, ApplicationError, StagingDirectory, UniversalApplication,
@@ -59,11 +59,12 @@ static MODULE_IR_CACHE: OnceLock<Mutex<VecDeque<ModuleIrCacheEntry>>> = OnceLock
 
 fn extract_module_ir_cached(
     source_fingerprint: &str,
+    language: &str,
     sources: &[(String, Vec<u8>)],
 ) -> Result<(SemanticIr, &'static str), universal_project::ProjectError> {
     let key = crate::deterministic_plan_id(
         source_fingerprint,
-        "typescript-module-ir-v1",
+        &format!("module-ir-v2-{language}"),
         universal_core::SEMANTIC_IR_VERSION,
     );
     let cache = MODULE_IR_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
@@ -83,7 +84,10 @@ fn extract_module_ir_cached(
         }
     }
 
-    let ir = extract_typescript_semantic_ir(sources)?;
+    let ir = match language {
+        "python" => universal_project::extract_python_semantic_ir(sources)?,
+        _ => extract_typescript_semantic_ir(sources)?,
+    };
     let serialized_size = serde_json::to_vec(&ir)
         .map_err(|error| universal_project::ProjectError::Scan(error.to_string()))?
         .len();
@@ -344,6 +348,12 @@ fn python_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String>
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
+        TypeRefKind::Map { key, value } => format!(
+            "dict[{}, {}]",
+            python_type(key, names)?,
+            python_type(value, names)?
+        ),
+        TypeRefKind::Set(element) => format!("set[{}]", python_type(element, names)?),
         TypeRefKind::Tuple(_) | TypeRefKind::Intersection(_) | TypeRefKind::Function { .. } => {
             return None
         }
@@ -378,6 +388,14 @@ fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
+        TypeRefKind::Map { key, value } => format!(
+            "std::collections::HashMap<{}, {}>",
+            rust_type(key, names)?,
+            rust_type(value, names)?
+        ),
+        TypeRefKind::Set(element) => {
+            format!("std::collections::HashSet<{}>", rust_type(element, names)?)
+        }
         TypeRefKind::Union(_) | TypeRefKind::Intersection(_) | TypeRefKind::Function { .. } => {
             return None
         }
@@ -528,25 +546,50 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             operator,
             left,
             right,
-        } => format!(
-            "({} {} {})",
-            rust_expression(left, names)?,
+        } => {
+            let left_is_string = matches!(
+                &left.kind,
+                ExpressionKind::Literal {
+                    value: LiteralValue::String(_)
+                }
+            );
+            let right_is_string = matches!(
+                &right.kind,
+                ExpressionKind::Literal {
+                    value: LiteralValue::String(_)
+                }
+            );
+            let left = rust_expression(left, names)?;
+            let right = rust_expression(right, names)?;
             match operator {
-                BinaryOperator::Add => "+",
-                BinaryOperator::Subtract => "-",
-                BinaryOperator::Multiply => "*",
-                BinaryOperator::Divide => "/",
-                BinaryOperator::Equal => "==",
-                BinaryOperator::NotEqual => "!=",
-                BinaryOperator::LessThan => "<",
-                BinaryOperator::LessThanOrEqual => "<=",
-                BinaryOperator::GreaterThan => ">",
-                BinaryOperator::GreaterThanOrEqual => ">=",
-                BinaryOperator::And => "&&",
-                BinaryOperator::Or => "||",
-            },
-            rust_expression(right, names)?
-        ),
+                // Python's `str + str` has no direct Rust `+` for two owned
+                // strings; when one side is a string literal, format! preserves it.
+                BinaryOperator::Add if left_is_string || right_is_string => {
+                    format!("format!(\"{{}}{{}}\", {left}, {right})")
+                }
+                // Python `/` always produces a float, including for integers.
+                BinaryOperator::Divide => {
+                    format!("(({left}) as f64 / ({right}) as f64)")
+                }
+                other => format!(
+                    "({left} {} {right})",
+                    match other {
+                        BinaryOperator::Add => "+",
+                        BinaryOperator::Subtract => "-",
+                        BinaryOperator::Multiply => "*",
+                        BinaryOperator::Equal => "==",
+                        BinaryOperator::NotEqual => "!=",
+                        BinaryOperator::LessThan => "<",
+                        BinaryOperator::LessThanOrEqual => "<=",
+                        BinaryOperator::GreaterThan => ">",
+                        BinaryOperator::GreaterThanOrEqual => ">=",
+                        BinaryOperator::And => "&&",
+                        BinaryOperator::Or => "||",
+                        BinaryOperator::Divide => unreachable!("handled above"),
+                    }
+                ),
+            }
+        }
         ExpressionKind::Member { target, member } => {
             format!("{}.{}", rust_expression(target, names)?, member)
         }
@@ -1104,6 +1147,12 @@ fn rust_function(
     function: &universal_core::FunctionDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<String, PluginError> {
+    if function.async_ {
+        return Err(PluginError::Unsupported(format!(
+            "Rust backend cannot preserve async semantics for `{}` without generating a runtime",
+            declaration.name
+        )));
+    }
     let body = function.body.as_ref().ok_or_else(|| {
         PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
     })?;
@@ -1240,6 +1289,12 @@ fn python_class(
     if constructor.is_none() && bases.is_empty() {
         lines.push("@dataclass".to_string());
     }
+    if constructor.is_none() && !bases.is_empty() && !fields.is_empty() {
+        return Err(PluginError::Unsupported(format!(
+            "Python backend requires an explicit constructor for `{}` because it inherits from another declaration",
+            declaration.name
+        )));
+    }
     let mut header = format!("class {}", declaration.name);
     if !bases.is_empty() {
         header.push_str(&format!("({})", bases.join(", ")));
@@ -1292,12 +1347,56 @@ fn python_class(
     Ok(lines)
 }
 
+fn assigns_field(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::Block { statements } => statements.iter().any(assigns_field),
+        StatementKind::Assignment { target, .. } => {
+            matches!(&target.kind, ExpressionKind::Member { .. })
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            assigns_field(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| assigns_field(branch))
+        }
+        StatementKind::While { body, .. }
+        | StatementKind::For { body, .. }
+        | StatementKind::ForEach { body, .. } => assigns_field(body),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            assigns_field(body)
+                || catch
+                    .as_ref()
+                    .is_some_and(|catch| assigns_field(&catch.body))
+                || finally
+                    .as_ref()
+                    .is_some_and(|finally| assigns_field(finally))
+        }
+        StatementKind::Switch { cases, .. } => cases
+            .iter()
+            .any(|case| case.statements.iter().any(assigns_field)),
+        _ => false,
+    }
+}
+
 fn rust_method(
     name: &str,
     function: &universal_core::FunctionDeclaration,
     names: &BTreeMap<String, String>,
     indent: usize,
 ) -> Result<Vec<String>, PluginError> {
+    if function.async_ {
+        return Err(PluginError::Unsupported(format!(
+            "Rust backend cannot preserve async semantics for method `{name}` without generating a runtime"
+        )));
+    }
     let prefix = "    ".repeat(indent);
     let mut parameters = vec!["&self".to_string()];
     for parameter in &function.parameters {
@@ -1331,6 +1430,11 @@ fn rust_method(
         .body
         .as_ref()
         .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
+    if assigns_field(body) {
+        return Err(PluginError::Unsupported(format!(
+            "Rust backend cannot mutate fields through `&self` in method `{name}`"
+        )));
+    }
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
     rust_block(body, indent + 1, &mut lines, names, &assigned).ok_or_else(|| {
@@ -1412,6 +1516,7 @@ fn rust_class(
         Some(function) => function
             .parameters
             .iter()
+            .filter(|parameter| parameter.name != "this")
             .map(|parameter| {
                 let ty = rust_type(&parameter.ty, names).ok_or_else(|| {
                     PluginError::Unsupported(format!(
@@ -1563,6 +1668,11 @@ fn collect_type_references(ty: &TypeRef, references: &mut std::collections::BTre
                 collect_type_references(argument, references);
             }
         }
+        TypeRefKind::Map { key, value } => {
+            collect_type_references(key, references);
+            collect_type_references(value, references);
+        }
+        TypeRefKind::Set(element) => collect_type_references(element, references),
         TypeRefKind::Function { parameters, result } => {
             for parameter in parameters {
                 collect_type_references(parameter, references);
@@ -1879,11 +1989,27 @@ fn emit_python_declaration(
         DeclarationKind::Class(class) => {
             lines.extend(python_class(declaration, class, names)?);
         }
-        DeclarationKind::Variable(_) => {
-            return Err(PluginError::Unsupported(format!(
-                "Python module backend cannot emit top-level variable `{}`",
-                declaration.name
-            )))
+        DeclarationKind::Variable(variable) => {
+            let ty = python_type(&variable.ty, names).ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "no Python type mapping for module constant `{}`",
+                    declaration.name
+                ))
+            })?;
+            match &variable.initializer {
+                Some(initializer) => lines.push(format!(
+                    "{}: {} = {}",
+                    declaration.name,
+                    ty,
+                    python_expression(initializer, names).ok_or_else(|| {
+                        PluginError::Unsupported(format!(
+                            "no Python expression mapping for module constant `{}`",
+                            declaration.name
+                        ))
+                    })?
+                )),
+                None => lines.push(format!("{}: {}", declaration.name, ty)),
+            }
         }
     }
     Ok(())
@@ -2078,11 +2204,35 @@ fn emit_rust_declaration(
         DeclarationKind::Class(class) => {
             lines.extend(rust_class(declaration, class, names)?);
         }
-        DeclarationKind::Variable(_) => {
-            return Err(PluginError::Unsupported(format!(
-                "Rust module backend cannot emit top-level variable `{}`",
-                declaration.name
-            )))
+        DeclarationKind::Variable(variable) => {
+            let ty = rust_type(&variable.ty, names).ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "no Rust type mapping for module constant `{}`",
+                    declaration.name
+                ))
+            })?;
+            let Some(initializer) = &variable.initializer else {
+                return Err(PluginError::Unsupported(format!(
+                    "Rust backend cannot emit an uninitialized module constant `{}`",
+                    declaration.name
+                )));
+            };
+            if !matches!(initializer.kind, ExpressionKind::Literal { .. }) {
+                return Err(PluginError::Unsupported(format!(
+                    "Rust backend can only emit module constants initialized with literals (`{}`)",
+                    declaration.name
+                )));
+            }
+            let value = rust_expression(initializer, names).ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "no Rust expression mapping for module constant `{}`",
+                    declaration.name
+                ))
+            })?;
+            lines.push(format!(
+                "pub static {}: {} = {};",
+                declaration.name, ty, value
+            ));
         }
     }
     Ok(())
@@ -2392,16 +2542,15 @@ impl UniversalApplication {
         {
             return Err(ApplicationError::SourceChanged);
         }
-        let sources = read_typescript_sources(source)?;
-        let ir =
-            extract_module_ir_cached(&source_fingerprint, &sources).map_err(
-                |error| match error {
-                    universal_project::ProjectError::Unsupported(message) => {
-                        ApplicationError::Unsupported(message)
-                    }
-                    other => ApplicationError::Project(other),
-                },
-            )?;
+        let (language, sources) = universal_project::read_module_sources(source)?;
+        let ir = extract_module_ir_cached(&source_fingerprint, language.id(), &sources).map_err(
+            |error| match error {
+                universal_project::ProjectError::Unsupported(message) => {
+                    ApplicationError::Unsupported(message)
+                }
+                other => ApplicationError::Project(other),
+            },
+        )?;
         let (ir, ir_cache_status) = ir;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
@@ -3182,6 +3331,48 @@ export function classify(value: number): string {
     }
 
     #[test]
+    fn blocks_switch_fallthrough_array_conditions_and_rust_field_mutation() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+
+        fs::write(
+            source.join("models.ts"),
+            "export function pick(value: number): number {\n  switch (value) {\n    case 1:\n      value = 2;\n    default:\n      return value;\n  }\n}\n",
+        )
+        .unwrap();
+        let error = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("fallthrough"))
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
+        assert!(!root.join("fallthrough").exists());
+
+        fs::write(
+            source.join("models.ts"),
+            "export function first(values: number[]): number {\n  if (values) {\n    return values[0];\n  }\n  return 0;\n}\n",
+        )
+        .unwrap();
+        let error = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("truthiness"))
+            .unwrap_err();
+        assert!(error.to_string().contains("truthiness"), "{error}");
+        assert!(!root.join("truthiness").exists());
+
+        fs::write(
+            source.join("models.ts"),
+            "export class Accumulator {\n  constructor(public total: number) {\n  }\n  public add(amount: number): number {\n    this.total = this.total + amount;\n    return this.total;\n  }\n}\n",
+        )
+        .unwrap();
+        let error = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("mutation"))
+            .unwrap_err();
+        assert!(error.to_string().contains("mutate fields"), "{error}");
+        assert!(!root.join("mutation").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn external_plugin_backend_participates_in_conversion() {
         let root = temp_dir();
         let source = root.join("source");
@@ -3243,6 +3434,88 @@ export function classify(value: number): string {
             "{rejected}"
         );
         assert!(!unsafe_output.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn converts_python_sources_to_compiling_and_running_rust() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.py"),
+            "class Counter:\n    def __init__(self, value: int) -> None:\n        self.value = value\n\n    def increment(self, amount: int) -> int:\n        next_value: int = self.value + amount\n        return next_value\n\ndef classify(value: int) -> str:\n    if value > 0:\n        return \"positive\"\n    return \"other\"\n",
+        )
+        .unwrap();
+        let rust_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "python-to-rust".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let output = root.join("generated");
+
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &rust_spec, &output)
+            .unwrap();
+
+        assert_eq!(result.data.target, "rust-module");
+        assert!(output.join("backend/lib.rs").is_file());
+        assert!(output.join("backend/models.rs").is_file());
+
+        let python = std::process::Command::new("python")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, '.'); import models; assert models.Counter(2).increment(3) == 5; assert models.classify(1) == 'positive'; assert models.classify(-1) == 'other'",
+            ])
+            .current_dir(&source)
+            .output()
+            .unwrap();
+        assert!(
+            python.status.success(),
+            "source Python failed: {}",
+            String::from_utf8_lossy(&python.stderr)
+        );
+
+        fs::write(
+            output.join("backend/driver.rs"),
+            "mod models;\nfn main() {\n    let counter = models::Counter::new(2);\n    assert_eq!(counter.increment(3), 5);\n    assert_eq!(models::classify(1), \"positive\");\n    assert_eq!(models::classify(-1), \"other\");\n}\n",
+        )
+        .unwrap();
+        let compile = std::process::Command::new("rustc")
+            .args([
+                "--edition=2021",
+                "--crate-name=universal_python_source_validation",
+                "-o",
+            ])
+            .arg(root.join("driver.exe"))
+            .arg(output.join("backend/driver.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(root.join("driver.exe"))
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "generated Rust failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
