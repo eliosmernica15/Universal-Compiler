@@ -112,6 +112,28 @@ Verification of any completed item must run the full local suite (`cargo fmt --c
 `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`,
 `cargo deny check`, `cargo audit`) on Windows. Linux/macOS verification remains BLOCKED.
 
+## Master completion plan handoff (2026-12-18, from `465e1ab`)
+
+The owner supplied `UNIVERSAL_MASTER_COMPLETION_AND_MAIN_MERGE_PLAN.md` (Phases 0–14: repository
+reconciliation, dependency-resolver dispatch, validator dispatch and publication gating, plugin
+platform and developer spec, independent MCP Python acceptance, checked-in fixtures A–F,
+semantic preservation audit, IR completion, property/fuzz/benchmark work, CLI/product audit,
+security and transaction audit, cross-platform CI, release engineering, PR and authorized merge,
+post-merge verification).
+
+State at this handoff: the plan has been read; no phase of it has been started. HEAD `465e1ab` is
+clean and pushed. Next exact task: Phase 0 of that plan — fetch origin, record
+`git status --short --branch`, `git rev-parse HEAD`, `git rev-parse origin/implementation/productionization`
+and the decorated log; correct the stale checkpoint references above to `465e1ab`; reproduce the
+139-test baseline; then begin Phase 1 (dependency-resolver plugin dispatch) by adding a
+`DependencyResolver` extension contract in `universal-application`, a `dependency.resolve` protocol
+method in `universal-plugin-runtime`, fixture resolver responses in
+`crates/universal-plugin-runtime/src/bin/universal-plugin-fixture.rs`, CLI dispatch in
+`apps/universal-cli/src/main.rs`, and an end-to-end plan assertion.
+
+Do not merge into `main` without explicit owner authorization. Remote CI remains BLOCKED by the
+GitHub account billing/runner limitation as last observed.
+
 This checkpoint does not mark the master plan complete. Continue milestone work while clearly
 distinguishing implemented partial conversion and protocol subsets from the broader capabilities
 that remain unavailable.
