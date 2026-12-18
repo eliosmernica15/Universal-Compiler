@@ -41,9 +41,18 @@ pub trait ExternalBackend {
     fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, String>;
 }
 
+/// External language frontend invoked by the conversion pipeline.
+///
+/// The returned IR is validated by the host before it can reach a backend.
+pub trait ExternalFrontend {
+    fn id(&self) -> &str;
+    fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<SemanticIr, String>;
+}
+
 struct ConversionHooks<'a, C, P> {
     is_cancelled: &'a C,
     before_publish: &'a P,
+    external_frontend: Option<&'a dyn ExternalFrontend>,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
@@ -2333,6 +2342,43 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
     Ok(files)
 }
 
+fn validate_external_frontend_ir(
+    ir: &SemanticIr,
+    sources: &[(String, Vec<u8>)],
+) -> Result<(), ApplicationError> {
+    let validation = ir.validate();
+    if !validation.is_valid() {
+        let messages = validation
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ApplicationError::Unsupported(format!(
+            "plugin frontend produced invalid semantic IR: {messages}"
+        )));
+    }
+    let source_ids = sources
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for module in &ir.modules {
+        if !source_ids.contains(module.name.as_str()) {
+            return Err(ApplicationError::Unsupported(format!(
+                "plugin frontend IR module `{}` does not correspond to an input source file",
+                module.name
+            )));
+        }
+        if !source_ids.contains(module.span.source_id.as_str()) {
+            return Err(ApplicationError::Unsupported(format!(
+                "plugin frontend IR span references unknown source `{}`",
+                module.span.source_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn generate_module_files(
     target: &ModuleTarget,
     ir: &SemanticIr,
@@ -2456,6 +2502,7 @@ impl UniversalApplication {
             ConversionHooks {
                 is_cancelled: &is_cancelled,
                 before_publish: &before_publish,
+                external_frontend: None,
             },
             None,
         )
@@ -2476,8 +2523,30 @@ impl UniversalApplication {
             ConversionHooks {
                 is_cancelled: &|| false,
                 before_publish: &|| {},
+                external_frontend: None,
             },
             Some(backend),
+        )
+    }
+
+    pub fn convert_typescript_module_for_spec_with_frontend(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        frontend: &dyn ExternalFrontend,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            spec,
+            destination,
+            None,
+            ConversionHooks {
+                is_cancelled: &|| false,
+                before_publish: &|| {},
+                external_frontend: Some(frontend),
+            },
+            None,
         )
     }
 
@@ -2502,6 +2571,7 @@ impl UniversalApplication {
             ConversionHooks {
                 is_cancelled: &is_cancelled,
                 before_publish: &before_publish,
+                external_frontend: None,
             },
             None,
         )
@@ -2521,6 +2591,7 @@ impl UniversalApplication {
         P: Fn(),
     {
         let (is_cancelled, before_publish) = (hooks.is_cancelled, hooks.before_publish);
+        let external_frontend = hooks.external_frontend;
         self.validate_module_spec(spec)?;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
@@ -2542,16 +2613,30 @@ impl UniversalApplication {
         {
             return Err(ApplicationError::SourceChanged);
         }
-        let (language, sources) = universal_project::read_module_sources(source)?;
-        let ir = extract_module_ir_cached(&source_fingerprint, language.id(), &sources).map_err(
-            |error| match error {
-                universal_project::ProjectError::Unsupported(message) => {
-                    ApplicationError::Unsupported(message)
+        let (ir, ir_cache_status) = match external_frontend {
+            Some(frontend) => {
+                let sources = universal_project::read_project_sources(source)?;
+                if is_cancelled() {
+                    return Err(ApplicationError::Cancelled);
                 }
-                other => ApplicationError::Project(other),
-            },
-        )?;
-        let (ir, ir_cache_status) = ir;
+                let ir = frontend
+                    .parse(&sources)
+                    .map_err(ApplicationError::Unsupported)?;
+                validate_external_frontend_ir(&ir, &sources)?;
+                (ir, "bypass-external-frontend")
+            }
+            None => {
+                let (language, sources) = universal_project::read_module_sources(source)?;
+                extract_module_ir_cached(&source_fingerprint, language.id(), &sources).map_err(
+                    |error| match error {
+                        universal_project::ProjectError::Unsupported(message) => {
+                            ApplicationError::Unsupported(message)
+                        }
+                        other => ApplicationError::Project(other),
+                    },
+                )?
+            }
+        };
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
         }

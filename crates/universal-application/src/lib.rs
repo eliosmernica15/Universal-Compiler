@@ -25,7 +25,8 @@ use universal_project::{
 
 mod module_conversion;
 pub use module_conversion::{
-    is_module_spec, module_targets, ExternalBackend, ModuleConversionResult, ModuleTarget,
+    is_module_spec, module_targets, ExternalBackend, ExternalFrontend, ModuleConversionResult,
+    ModuleTarget,
 };
 
 mod dependency_mapping;

@@ -69,7 +69,13 @@ enum Commands {
     Compatibility(String, String),
     SpecValidate(PathBuf, bool),
     Plan(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, bool),
-    Convert(Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, bool),
+    Convert(
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        bool,
+        Option<String>,
+    ),
     Watch(Option<PathBuf>, Option<PathBuf>, bool, bool),
     Validate(PathBuf, bool, bool, bool, Option<String>),
     Replace(PathBuf, PathBuf, bool, Option<String>),
@@ -182,7 +188,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
             "--once" => once = true,
             "--editor" => editor = true,
             "--allow-destructive" => allow_destructive = true,
-            "--spec" | "--output" | "--confirm" | "--destination" => {
+            "--spec" | "--output" | "--confirm" | "--destination" | "--frontend-plugin" => {
                 if values.contains_key(current) {
                     return Err(format!("option {current} was provided more than once"));
                 }
@@ -308,7 +314,13 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         }
         "convert" => {
             let path = one_or_zero_positionals(&positionals, "convert")?;
-            Commands::Convert(path, option_path("--spec"), option_path("--output"), json)
+            Commands::Convert(
+                path,
+                option_path("--spec"),
+                option_path("--output"),
+                json,
+                options.get("--frontend-plugin").cloned(),
+            )
         }
         "watch" => {
             let path = one_or_zero_positionals(&positionals, "watch")?;
@@ -1060,8 +1072,8 @@ async fn run() -> Result<(), (i32, String)> {
             Err(error) => Err((EXIT_INVALID_ARGUMENT, error.to_string())),
         },
         Some(Commands::Plan(path, spec, output, json)) => run_plan(&app, path, spec, output, json),
-        Some(Commands::Convert(path, spec, output, json)) => {
-            run_convert(&app, path, spec, output, json)
+        Some(Commands::Convert(path, spec, output, json, frontend_plugin)) => {
+            run_convert(&app, path, spec, output, json, frontend_plugin.as_deref())
         }
         Some(Commands::Watch(path, spec, json, once)) => run_watch(&app, path, spec, json, once),
         Some(Commands::Validate(path, json, allow, run, confirmation)) => {
@@ -1615,6 +1627,7 @@ fn run_convert(
     spec_path: Option<PathBuf>,
     output: Option<PathBuf>,
     json: bool,
+    frontend_plugin: Option<&str>,
 ) -> Result<(), (i32, String)> {
     let spec_path = spec_path.ok_or((EXIT_INVALID_ARGUMENT, "--spec is required".to_string()))?;
     let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
@@ -1637,21 +1650,34 @@ fn run_convert(
                 }
                 _ => (EXIT_INTERNAL_ERROR, error.to_string()),
             };
-            let result = match external_module_plugin_id(&spec) {
+            let result = match frontend_plugin {
                 Some(plugin_id) => {
-                    let backend = dynamic_backend(&plugin_id)
+                    let frontend = dynamic_frontend(plugin_id)
                         .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
-                    app.convert_typescript_module_for_spec_with_backend(
+                    app.convert_typescript_module_for_spec_with_frontend(
                         &base,
                         &spec,
                         &destination,
-                        &backend,
+                        &frontend,
                     )
                     .map_err(map_error)?
                 }
-                None => app
-                    .convert_typescript_module_for_spec(&base, &spec, &destination)
-                    .map_err(map_error)?,
+                None => match external_module_plugin_id(&spec) {
+                    Some(plugin_id) => {
+                        let backend = dynamic_backend(&plugin_id)
+                            .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+                        app.convert_typescript_module_for_spec_with_backend(
+                            &base,
+                            &spec,
+                            &destination,
+                            &backend,
+                        )
+                        .map_err(map_error)?
+                    }
+                    None => app
+                        .convert_typescript_module_for_spec(&base, &spec, &destination)
+                        .map_err(map_error)?,
+                },
             };
             if json {
                 print_json(&result);
@@ -5400,6 +5426,58 @@ fn dynamic_backend(plugin_id: &str) -> Result<PluginBackend, String> {
     )
     .map_err(|error| error.to_string())?;
     Ok(PluginBackend {
+        plugin_id: plugin_id.to_string(),
+        process: std::cell::RefCell::new(process),
+    })
+}
+
+/// Adapter that lets an installed process-isolated plugin act as a language
+/// frontend. Its IR is validated by the host before any backend sees it.
+struct PluginFrontend {
+    plugin_id: String,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+}
+
+impl universal_application::ExternalFrontend for PluginFrontend {
+    fn id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<universal_core::SemanticIr, String> {
+        let mut process = self.process.borrow_mut();
+        let files = sources
+            .iter()
+            .map(|(path, contents)| {
+                serde_json::json!({
+                    "path": path,
+                    "contents": String::from_utf8_lossy(contents)
+                })
+            })
+            .collect::<Vec<_>>();
+        let response = process
+            .request("frontend.parse", Some(&serde_json::json!({"files": files})))
+            .map_err(|error| error.to_string())?;
+        universal_core::SemanticIr::from_json_value(&response["ir"])
+            .map_err(|error| format!("plugin returned invalid semantic IR: {error}"))
+    }
+}
+
+fn dynamic_frontend(plugin_id: &str) -> Result<PluginFrontend, String> {
+    let store = plugin_store()?;
+    let plugins = store.discover().map_err(|error| error.to_string())?;
+    let plugin = plugins
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == plugin_id)
+        .ok_or_else(|| format!("plugin `{plugin_id}` is not installed"))?;
+    if plugin.manifest.kind != "language_frontend" {
+        return Err(format!("plugin `{plugin_id}` is not a language frontend"));
+    }
+    let process = universal_plugin_runtime::PluginProcess::spawn(
+        &plugin.entrypoint(),
+        universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(PluginFrontend {
         plugin_id: plugin_id.to_string(),
         process: std::cell::RefCell::new(process),
     })

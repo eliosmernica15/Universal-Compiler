@@ -23,13 +23,54 @@ fn main() {
                 "id": "fixture-plugin",
                 "protocol_version": 1
             })),
-            "frontend.parse" => Ok(serde_json::json!({
-                "language": "fixture",
-                "file_count": request["params"]["files"]
+            "frontend.parse" => {
+                let files = request["params"]["files"]
                     .as_array()
-                    .map(Vec::len)
-                    .unwrap_or(0)
-            })),
+                    .cloned()
+                    .unwrap_or_default();
+                let first = files
+                    .first()
+                    .and_then(|file| file["path"].as_str())
+                    .unwrap_or("input.fixture")
+                    .to_string();
+                let span = serde_json::json!({"source_id": first.clone(), "start_byte": 0, "end_byte": 10});
+                Ok(serde_json::json!({
+                    "ir": {
+                        "metadata": {
+                            "schema_version": 1,
+                            "ir_version": "1.0",
+                            "source_language": "fixture",
+                            "required_features": ["modules", "declarations", "types", "source-spans"]
+                        },
+                        "modules": [{
+                            "id": format!("module::{first}"),
+                            "name": first.clone(),
+                            "span": span.clone(),
+                            "declarations": [{
+                                "id": format!("module::{first}::type::FixtureModel"),
+                                "name": "FixtureModel",
+                                "span": span.clone(),
+                                "kind": {
+                                    "kind": "type",
+                                    "definition": {
+                                        "kind": "struct",
+                                        "fields": [{
+                                            "id": format!("module::{first}::type::FixtureModel::field::0::id"),
+                                            "name": "id",
+                                            "span": span.clone(),
+                                            "type": {"span": span.clone(), "kind": {"kind": "primitive", "value": "string"}},
+                                            "optional": false
+                                        }]
+                                    }
+                                }
+                            }]
+                        }]
+                    },
+                    "diagnostics": [],
+                    "features": ["fixture-frontend"],
+                    "capabilities": ["frontend.parse"]
+                }))
+            }
             "backend.generate" => Ok(serde_json::json!({
                 "files": [{
                     "relative_path": "backend/fixture.txt",

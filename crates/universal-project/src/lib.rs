@@ -18,6 +18,52 @@ pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_so
 mod python_semantic;
 pub use python_semantic::{extract_python_semantic_ir, read_python_sources};
 
+/// Read all project files as bounded source contents for an external frontend.
+///
+/// Paths are project-relative and content is capped per file; symlinks and
+/// ignored build/dependency directories are skipped.
+pub fn read_project_sources(path: &Path) -> Result<Vec<(String, Vec<u8>)>, ProjectError> {
+    let root = canonicalize_root(path)?;
+    let walker = WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !entry.file_name().to_str().is_some_and(is_ignored_component)
+        });
+    let mut sources = Vec::new();
+    for (entries, entry) in walker.enumerate() {
+        if entries >= MAX_DIRECTORY_ENTRIES {
+            return Err(ProjectError::Scan(format!(
+                "source scan exceeds the {MAX_DIRECTORY_ENTRIES} directory-entry limit"
+            )));
+        }
+        let entry = entry.map_err(|error| ProjectError::Scan(error.to_string()))?;
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let metadata = entry
+            .metadata()
+            .map_err(|error| ProjectError::Scan(error.to_string()))?;
+        if metadata.len() > MAX_PACKAGE_MANIFEST_BYTES {
+            return Err(ProjectError::Scan(format!(
+                "source file exceeds the {MAX_PACKAGE_MANIFEST_BYTES}-byte limit: {}",
+                entry.path().display()
+            )));
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(&root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        sources.push((relative, std::fs::read(entry.path())?));
+    }
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(sources)
+}
+
 /// Source language detected from the files present in a project directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceLanguage {
