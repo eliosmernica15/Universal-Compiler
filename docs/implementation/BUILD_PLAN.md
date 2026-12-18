@@ -227,10 +227,29 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
 - Gaps: a compile-time validator trait, runtime dispatch for framework/build/formatter
   providers, and an external developer package outside this repository are NOT STARTED.
 
-Remaining master-plan phases (4-14) are NOT STARTED: independent MCP Python acceptance,
-checked-in fixtures A-F, semantic preservation audit, IR completion, fuzzing/benchmarks,
-CLI audit, security/transaction audit, cross-platform CI, release engineering, PR/main
-merge (requires explicit owner authorization) and post-merge verification.
+### Phase 4 - independent MCP Python-to-Rust acceptance: IMPLEMENTED, TESTED
+
+- Added an independent rmcp client acceptance test over the real stdio transport
+  (`apps/universal-cli/tests/mcp_client.rs`) that: negotiates capabilities and discovers
+  tools/resources/prompts; discovers the Python-to-Rust pair; analyzes a checked-in Python
+  fixture; requests compatibility; creates and retrieves a plan; starts a SEP-2663 conversion
+  task with a progress token; polls it to completion; asserts progress notifications; retrieves
+  the manifest/diagnostics/provenance/report; compiles the generated Rust with `rustc`;
+  verifies an unsupported Python source is refused with no output; exercises safe
+  cancellation; verifies output-root confinement and startup-root path denial; proves an MCP
+  client cannot approve its own restore challenge; rejects malformed requests; and recovers the
+  completed task after a server restart.
+- Added checked-in fixtures `apps/universal-cli/tests/fixtures/python_module` (supported) and
+  `python_unsupported` (structured refusal), each with a README and expected behavior.
+- Product consistency fixes found by the acceptance workflow: `compatibility` now reports the
+  Python-to-Rust module subset, and MCP capability/target catalogs list the Python pair and
+  mark semantic conversion as partial instead of absent.
+- Remaining fixture families A, B, C (broader), D, E and F are still Phase 5 work.
+
+Remaining master-plan phases (5-14) are NOT STARTED or PARTIAL: checked-in fixtures A-F,
+semantic preservation audit, IR completion, fuzzing/benchmarks, CLI audit,
+security/transaction audit, cross-platform CI, release engineering, PR/main merge (requires
+explicit owner authorization) and post-merge verification.
 
 ## Major risks
 

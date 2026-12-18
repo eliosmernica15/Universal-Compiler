@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Added an independent rmcp-client Python-to-Rust MCP acceptance workflow covering discovery,
+  analysis, compatibility, planning, tasks with progress, report retrieval, Rust compilation,
+  unsupported-source refusal, cancellation, output confinement, approval rejection and restart
+  recovery, with checked-in supported and unsupported Python fixtures.
+- Reported the Python-to-Rust module subset consistently in CLI compatibility and MCP
+  capability/target catalogs, marking semantic conversion as partial rather than absent.
 - Added `docs/PLUGIN-DEVELOPMENT.md`, a complete plugin developer guide covering the
   dynamic manifest and wire protocol, host validation, compile-time API examples,
   conformance runners, kind-status matrix, security model and troubleshooting.

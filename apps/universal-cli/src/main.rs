@@ -499,6 +499,12 @@ fn project_file_changes_json(changes: ProjectFileChanges) -> serde_json::Value {
 }
 
 fn compatibility_report(source: &str, target: &str) -> (&'static str, &'static str) {
+    if source.eq_ignore_ascii_case("python") && target.eq_ignore_ascii_case("rust-module") {
+        return (
+            "partial",
+            "Typed Python modules within the documented semantic subset convert to a Rust module; inheritance, exceptions, async and dynamic constructs are refused.",
+        );
+    }
     if source.eq_ignore_ascii_case("typescript") {
         if target.eq_ignore_ascii_case("python-pydantic") {
             return (
@@ -849,7 +855,8 @@ async fn run() -> Result<(), (i32, String)> {
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
                     {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
                     {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
+                    {"source":"python-modules","target":"rust-module","status":"partial"}
                 ]
             }));
             Ok(())
@@ -5103,14 +5110,16 @@ impl McpServer {
                 "structured_spec_validation": true,
                 "locked_dependency_sbom": true,
                 "scaffold_targets": ["react-typescript", "python-fastapi"],
-                "semantic_source_conversion": false,
+                "semantic_source_conversion": true,
+                "semantic_source_conversion_status": "partial",
                 "mcp_features": ["bounded-jobs", "job-polling", "safe-boundary-cancellation", "tasks-extension", "progress-notifications", "elicitation"],
                 "mcp_elicitation_requires_protocol": "2026-07-28",
                 "partial_structural_conversion_pairs": [
                     "typescript->python-pydantic",
                     "typescript->rust-struct",
                     "typescript->python-dataclasses",
-                    "typescript->rust-module"
+                    "typescript->rust-module",
+                    "python->rust-module"
                 ],
                 "mcp_write_operations": self.allow_new_output,
                 "mcp_authorization_source": self.authorization_source,
@@ -5127,7 +5136,8 @@ impl McpServer {
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
                     {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
                     {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
+                    {"source":"python-modules","target":"rust-module","status":"partial"}
                 ]
             }),
             "universal_list_plugins" => match dynamic_plugins_value() {
@@ -6509,14 +6519,16 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                 "schema_version": 1,
                 "project_analysis": true,
                 "structured_spec_validation": true,
-                "semantic_source_conversion": false,
+                "semantic_source_conversion": true,
+                "semantic_source_conversion_status": "partial",
                 "locked_dependency_sbom": true,
                 "scaffold_targets": ["react-typescript","python-fastapi"],
                 "partial_structural_conversion_pairs": [
                     "typescript-interfaces->python-pydantic",
                     "typescript-interfaces->rust-struct",
                     "typescript-modules->python-dataclasses",
-                    "typescript-modules->rust-module"
+                    "typescript-modules->rust-module",
+                    "python-modules->rust-module"
                 ],
                 "mcp_write_operations": server.allow_new_output,
                 "mcp_authorization_source": server.authorization_source,
@@ -6575,7 +6587,8 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
                     {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
                     {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
+                    {"source":"python-modules","target":"rust-module","status":"partial"}
                 ]
             })
             .to_string(),
@@ -6588,7 +6601,8 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
                     {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
                     {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"}
+                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
+                    {"source":"python-modules","target":"rust-module","status":"partial"}
                 ],
                 "all_other_pairs": "unsupported"
             })

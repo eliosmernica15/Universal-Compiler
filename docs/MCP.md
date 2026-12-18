@@ -6,15 +6,15 @@ Start the local stdio server from the project directory whose content should be 
 universal mcp --stdio
 ```
 
-The server is read-only by default. To explicitly permit safe new-directory DTO conversion jobs,
+The server is read-only by default. To explicitly permit safe new-directory conversion jobs,
 start it with:
 
 ```text
 universal mcp --stdio --allow-new-output
 ```
 
-This opt-in permits only supported TypeScript DTO conversions to a new destination inside the
-startup root. It does not permit replacement, backup restore, dependency installation, or
+This opt-in permits only supported TypeScript/Python DTO and module conversions to a new
+destination inside the startup root. It does not permit replacement, backup restore, dependency installation, or
 arbitrary command execution. A job registry holds at most 64 recent jobs and runs at most two
 conversions concurrently. Jobs expose phase/progress through polling; cancellation is accepted
 only before the atomic publish phase, and staged output is discarded when cancellation is observed
@@ -102,7 +102,7 @@ Current tools (34):
 - `universal_create_plan`
 - `universal_get_plan`
 - `universal_get_ir_summary`
-- `universal_start_conversion` (new-directory DTO conversion; requires `--allow-new-output`)
+- `universal_start_conversion` (new-directory DTO or module conversion; requires `--allow-new-output`)
 - `universal_list_jobs`
 - `universal_get_job_status`
 - `universal_get_job_result`
@@ -162,9 +162,13 @@ The MCP restore handler passes the application API's required restore confirmati
 separate approval has been recorded.
 
 This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
-support only the narrow DTO conversion pair. SEP-2663 tasks, progress notifications, and form
-elicitation are implemented for conversion jobs; task status is also recoverable after restart
-from persisted job records. Approval challenges and approval-gated backup restore use a separate
+support the implemented DTO and module conversion subsets for TypeScript and Python sources,
+including Python-to-Rust module conversion. An independent rmcp client acceptance test drives
+the Python-to-Rust workflow end to end (discovery, analysis, compatibility, planning, task with
+progress, report retrieval, Rust compilation, unsupported-source refusal, cancellation, output
+confinement, approval rejection and restart recovery). SEP-2663 tasks, progress notifications,
+and form elicitation are implemented for conversion jobs; task status is also recoverable after
+restart from persisted job records. Approval challenges and approval-gated backup restore use a separate
 interactive local confirmation interface. Toolchain installation, in-place writes, and Git
 worktree operations remain unavailable. Resources are read-only catalogs (toolchain versions are
 probed locally); prompts are static templates. No shell or replacement tool is available.
