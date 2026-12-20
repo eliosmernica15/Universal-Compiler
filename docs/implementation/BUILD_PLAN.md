@@ -307,7 +307,7 @@ verification.
 ## Checkpoint: Linux baseline (Rust 1.97.0)
 
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -D warnings` and
-  `cargo test --workspace --locked` pass on Linux: 166 tests, 32 suites (2 Windows-only npm
+  `cargo test --workspace --locked` pass on Linux: 165 tests, 32 suites (2 Windows-only npm
   tests are cfg-gated). Fixed a Linux-only dead-code Clippy failure (`npm_cli_script`).
 - Phase A: Rust-only audit recorded in `docs/RUST-ONLY-IMPLEMENTATION.md`.
 - Not done / unverified: `cargo deny`/`cargo audit` at this HEAD, GitHub Actions status, Phases B–R
