@@ -303,3 +303,12 @@ verification.
 - Cross-platform path safety requires explicit tests.
 - Semantic conversion cannot be claimed from syntax alone.
 - MCP approval must be granted by an interactive local user interface, not by the requesting MCP client; destructive writes beyond backup restore remain unavailable.
+
+## Checkpoint: Linux baseline (Rust 1.97.0)
+
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -D warnings` and
+  `cargo test --workspace --locked` pass on Linux: 166 tests, 32 suites (2 Windows-only npm
+  tests are cfg-gated). Fixed a Linux-only dead-code Clippy failure (`npm_cli_script`).
+- Phase A: Rust-only audit recorded in `docs/RUST-ONLY-IMPLEMENTATION.md`.
+- Not done / unverified: `cargo deny`/`cargo audit` at this HEAD, GitHub Actions status, Phases B–R
+  (semantic behavior harness, fuzzing, sandboxing, release artifacts, security review). Their status is unchanged.

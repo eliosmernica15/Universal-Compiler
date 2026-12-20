@@ -2562,6 +2562,7 @@ fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json
     })
 }
 
+#[cfg(windows)]
 fn npm_cli_script(node_executable: &Path) -> Option<PathBuf> {
     let path = node_executable
         .parent()?
@@ -7247,6 +7248,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn npm_cli_entry_point_is_resolved_relative_to_node() {
         let root = temporary_root();
@@ -7267,6 +7269,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
     #[cfg(windows)]
     #[test]
     fn npm_is_probed_through_node_without_a_shell() {
