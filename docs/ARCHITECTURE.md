@@ -1,22 +1,26 @@
 # Architecture
 
-UNIVERSAL is a Rust workspace with one `universal` executable. The CLI and the partial MCP
-stdio adapter call the same application service layer.
+UNIVERSAL is a Rust workspace with one `universal` executable. The CLI and the MCP
+stdio adapter (official `rmcp` SDK) call the same application service layer.
 
 ## Request flow
 
 1. The CLI parses a command and validates its arguments.
 2. `universal-config` validates versioned TOML architecture specs and target combinations.
 3. `universal-project` discovers local project evidence, fingerprints files, parses TypeScript
-   and TSX syntax, and extracts the currently supported DTO subset.
-4. `universal-application` creates plans, emits scaffolds or DTO files, writes reports, and
+   and TSX syntax and Python, and lowers the supported subsets of each to the versioned
+   semantic IR (partial TypeScript and Python semantic frontends; other languages are
+   identification-only).
+4. `universal-application` creates plans, emits scaffolds and converted multi-file projects (TypeScript→Python, TypeScript→Rust, Python→Rust, partial), writes reports, and
    handles explicitly confirmed backup/restore operations.
 5. Results use versioned envelopes and include diagnostics where the operation provides them.
 
-The current IR is a planning/reporting structure, not a general language-neutral semantic IR.
-Tree-sitter syntax facts do not establish symbol resolution, type correctness, or behavioral
-equivalence. The DTO lowering only accepts the documented subset in
-[`PROJECT-SPEC.md`](PROJECT-SPEC.md).
+A versioned, typed semantic IR with source spans sits between frontends and backends; its
+remaining gaps (generic constraints, traits, pattern matching, ownership) are tracked in
+`implementation/BUILD_PLAN.md`. Tree-sitter syntax facts do not establish symbol resolution, type correctness, or behavioral
+equivalence. Conversion accepts only the documented subsets (see
+[`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md) and [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md))
+and refuses unsafe constructs.
 
 ## Workspace crates
 
@@ -28,7 +32,7 @@ equivalence. The DTO lowering only accepts the documented subset in
 | `universal-application` | Scaffold and DTO generation, plan caching, reports, output staging, replacement, backup, and restore. |
 | `universal-plugin-api` | Experimental compile-time plugin traits, manifests, diagnostic errors, and relative output-path validation. |
 | `universal-plugin-runtime` | Process-isolated dynamic plugin store, manifest validation, install/remove, and the bounded stdio JSON protocol. |
-| `universal-cli` | Command-line interface, interactive scaffold wizard, fixed-command validation, and partial MCP adapter. |
+| `universal-cli` | Command-line interface, interactive scaffold wizard, fixed-command validation, and MCP adapter. |
 
 ## Output and process boundaries
 
@@ -51,7 +55,8 @@ through MRTR at protocol `2026-07-28`. The adapter negotiates the official MCP l
 SDK and is tested by an independent rmcp client; features not negotiated are reported
 explicitly rather than approximated.
 
-The Pydantic DTO backend implements the experimental target-backend contract. The TypeScript
-frontend and scaffold generators have not yet been migrated, and registry records remain
-separate from trait manifests. Dynamic plugins are separate executables speaking a bounded JSON
-protocol; no external code is linked into the UNIVERSAL process. See [`PLUGINS.md`](PLUGINS.md).
+Dynamic plugins (language frontend, target backend, dependency mapper, validator) are
+dispatched at runtime by the conversion pipeline. They are separate executables speaking a
+bounded JSON protocol; no external code is linked into the UNIVERSAL process. This is process
+isolation as the invoking user, not an OS sandbox. Framework, build and formatter provider
+kinds are manifest/API only, without runtime dispatch. See [`PLUGINS.md`](PLUGINS.md).

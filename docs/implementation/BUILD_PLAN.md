@@ -312,3 +312,21 @@ verification.
 - Phase A: Rust-only audit recorded in `docs/RUST-ONLY-IMPLEMENTATION.md`.
 - Not done / unverified: `cargo deny`/`cargo audit` at this HEAD, GitHub Actions status, Phases B–R
   (semantic behavior harness, fuzzing, sandboxing, release artifacts, security review). Their status is unchanged.
+
+## Checkpoint: supply chain, CI diagnosis, docs (Linux, 2026-12-20)
+
+- `cargo deny check`: advisories, bans, licenses, sources ok (one warning: unused `ISC` allowance in `deny.toml`).
+- `cargo audit` (advisory DB, 1667 advisories, 157 crates): exit 0, no vulnerabilities.
+- `cargo build --release --locked`: ok; `universal --version`, `doctor`, `languages` run.
+- CI (runs 50696397718 and 50696392301, plus earlier): every job (supply-chain, ubuntu, macOS, windows)
+  concludes `failure` with 0 steps and no runner assigned, so jobs never start. Source/test failures
+  are ruled out for these runs; the cause (likely Actions billing/runner availability or repository
+  Actions settings) cannot be confirmed from the API. Owner action: check Settings → Actions and billing.
+  Linux/macOS/Windows remote results remain UNVERIFIED.
+- `docs/ARCHITECTURE.md` reconciled with the current implementation.
+
+## Still not done (status unchanged)
+
+Phases B (behavioral equivalence harness), C (IR gaps), D (more frontends), E (project conversion breadth),
+F (WASI sandbox, provider kinds), G–K (MCP parity, incremental output reuse, benchmarks), L (fuzzing/property tests),
+M (independent security review), N–O (green CI, release artifacts/attestation), Q–R (reviewed PR, post-merge verification).
