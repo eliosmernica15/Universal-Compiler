@@ -448,5 +448,6 @@ output reuse, release artifacts/attestation, independent security review, review
   class/interface; builtin methods still refused).
 - Backends: Python `Protocol`; Rust `trait` + `impl Trait for Type`, trait-typed parameters as `impl Trait`.
 - Evidence: Node vs generated Python vs generated Rust agree on `run(3|0|2.5)` (`ts_behavior.rs`); IR round-trip/tamper/refusal tests.
-- Still open: interface `extends` in the frontend (IR supports it), generic interfaces/classes, Python `Protocol` as a source,
+- Interface `extends` now supported end to end (Rust emits supertraits and `impl` for each, behavior-tested); extending a non-interface is refused by both backends.
+- Still open: generic interfaces/classes, Python `Protocol` as a source,
   `dyn Trait` for interface-typed fields.

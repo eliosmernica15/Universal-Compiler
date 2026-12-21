@@ -35,7 +35,7 @@ covered separately at the end.
 | Type aliases | P | P | P | |
 | Typed functions | P | P | P | Parameter, return and local types are required. |
 | Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; Methods that assign fields are emitted with `&mut self` (behavior-tested for Python counters); callers need a mutable binding. |
-| Interfaces (method signatures) | P | P | X | TS `interface` with only method signatures is a first-class IR `interface` declaration: Python `Protocol`, Rust `trait` (+ `impl Trait for Type`; parameters become `impl Trait`). Behavior-tested against Node (`ts_behavior.rs`). Rust refuses interface-typed fields/locals/returns, implementing methods that mutate fields, interface `extends`, generics and mixed data+method interfaces. |
+| Interfaces (method signatures) | P | P | X | TS `interface` with only method signatures is a first-class IR `interface` declaration: Python `Protocol`, Rust `trait` (+ `impl Trait for Type`; parameters become `impl Trait`). Behavior-tested against Node (`ts_behavior.rs`). Rust refuses interface-typed fields/locals/returns, implementing methods that mutate fields, generics and mixed data+method interfaces. Interface `extends` is supported. |
 | Inheritance | P | X | X | Python target preserves base ordering; Rust refuses inheritance. |
 | Exceptions (`try`/`catch`/`throw`) | P | X | X | Rust has no exception semantics. |
 | `async`/`await` | P | X | X | TS `async f(): Promise<T>` lowers to an async function returning `T`; behavior-tested against Node via Python `asyncio` (`tests/ts_async.rs`). Rust has no generated async runtime and refuses. Python async is not yet supported as a source. |

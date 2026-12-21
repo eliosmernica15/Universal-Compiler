@@ -227,10 +227,6 @@ fn unsupported_interface_forms_are_refused() {
             "export interface A { n: number; f(): number; }\n",
         ),
         (
-            "interface extends",
-            "interface B { g(): number; }\nexport interface A extends B { f(): number; }\n",
-        ),
-        (
             "generic interface",
             "export interface A<T> { f(): number; }\n",
         ),

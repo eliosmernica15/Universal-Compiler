@@ -64,7 +64,11 @@ export function identity<T>(x: T): T {
   return x;
 }
 
-export interface Shape {
+export interface Named {
+  label(): number;
+}
+
+export interface Shape extends Named {
   area(): number;
   scaled(factor: number): number;
 }
@@ -77,10 +81,13 @@ export class Square implements Shape {
   scaled(factor: number): number {
     return this.side * factor;
   }
+  label(): number {
+    return this.side + 1;
+  }
 }
 
 export function describe(s: Shape): number {
-  return s.area() + s.scaled(2);
+  return s.area() + s.scaled(2) + s.label();
 }
 
 export function run(side: number): number {

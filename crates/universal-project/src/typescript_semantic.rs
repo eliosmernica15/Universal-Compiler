@@ -2218,13 +2218,15 @@ pub fn extract_typescript_semantic_ir(
 }
 
 fn interface_has_methods(node: tree_sitter::Node<'_>) -> bool {
-    node.child_by_field_name("body").is_some_and(|body| {
-        let mut cursor = body.walk();
-        let found = body
-            .children(&mut cursor)
-            .any(|member| member.kind() == "method_signature");
-        found
-    })
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "extends_type_clause")
+        || node.child_by_field_name("body").is_some_and(|body| {
+            let mut cursor = body.walk();
+            let found = body
+                .children(&mut cursor)
+                .any(|member| member.kind() == "method_signature");
+            found
+        })
 }
 
 fn lower_interface_methods(
@@ -2233,13 +2235,36 @@ fn lower_interface_methods(
     declaration_id: &str,
     context: LoweringContext<'_>,
 ) -> Result<InterfaceDeclaration, ProjectError> {
+    let mut extends = Vec::new();
     for child in node.children(&mut node.walk()) {
-        if matches!(child.kind(), "extends_type_clause" | "type_parameters") {
-            return Err(location(
-                file,
-                child,
-                format!("interface feature `{}` is unsupported", child.kind()),
-            ));
+        match child.kind() {
+            "type_parameters" => {
+                return Err(location(
+                    file,
+                    child,
+                    "interface feature `type_parameters` is unsupported",
+                ));
+            }
+            "extends_type_clause" => {
+                for base in child.named_children(&mut child.walk()) {
+                    let name = text(file, base).trim();
+                    let symbol = resolve_type_symbol(
+                        name,
+                        context.types,
+                        context.imports,
+                        context.global_types,
+                    )
+                    .ok_or_else(|| {
+                        location(
+                            file,
+                            base,
+                            format!("unresolved extended interface `{name}`"),
+                        )
+                    })?;
+                    extends.push(symbol.declaration_id);
+                }
+            }
+            _ => {}
         }
     }
     let body = node
@@ -2290,10 +2315,7 @@ fn lower_interface_methods(
             }
         }
     }
-    Ok(InterfaceDeclaration {
-        extends: Vec::new(),
-        members,
-    })
+    Ok(InterfaceDeclaration { extends, members })
 }
 
 fn lower_interface_fields(

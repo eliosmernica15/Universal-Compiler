@@ -337,6 +337,10 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                         format!("{}#methods", declaration.id),
                         method_names.join(","),
                     );
+                    names.insert(
+                        format!("{}#extends", declaration.id),
+                        interface.extends.join(","),
+                    );
                 }
                 DeclarationKind::Variable(_) => {}
             }
@@ -1560,6 +1564,14 @@ fn python_protocol(
     interface: &universal_core::InterfaceDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PluginError> {
+    for id in &interface.extends {
+        if !names.contains_key(&format!("{id}#methods")) {
+            return Err(PluginError::Unsupported(format!(
+                "interface `{}` extends a declaration that is not an interface",
+                declaration.name
+            )));
+        }
+    }
     let mut bases = Vec::new();
     for id in &interface.extends {
         bases.push(names.get(id).cloned().ok_or_else(|| {
@@ -1597,6 +1609,14 @@ fn rust_trait(
     interface: &universal_core::InterfaceDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PluginError> {
+    for id in &interface.extends {
+        if !names.contains_key(&format!("{id}#methods")) {
+            return Err(PluginError::Unsupported(format!(
+                "interface `{}` extends a declaration that is not an interface",
+                declaration.name
+            )));
+        }
+    }
     let mut supertraits = Vec::new();
     for id in &interface.extends {
         supertraits.push(names.get(id).cloned().ok_or_else(|| {
@@ -1949,7 +1969,22 @@ fn rust_class(
     lines.push("    }".to_string());
     // Methods promised by an implemented interface move into `impl Trait for Type`.
     let mut trait_impls: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+    let mut implemented: Vec<String> = Vec::new();
+    fn add_with_supers(id: &str, names: &BTreeMap<String, String>, out: &mut Vec<String>) {
+        if out.iter().any(|existing| existing == id) {
+            return;
+        }
+        if let Some(supers) = names.get(&format!("{id}#extends")) {
+            for parent in supers.split(',').filter(|part| !part.is_empty()) {
+                add_with_supers(parent, names, out);
+            }
+        }
+        out.push(id.to_string());
+    }
     for id in &class.implements {
+        add_with_supers(id, names, &mut implemented);
+    }
+    for id in &implemented {
         let trait_name = names.get(id).ok_or_else(|| {
             PluginError::Unsupported(format!(
                 "unresolved interface implemented by `{}`",
@@ -2019,8 +2054,13 @@ fn order_python_declarations(
 ) -> Result<(), PluginError> {
     let mut bases = BTreeMap::<&str, Vec<&str>>::new();
     for declaration in declarations.iter() {
-        if let DeclarationKind::Class(class) = &declaration.kind {
-            for base in &class.extends {
+        let extends = match &declaration.kind {
+            DeclarationKind::Class(class) => Some(&class.extends),
+            DeclarationKind::Interface(interface) => Some(&interface.extends),
+            _ => None,
+        };
+        if let Some(extends) = extends {
+            for base in extends {
                 if let Some(base_name) = names.get(base) {
                     bases
                         .entry(declaration.name.as_str())
