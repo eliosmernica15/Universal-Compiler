@@ -36,6 +36,8 @@ struct PythonFile {
 #[derive(Clone)]
 struct TypeSymbol {
     declaration_id: String,
+    /// False for enums, whose call syntax is a value lookup, not construction.
+    constructible: bool,
 }
 
 #[derive(Clone)]
@@ -565,6 +567,68 @@ impl<'a> PythonLowering<'a> {
         })
     }
 
+    /// `receiver.method(args)` where the receiver is a local, parameter or `self`
+    /// whose declared type is a user class. Calls on builtin objects (`list.append`,
+    /// `str.upper`, ...) have different semantics in every target and are refused.
+    fn lower_method_call(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        function: tree_sitter::Node<'_>,
+    ) -> Result<Expression, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let object = function
+            .child_by_field_name("object")
+            .ok_or_else(|| python_location(self.file, function, "method call has no receiver"))?;
+        let attribute = function
+            .child_by_field_name("attribute")
+            .ok_or_else(|| python_location(self.file, function, "method call has no name"))?;
+        let receiver_is_user_class = object.kind() == "identifier"
+            && self
+                .resolve_value(text(self.file, object).trim())
+                .is_some_and(|(_, ty)| matches!(ty.kind, TypeRefKind::Named(_)));
+        if !receiver_is_user_class {
+            return Err(python_location(
+                self.file,
+                function,
+                "method calls are supported only on variables typed as a user class",
+            ));
+        }
+        let target = self.lower_expression(object)?;
+        let arguments_node = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+        let mut cursor = arguments_node.walk();
+        let mut arguments = Vec::new();
+        for argument in arguments_node.named_children(&mut cursor) {
+            if matches!(
+                argument.kind(),
+                "keyword_argument" | "list_splat" | "dictionary_splat"
+            ) {
+                return Err(python_location(
+                    self.file,
+                    argument,
+                    "keyword and splat arguments are unsupported",
+                ));
+            }
+            arguments.push(self.lower_expression(argument)?);
+        }
+        Ok(Expression {
+            id: format!("{span:?}::call"),
+            span: span.clone(),
+            kind: ExpressionKind::Call {
+                callee: Box::new(Expression {
+                    id: format!("{span:?}::callee"),
+                    span,
+                    kind: ExpressionKind::Member {
+                        target: Box::new(target),
+                        member: text(self.file, attribute).trim().to_string(),
+                    },
+                }),
+                arguments,
+            },
+        })
+    }
+
     fn lower_expression(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -639,6 +703,9 @@ impl<'a> PythonLowering<'a> {
                 let function = node
                     .child_by_field_name("function")
                     .ok_or_else(|| python_location(self.file, node, "call has no function"))?;
+                if function.kind() == "attribute" {
+                    return self.lower_method_call(node, function);
+                }
                 if function.kind() != "identifier" {
                     return Err(python_location(
                         self.file,
@@ -647,9 +714,25 @@ impl<'a> PythonLowering<'a> {
                     ));
                 }
                 let name = text(self.file, function).trim();
-                let (declaration_id, _) = self.resolve_value(name).ok_or_else(|| {
-                    python_location(self.file, function, format!("unresolved function `{name}`"))
-                })?;
+                let constructed = if self.resolve_value(name).is_none() {
+                    resolve_type_symbol(name, self.types, self.imports, self.global_types)
+                        .filter(|symbol| symbol.constructible)
+                } else {
+                    None
+                };
+                let (declaration_id, _) = match &constructed {
+                    Some(symbol) => (symbol.declaration_id.clone(), None),
+                    None => {
+                        let (id, ty) = self.resolve_value(name).ok_or_else(|| {
+                            python_location(
+                                self.file,
+                                function,
+                                format!("unresolved function `{name}`"),
+                            )
+                        })?;
+                        (id, Some(ty))
+                    }
+                };
                 let arguments_node = node
                     .child_by_field_name("arguments")
                     .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
@@ -668,13 +751,15 @@ impl<'a> PythonLowering<'a> {
                     }
                     arguments.push(self.lower_expression(argument)?);
                 }
-                ExpressionKind::Call {
-                    callee: Box::new(Expression {
-                        id: format!("{span:?}::callee"),
-                        span: span.clone(),
-                        kind: ExpressionKind::Identifier { declaration_id },
-                    }),
-                    arguments,
+                let callee = Box::new(Expression {
+                    id: format!("{span:?}::callee"),
+                    span: span.clone(),
+                    kind: ExpressionKind::Identifier { declaration_id },
+                });
+                if constructed.is_some() {
+                    ExpressionKind::New { callee, arguments }
+                } else {
+                    ExpressionKind::Call { callee, arguments }
                 }
             }
             "binary_operator" => {
@@ -2048,10 +2133,16 @@ pub fn extract_python_semantic_ir(
                 );
             } else {
                 let symbol_id = declaration_id(&module, "type", &name);
+                let header = text(file, declaration)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 types.insert(
                     name,
                     TypeSymbol {
                         declaration_id: symbol_id,
+                        constructible: !header.contains("Enum"),
                     },
                 );
             }

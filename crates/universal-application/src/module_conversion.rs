@@ -1107,7 +1107,11 @@ fn rust_block(
                 }) {
                     return None;
                 }
-                let mutability = if assigned.contains(&binding.id) {
+                // Class instances may receive `&mut self` method calls; the extra `mut`
+                // is harmless (an `unused_mut` warning at worst).
+                let mutability = if assigned.contains(&binding.id)
+                    || matches!(binding_ty.kind, universal_core::TypeRefKind::Named(_))
+                {
                     "mut "
                 } else {
                     ""

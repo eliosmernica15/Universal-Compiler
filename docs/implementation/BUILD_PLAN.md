@@ -377,3 +377,13 @@ output reuse, release artifacts/attestation, independent security review, review
   `__init__`; generated Rust failed to compile (`E0124`). Duplicate derived fields are now skipped.
 - Known limits: Python constructor *calls* inside converted functions are still refused (`unresolved function`);
   aliasing of mutable objects (Python reference semantics vs Rust ownership) has no equivalence evidence.
+
+## Checkpoint: Python constructor and method calls (2026-12-21)
+
+- Python frontend lowers `ClassName(args)` to IR `New` (enums excluded) and `receiver.method(args)` to a member call,
+  only when the receiver is a variable typed as a user class. Calls on builtins (`s.upper()`, `xs.append()`) are refused.
+- Rust backend declares class-typed locals `let mut` so `&mut self` calls compile.
+- Evidence: `tests/behavior.rs::python_class_state_mutation_matches_in_rust` now also compares `make_and_bump`/`describe_after`
+  (construct + mutate + observe) against Python; `python_hazards_are_refused_and_publish_nothing` covers `s.upper()`.
+- Known limits: arity/keyword args are only checked by the generated Rust compiler, not the frontend; passing a class
+  instance by value moves it in Rust (a later use fails to compile rather than aliasing); no enum behavior test yet.

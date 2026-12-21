@@ -174,6 +174,10 @@ fn python_hazards_are_refused_and_publish_nothing() {
             "def f(a: int, b: int) -> int:\n    return a and b\n",
         ),
         (
+            "builtin_method_call",
+            "def f(s: str) -> str:\n    return s.upper()\n",
+        ),
+        (
             "truthiness",
             "def f(a: int) -> str:\n    if a:\n        return \"x\"\n    return \"y\"\n",
         ),
@@ -254,7 +258,7 @@ fn python_class_state_mutation_matches_in_rust() {
     std::fs::copy(fixture.join("app/counter.py"), root.join("counter.py")).unwrap();
     std::fs::write(
         root.join("driver.py"),
-        "from counter import Counter\nc = Counter(2)\nprint(c.increment(3))\nprint(c.increment(-10))\nprint(c.describe())\nprint(c.count)\nd = Counter(0)\nprint(d.describe())\nprint(d.increment(1))\nprint(d.describe())\n",
+        "from counter import Counter\nc = Counter(2)\nprint(c.increment(3))\nprint(c.increment(-10))\nprint(c.describe())\nprint(c.count)\nd = Counter(0)\nprint(d.describe())\nprint(d.increment(1))\nprint(d.describe())\nfrom counter import make_and_bump, describe_after\nprint(make_and_bump(1, 2))\nprint(make_and_bump(-5, 2))\nprint(describe_after(-5, 2))\nprint(describe_after(-5, 9))\n",
     )
     .unwrap();
     let python = Command::new("python3")
@@ -290,7 +294,7 @@ fn python_class_state_mutation_matches_in_rust() {
     );
     std::fs::write(
         root.join("driver.rs"),
-        "use backend::counter::Counter;\nfn main() {\n let mut c = Counter::new(2);\n println!(\"{}\", c.increment(3));\n println!(\"{}\", c.increment(-10));\n println!(\"{}\", c.describe());\n println!(\"{}\", c.count);\n let mut d = Counter::new(0);\n println!(\"{}\", d.describe());\n println!(\"{}\", d.increment(1));\n println!(\"{}\", d.describe());\n}\n",
+        "use backend::counter::{describe_after, make_and_bump, Counter};\nfn main() {\n let mut c = Counter::new(2);\n println!(\"{}\", c.increment(3));\n println!(\"{}\", c.increment(-10));\n println!(\"{}\", c.describe());\n println!(\"{}\", c.count);\n let mut d = Counter::new(0);\n println!(\"{}\", d.describe());\n println!(\"{}\", d.increment(1));\n println!(\"{}\", d.describe());\n println!(\"{}\", make_and_bump(1, 2));\n println!(\"{}\", make_and_bump(-5, 2));\n println!(\"{}\", describe_after(-5, 2));\n println!(\"{}\", describe_after(-5, 9));\n}\n",
     )
     .unwrap();
     let compile = Command::new("rustc")
