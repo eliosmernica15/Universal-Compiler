@@ -67,11 +67,8 @@ fn python_driver() -> String {
     script
 }
 
-fn rust_driver(library: &Path) -> String {
-    let mut script = format!(
-        "#[path = \"{}\"]\nmod backend;\nuse backend::calc::*;\nfn main() {{\n",
-        library.display()
-    );
+fn rust_driver() -> String {
+    let mut script = String::from("use backend::calc::*;\nfn main() {\n");
     for case in CASES {
         let call = case
             .replace("(\"", "(String::from(\"")
@@ -115,19 +112,36 @@ fn python_to_rust_preserves_in_range_integer_loop_recursion_and_string_behavior(
         String::from_utf8_lossy(&python.stderr)
     );
 
-    // Generated Rust, compiled and run.
+    // Generated Rust: compile as a library crate, then link the driver to it.
+    let library = Command::new("rustc")
+        .args(["--edition=2021", "--crate-type=lib", "--crate-name=backend"])
+        .args(["-A", "warnings", "--out-dir"])
+        .arg(&root)
+        .arg(output.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        library.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&library.stderr)
+    );
     let driver = root.join("driver.rs");
-    std::fs::write(&driver, rust_driver(&output.join("backend/lib.rs"))).unwrap();
+    std::fs::write(&driver, rust_driver()).unwrap();
     let binary = root.join("driver_bin");
     let compile = Command::new("rustc")
         .args(["--edition=2021", "-A", "warnings", "-o"])
         .arg(&binary)
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
         .arg(&driver)
         .output()
         .unwrap();
     assert!(
         compile.status.success(),
-        "generated Rust did not compile: {}",
+        "driver did not compile: {}",
         String::from_utf8_lossy(&compile.stderr)
     );
     let rust = Command::new(&binary).output().unwrap();
@@ -178,4 +192,45 @@ fn python_hazards_are_refused_and_publish_nothing() {
         assert!(!output.exists(), "{name}: output was published");
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn python_integer_overflow_fails_loudly_instead_of_wrapping() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("big.py"),
+        "def grow(a: int) -> int:\n    return a * a\n",
+    )
+    .unwrap();
+    let output = root.join("out");
+    let result = convert(&src, &fixture.join("specs/rust.toml"), &output);
+    assert!(result.status.success());
+    let driver = root.join("driver.rs");
+    std::fs::write(
+        &driver,
+        "#[path = \"out/backend/lib.rs\"]\nmod backend;\nfn main() { println!(\"{}\", backend::big::grow(3_037_000_500)); }\n",
+    )
+    .unwrap();
+    let binary = root.join("bin");
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(&binary)
+        .arg(&driver)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&binary).output().unwrap();
+    // Python would print 9223372037000250000; Rust must not print a wrapped value.
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("integer overflow"));
+    assert!(run.stdout.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }
