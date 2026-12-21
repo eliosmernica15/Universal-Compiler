@@ -387,3 +387,11 @@ output reuse, release artifacts/attestation, independent security review, review
   (construct + mutate + observe) against Python; `python_hazards_are_refused_and_publish_nothing` covers `s.upper()`.
 - Known limits: arity/keyword args are only checked by the generated Rust compiler, not the frontend; passing a class
   instance by value moves it in Rust (a later use fails to compile rather than aliasing); no enum behavior test yet.
+
+## Checkpoint: enum member references (2026-12-21)
+
+- Python and TypeScript frontends resolve `Enum.Member` to an IR member access on the enum type; Python and Rust
+  backends render `Enum.Member` / `Enum::Member` (previously "unresolved identifier" refusals).
+- Evidence: `tests/behavior.rs::python_enum_dispatch_matches_in_rust` (Python vs Rust) and the extended
+  `tests/ts_behavior.rs` (Node with `--experimental-transform-types` vs generated Python vs generated Rust, now 17 cases).
+- Limits: only payload-free enums; enum value semantics (`Color.RED.value`, iteration, int-valued TS enums used as numbers) are not modeled.

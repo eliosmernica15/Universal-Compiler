@@ -36,6 +36,7 @@ struct ParsedFile {
 #[derive(Clone)]
 struct TypeSymbol {
     declaration_id: String,
+    is_enum: bool,
 }
 
 #[derive(Clone)]
@@ -671,8 +672,26 @@ impl<'a> FunctionLowering<'a> {
                 let member = node.child_by_field_name("property").ok_or_else(|| {
                     location(self.file, node, "member expression has no property")
                 })?;
+                // `Color.Red`: the object names an enum type, not a value.
+                let enum_type = (target.kind() == "identifier")
+                    .then(|| text(self.file, target).trim().to_string())
+                    .filter(|name| self.resolve_value(name).is_none())
+                    .and_then(|name| {
+                        resolve_type_symbol(&name, self.types, self.imports, self.global_types)
+                    })
+                    .filter(|symbol| symbol.is_enum);
+                let lowered_target = match enum_type {
+                    Some(symbol) => Expression {
+                        id: format!("{:?}::enum", source_span(&self.file.path, target)),
+                        span: source_span(&self.file.path, target),
+                        kind: ExpressionKind::Identifier {
+                            declaration_id: symbol.declaration_id,
+                        },
+                    },
+                    None => self.lower_expression(target)?,
+                };
                 ExpressionKind::Member {
-                    target: Box::new(self.lower_expression(target)?),
+                    target: Box::new(lowered_target),
                     member: text(self.file, member).trim().to_string(),
                 }
             }
@@ -1826,6 +1845,7 @@ pub fn extract_typescript_semantic_ir(
                             name.clone(),
                             TypeSymbol {
                                 declaration_id: declaration_id(&module, "type", name),
+                                is_enum: matches!(plan, DeclarationPlan::Enum(_)),
                             },
                         );
                     }
@@ -1842,6 +1862,7 @@ pub fn extract_typescript_semantic_ir(
                             name.clone(),
                             TypeSymbol {
                                 declaration_id: declaration_id(&module, "class", name),
+                                is_enum: false,
                             },
                         );
                     }

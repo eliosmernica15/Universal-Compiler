@@ -32,3 +32,30 @@ export function classify(x: number): string {
 export function greet(name: string): string {
   return "hello " + name;
 }
+
+export enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+export function pick(n: number): Color {
+  if (n < 0) {
+    return Color.Red;
+  }
+  if (n === 0) {
+    return Color.Green;
+  }
+  return Color.Blue;
+}
+
+export function label(n: number): string {
+  let c: Color = pick(n);
+  if (c === Color.Red) {
+    return "red";
+  }
+  if (c === Color.Green) {
+    return "green";
+  }
+  return "blue";
+}

@@ -679,9 +679,28 @@ impl<'a> PythonLowering<'a> {
                 let attribute = node
                     .child_by_field_name("attribute")
                     .ok_or_else(|| python_location(self.file, node, "attribute has no name"))?;
+                let member = text(self.file, attribute).trim().to_string();
+                // `Color.RED`: the object names an enum type, not a value.
+                let enum_type = (object.kind() == "identifier")
+                    .then(|| text(self.file, object).trim().to_string())
+                    .filter(|name| self.resolve_value(name).is_none())
+                    .and_then(|name| {
+                        resolve_type_symbol(&name, self.types, self.imports, self.global_types)
+                    })
+                    .filter(|symbol| !symbol.constructible);
+                let target = match enum_type {
+                    Some(symbol) => Expression {
+                        id: format!("{span:?}::enum"),
+                        span: span.clone(),
+                        kind: ExpressionKind::Identifier {
+                            declaration_id: symbol.declaration_id,
+                        },
+                    },
+                    None => self.lower_expression(object)?,
+                };
                 ExpressionKind::Member {
-                    target: Box::new(self.lower_expression(object)?),
-                    member: text(self.file, attribute).trim().to_string(),
+                    target: Box::new(target),
+                    member,
                 }
             }
             "subscript" => {

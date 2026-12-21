@@ -32,6 +32,9 @@ fn cases() -> Vec<Case> {
         c("classify", vec![Num(5.0)]),
         c("classify", vec![Num(0.0)]),
         c("classify", vec![Num(-2.0)]),
+        c("label", vec![Num(-3.0)]),
+        c("label", vec![Num(0.0)]),
+        c("label", vec![Num(7.0)]),
         c("greet", vec![Str("world")]),
         c("greet", vec![Str("")]),
     ]
@@ -114,7 +117,7 @@ fn typescript_python_and_rust_agree_on_behavior() {
     }
     std::fs::write(root.join("oracle.ts"), ts).unwrap();
     let node = Command::new("node")
-        .args(["--experimental-strip-types", "--no-warnings"])
+        .args(["--experimental-transform-types", "--no-warnings"])
         .arg(root.join("oracle.ts"))
         .output()
         .unwrap();

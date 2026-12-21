@@ -268,6 +268,8 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                         }
                     }
                     TypeDefinition::Enum { variants } => {
+                        // Marks the id as an enum so `Enum.Variant` renders as a path.
+                        names.insert(format!("{}#enum", declaration.id), String::new());
                         for variant in variants {
                             for field in &variant.fields {
                                 names.insert(field.id.clone(), field.name.clone());
@@ -755,7 +757,15 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             }
         }
         ExpressionKind::Member { target, member } => {
-            format!("{}.{}", rust_expression(target, names)?, member)
+            let separator = match &target.kind {
+                ExpressionKind::Identifier { declaration_id }
+                    if names.contains_key(&format!("{declaration_id}#enum")) =>
+                {
+                    "::"
+                }
+                _ => ".",
+            };
+            format!("{}{separator}{}", rust_expression(target, names)?, member)
         }
         ExpressionKind::Unary { operator, operand } => format!(
             "({}{})",
