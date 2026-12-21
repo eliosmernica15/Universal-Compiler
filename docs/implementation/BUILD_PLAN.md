@@ -359,3 +359,12 @@ output reuse, release artifacts/attestation, independent security review, review
   panics with `integer overflow …` instead of wrapping; verified by `tests/behavior.rs`.
 - FIXED: the `mcp_stdio` flake was a test race (stdin closed before responses were read). Tests now wait for the expected
   response count before closing stdin (`finish()` helper); 0 failures in 6 full-workspace runs under 4-core CPU load.
+
+## Checkpoint: TypeScript behavior oracle (2026-12-21)
+
+- `apps/universal-cli/tests/ts_behavior.rs`: TypeScript run by Node (type stripping) vs generated Python (real interpreter)
+  vs generated Rust (rustc) on 14 cases (loops, recursion, float arithmetic, string concat, branching): all agree.
+  The test skips if `node` is absent. Scope is the fixture's supported subset only; TS truthiness/loose equality etc.
+  remain covered only by refusal tests (`typescript_unsupported`).
+- Phase B status: Python→Rust and TS→{Python,Rust} have executable behavior evidence for their fixture subsets; Python→Rust
+  overflow fails loudly; no behavior harness yet for classes/enums/async/collections.
