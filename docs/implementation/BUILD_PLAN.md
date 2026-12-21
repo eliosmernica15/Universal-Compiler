@@ -403,3 +403,15 @@ output reuse, release artifacts/attestation, independent security review, review
 - Evidence: `tests/behavior.rs::python_list_iteration_matches_in_rust` (iteration, accumulation, list literal, strings) vs Python;
   `xs[0]` is still refused (negative/out-of-range index semantics differ) and covered by the hazard test.
 - Limits: no list mutation (`append`), slicing, comprehensions; list parameters move into Rust callees.
+
+## Checkpoint: generic function declarations (IR, Phase C slice) (2026-12-21)
+
+- IR: `FunctionDeclaration.type_parameters` (`TypeParameter {id,name,span}`), additive and emitted only when non-empty, so
+  existing IR bytes are unchanged; strict deserialization updated; validator registers parameter IDs (uniqueness +
+  type-reference resolution); supported-feature list gains `generic-functions`.
+- TypeScript frontend lowers `function f<A, B>(...)`; constraints (`extends`) and defaults are refused. Backends: Rust `fn f<T>`,
+  Python `TypeVar`.
+- Evidence: `ts_behavior.rs` (identity on number and string vs Node), IR round trip + tamper-detection test in
+  `universal-project/tests/frontend_properties.rs`.
+- Known weakness: type-parameter IDs are validated globally, not scoped to their function. Interfaces/traits as first-class
+  IR declarations, constraints, generic classes, pattern matching and ownership metadata are NOT implemented.

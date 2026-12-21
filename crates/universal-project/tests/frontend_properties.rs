@@ -85,3 +85,36 @@ fn seed_programs_extract_valid_ir() {
         .expect("Python seed must be supported");
     check_ir(&py);
 }
+
+#[test]
+fn generic_function_ir_round_trips_and_rejects_dangling_type_parameter() {
+    let source = "export function identity<T>(x: T): T { return x; }\n";
+    let ir = extract_typescript_semantic_ir(&[("g.ts".to_string(), source.as_bytes().to_vec())])
+        .expect("unconstrained generic functions are supported");
+    check_ir(&ir);
+    let mut json: serde_json::Value = serde_json::to_value(&ir).unwrap();
+    let function = &mut json["modules"][0]["declarations"][0]["kind"];
+    assert_eq!(function["type_parameters"][0]["name"], "T");
+
+    // Dropping the declaration must leave the `T` references invalid, not silently valid.
+    function.as_object_mut().unwrap().remove("type_parameters");
+    let tampered: SemanticIr = serde_json::from_value(json).unwrap();
+    let validation = tampered.validate();
+    assert!(!validation.is_valid());
+    assert!(validation
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "invalid_type_reference"));
+}
+
+#[test]
+fn constrained_generics_are_refused() {
+    for source in [
+        "export function f<T extends string>(x: T): T { return x; }\n",
+        "export function f<T = string>(x: T): T { return x; }\n",
+    ] {
+        let result =
+            extract_typescript_semantic_ir(&[("g.ts".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "constraint/default accepted: {source}");
+    }
+}

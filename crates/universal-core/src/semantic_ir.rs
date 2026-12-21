@@ -10,6 +10,7 @@ pub const SEMANTIC_IR_SUPPORTED_FEATURES: &[&str] = &[
     "expressions",
     "statements",
     "source-spans",
+    "generic-functions",
 ];
 
 /// Structured, language-independent semantic data supplied by a producer.
@@ -64,13 +65,26 @@ fn module_json(module: &SemanticModule) -> serde_json::Value {
 
 fn declaration_json(declaration: &Declaration) -> serde_json::Value {
     let kind = match &declaration.kind {
-        DeclarationKind::Function(function) => serde_json::json!({
-            "kind": "function",
-            "async": function.async_,
-            "parameters": function.parameters.iter().map(parameter_json).collect::<Vec<_>>(),
-            "return_type": type_json(&function.return_type),
-            "body": function.body.as_ref().map(statement_json),
-        }),
+        DeclarationKind::Function(function) => {
+            let mut value = serde_json::json!({
+                "kind": "function",
+                "async": function.async_,
+                "parameters": function.parameters.iter().map(parameter_json).collect::<Vec<_>>(),
+                "return_type": type_json(&function.return_type),
+                "body": function.body.as_ref().map(statement_json),
+            });
+            // Emitted only when present so IR without generics is byte-identical to before.
+            if !function.type_parameters.is_empty() {
+                value["type_parameters"] = serde_json::Value::Array(
+                    function
+                        .type_parameters
+                        .iter()
+                        .map(type_parameter_json)
+                        .collect(),
+                );
+            }
+            value
+        }
         DeclarationKind::Variable(variable) => serde_json::json!({
             "kind": "variable",
             "type": type_json(&variable.ty),
@@ -147,6 +161,14 @@ fn type_definition_json(definition: &TypeDefinition) -> serde_json::Value {
             "variants": variants.iter().map(variant_json).collect::<Vec<_>>(),
         }),
     }
+}
+
+fn type_parameter_json(parameter: &TypeParameter) -> serde_json::Value {
+    serde_json::json!({
+        "id": parameter.id,
+        "name": parameter.name,
+        "span": span_json(&parameter.span),
+    })
 }
 
 fn parameter_json(parameter: &Parameter) -> serde_json::Value {
@@ -551,9 +573,18 @@ pub enum ClassMemberKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionDeclaration {
     pub async_: bool,
+    /// Unconstrained generic parameters (functions only). Constraints are not modeled yet.
+    pub type_parameters: Vec<TypeParameter>,
     pub parameters: Vec<Parameter>,
     pub return_type: TypeRef,
     pub body: Option<Statement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParameter {
+    pub id: String,
+    pub name: String,
+    pub span: SourceSpan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1004,6 +1035,10 @@ impl<'a> Validator<'a> {
     fn collect_declaration(&mut self, declaration: &'a Declaration) {
         match &declaration.kind {
             DeclarationKind::Function(function) => {
+                for type_parameter in &function.type_parameters {
+                    self.register_id(&type_parameter.id, Some(&type_parameter.span));
+                    self.type_ids.insert(&type_parameter.id);
+                }
                 for parameter in &function.parameters {
                     self.register_id(&parameter.id, Some(&parameter.span));
                     self.declaration_ids.insert(&parameter.id);
@@ -1499,7 +1534,14 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
         "function" => {
             ir_reject_unknown(
                 kind_object,
-                &["kind", "async", "parameters", "return_type", "body"],
+                &[
+                    "kind",
+                    "async",
+                    "type_parameters",
+                    "parameters",
+                    "return_type",
+                    "body",
+                ],
                 &kind_path,
             )?;
             DeclarationKind::Function(Box::new(ir_function_fields(kind_object, &kind_path)?))
@@ -1644,8 +1686,26 @@ fn ir_function_fields(
         None | Some(serde_json::Value::Null) => None,
         Some(body) => Some(ir_statement(body, &format!("{path}.body"))?),
     };
+    let type_parameters = match map.get("type_parameters") {
+        None => Vec::new(),
+        Some(_) => ir_array(map, "type_parameters", path)?
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let at = format!("{path}.type_parameters[{index}]");
+                let object = ir_object(value, &at)?;
+                ir_reject_unknown(object, &["id", "name", "span"], &at)?;
+                Ok(TypeParameter {
+                    id: ir_string(object, "id", &at)?,
+                    name: ir_string(object, "name", &at)?,
+                    span: ir_span(object, &at)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    };
     Ok(FunctionDeclaration {
         async_: ir_bool(map, "async", path)?,
+        type_parameters,
         parameters,
         return_type,
         body,
@@ -2430,6 +2490,7 @@ mod tests {
                         span: span(5, 10),
                         kind: DeclarationKind::Function(Box::new(FunctionDeclaration {
                             async_: false,
+                            type_parameters: Vec::new(),
                             parameters: vec![Parameter {
                                 id: "parameter".to_owned(),
                                 name: "item".to_owned(),
@@ -2611,7 +2672,7 @@ mod tests {
                         id: "module::main.ts::function::f".to_owned(),
                         name: "f".to_owned(),
                         span: span(10, 99),
-                        kind: DeclarationKind::Function(Box::new(FunctionDeclaration { async_: false,
+                        kind: DeclarationKind::Function(Box::new(FunctionDeclaration { async_: false, type_parameters: Vec::new(),
                             parameters: vec![Parameter {
                                 id: parameter.clone(),
                                 name: "values".to_owned(),

@@ -59,3 +59,7 @@ export function label(n: number): string {
   }
   return "blue";
 }
+
+export function identity<T>(x: T): T {
+  return x;
+}

@@ -19,8 +19,8 @@ use universal_core::{
     DeclarationKind, Expression, ExpressionKind, Field, FunctionDeclaration, LiteralValue,
     LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr, SemanticIrMetadata,
     SemanticModule, SourceSpan, Statement, StatementKind, SwitchCase, TypeDeclaration,
-    TypeDefinition, TypeRef, TypeRefKind, UnaryOperator, Visibility, SEMANTIC_IR_SCHEMA_VERSION,
-    SEMANTIC_IR_VERSION,
+    TypeDefinition, TypeParameter, TypeRef, TypeRefKind, UnaryOperator, Visibility,
+    SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
 };
 
 use crate::ProjectError;
@@ -1423,11 +1423,43 @@ fn lower_function(
     let parameters_node = node
         .child_by_field_name("parameters")
         .ok_or_else(|| location(file, node, "function has no parameters"))?;
+    // Unconstrained generic parameters become type symbols visible to this function only.
+    let mut local_types = context.types.clone();
+    let mut type_parameters = Vec::new();
+    if let Some(list) = node.child_by_field_name("type_parameters") {
+        let mut cursor = list.walk();
+        for parameter in list.named_children(&mut cursor) {
+            let name_node = parameter
+                .child_by_field_name("name")
+                .ok_or_else(|| location(file, parameter, "type parameter has no name"))?;
+            if parameter.named_child_count() != 1 {
+                return Err(location(
+                    file,
+                    parameter,
+                    "type parameter constraints and defaults are unsupported",
+                ));
+            }
+            let name = text(file, name_node).trim().to_string();
+            let id = format!("{declaration_id}::type_param::{name}");
+            local_types.insert(
+                name.clone(),
+                TypeSymbol {
+                    declaration_id: id.clone(),
+                    is_enum: false,
+                },
+            );
+            type_parameters.push(TypeParameter {
+                id,
+                name,
+                span: source_span(&file.path, parameter),
+            });
+        }
+    }
     let return_type = match node.child_by_field_name("return_type") {
         Some(node) => lower_type(
             file,
             node,
-            context.types,
+            &local_types,
             context.imports,
             context.global_types,
         )?,
@@ -1441,7 +1473,7 @@ fn lower_function(
     let mut lowering = FunctionLowering {
         file,
         function_id: declaration_id,
-        types: context.types,
+        types: &local_types,
         imports: context.imports,
         global_types: context.global_types,
         functions: context.functions,
@@ -1489,7 +1521,7 @@ fn lower_function(
         let ty = lower_type(
             file,
             ty,
-            context.types,
+            &local_types,
             context.imports,
             context.global_types,
         )?;
@@ -1531,6 +1563,7 @@ fn lower_function(
         None => return Err(location(file, node, "function has no body")),
     };
     Ok(FunctionDeclaration {
+        type_parameters,
         async_: node
             .children(&mut node.walk())
             .any(|child| child.kind() == "async"),

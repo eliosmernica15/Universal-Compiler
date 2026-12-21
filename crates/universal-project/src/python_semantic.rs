@@ -1750,6 +1750,7 @@ fn lower_function(
         }),
     };
     Ok(FunctionDeclaration {
+        type_parameters: Vec::new(),
         async_,
         parameters,
         return_type,

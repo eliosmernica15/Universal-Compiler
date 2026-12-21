@@ -30,7 +30,7 @@ covered separately at the end.
 | Arrays as fields and parameters | P | P | R | Rust `Vec<T>`; Python `list[T]`. Python `list[T]` *annotations* are rejected by the frontend (`X`), list literals work. |
 | Map and set type references | R | R | N | IR supports `Map`/`Set`; Rust uses `HashMap`/`HashSet`, which do not preserve insertion order. Iteration-order-sensitive code must be reviewed. |
 | Union types | P | X | X | Python target emits `A | B`; Rust backend refuses unions. |
-| Generic type arguments | R | R | N | Type references are preserved; generic *declarations* and constraints are not implemented. |
+| Generic type arguments | R | R | N | Type references are preserved. Unconstrained generic *function* declarations (`function f<T>`) are lowered (IR `type_parameters`, Rust `<T>`, Python `TypeVar`) and tested against Node; constraints, defaults, generic classes/methods are refused. |
 | Enums | P | P | P | Unit variants. |
 | Type aliases | P | P | P | |
 | Typed functions | P | P | P | Parameter, return and local types are required. |

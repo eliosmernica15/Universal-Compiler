@@ -238,6 +238,9 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
             names.insert(declaration.id.clone(), declaration.name.clone());
             match &declaration.kind {
                 DeclarationKind::Function(function) => {
+                    for type_parameter in &function.type_parameters {
+                        names.insert(type_parameter.id.clone(), type_parameter.name.clone());
+                    }
                     if is_boolean_type(&function.return_type) {
                         record_boolean(&mut names, &declaration.id);
                     }
@@ -1326,11 +1329,19 @@ fn python_function(
             declaration.name
         ))
     })?;
-    let mut lines = vec![format!(
+    let mut lines = Vec::new();
+    if !function.type_parameters.is_empty() {
+        lines.push("from typing import TypeVar".to_string());
+        for parameter in &function.type_parameters {
+            lines.push(format!("{0} = TypeVar(\"{0}\")", parameter.name));
+        }
+        lines.push(String::new());
+    }
+    lines.push(format!(
         "{}def {}({parameters}) -> {return_type}:",
         if function.async_ { "async " } else { "" },
         declaration.name
-    )];
+    ));
     let body = function.body.as_ref().ok_or_else(|| {
         PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
     })?;
@@ -1389,15 +1400,28 @@ fn rust_function(
             declaration.name
         ))
     })?;
+    let generics = if function.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            function
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     let signature = if return_type == "()" {
         format!(
-            "pub {}fn {}({parameters}) {{",
+            "pub {}fn {}{generics}({parameters}) {{",
             if function.async_ { "async " } else { "" },
             declaration.name
         )
     } else {
         format!(
-            "pub {}fn {}({parameters}) -> {return_type} {{",
+            "pub {}fn {}{generics}({parameters}) -> {return_type} {{",
             if function.async_ { "async " } else { "" },
             declaration.name
         )
