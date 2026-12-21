@@ -63,3 +63,27 @@ export function label(n: number): string {
 export function identity<T>(x: T): T {
   return x;
 }
+
+export interface Shape {
+  area(): number;
+  scaled(factor: number): number;
+}
+
+export class Square implements Shape {
+  constructor(public side: number) {}
+  area(): number {
+    return this.side * this.side;
+  }
+  scaled(factor: number): number {
+    return this.side * factor;
+  }
+}
+
+export function describe(s: Shape): number {
+  return s.area() + s.scaled(2);
+}
+
+export function run(side: number): number {
+  const sq: Square = new Square(side);
+  return describe(sq);
+}

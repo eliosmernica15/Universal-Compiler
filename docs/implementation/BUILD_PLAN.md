@@ -439,3 +439,14 @@ output reuse, release artifacts/attestation, independent security review, review
 - Profiling found the module-IR cache serialized the entire IR to JSON on every miss only to measure its size; replaced by a source-size
   estimate. End-to-end Python→Rust conversion of 200 modules: ~0.25 s → ~0.075 s. See `docs/BENCHMARKS.md` (method, flat remaining profile).
 - Phase K remains PARTIAL: no stored baseline/regression gate, no backend/transaction/plugin benchmarks, no incremental output reuse.
+
+## Checkpoint: interfaces as first-class IR declarations (2026-12-21)
+
+- IR: `DeclarationKind::Interface { extends, members }` (bodiless methods only); strict JSON read/write, validator
+  (`invalid_interface_member`, dangling `extends`). Data-only interfaces remain `Type` structs; mixed interfaces are refused.
+- TS frontend: interface method signatures; NEW `receiver.method(args)` calls (receiver must be a variable or `this` typed as a user
+  class/interface; builtin methods still refused).
+- Backends: Python `Protocol`; Rust `trait` + `impl Trait for Type`, trait-typed parameters as `impl Trait`.
+- Evidence: Node vs generated Python vs generated Rust agree on `run(3|0|2.5)` (`ts_behavior.rs`); IR round-trip/tamper/refusal tests.
+- Still open: interface `extends` in the frontend (IR supports it), generic interfaces/classes, Python `Protocol` as a source,
+  `dyn Trait` for interface-typed fields.

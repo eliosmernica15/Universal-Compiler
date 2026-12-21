@@ -39,6 +39,9 @@ fn cases() -> Vec<Case> {
         c("identity", vec![Str("z")]),
         c("greet", vec![Str("world")]),
         c("greet", vec![Str("")]),
+        c("run", vec![Num(3.0)]),
+        c("run", vec![Num(0.0)]),
+        c("run", vec![Num(2.5)]),
     ]
 }
 

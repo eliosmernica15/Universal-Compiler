@@ -149,3 +149,100 @@ fn type_parameter_is_not_visible_outside_its_function() {
         "cross-function type parameter reference was accepted"
     );
 }
+
+const INTERFACE_SOURCE: &str = "export interface Shape { area(): number; }\n\
+export class Sq implements Shape {\n  constructor(public side: number) {}\n  area(): number { return this.side * this.side; }\n}\n\
+export function f(s: Shape): number { return s.area(); }\n";
+
+fn interface_kind(json: &mut serde_json::Value) -> &mut serde_json::Value {
+    json["modules"][0]["declarations"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .map(|declaration| &mut declaration["kind"])
+        .find(|kind| kind["kind"] == "interface")
+        .expect("interface declaration present")
+}
+
+#[test]
+fn interface_ir_round_trips_and_is_strictly_validated() {
+    let ir = extract_typescript_semantic_ir(&[(
+        "i.ts".to_string(),
+        INTERFACE_SOURCE.as_bytes().to_vec(),
+    )])
+    .expect("interfaces with method signatures are supported");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    let round_tripped: SemanticIr = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(round_tripped, ir);
+
+    // Unknown keys on the interface are rejected by the strict deserializer.
+    let mut tampered = json.clone();
+    interface_kind(&mut tampered)["surprise"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<SemanticIr>(tampered).is_err());
+
+    // A dangling `extends` target must fail validation.
+    let mut dangling = json;
+    interface_kind(&mut dangling)["extends"] = serde_json::json!(["nowhere"]);
+    let dangling: SemanticIr = serde_json::from_value(dangling).unwrap();
+    assert!(!dangling.validate().is_valid());
+}
+
+#[test]
+fn interface_with_a_method_body_is_rejected_by_the_validator() {
+    let ir = extract_typescript_semantic_ir(&[(
+        "i.ts".to_string(),
+        INTERFACE_SOURCE.as_bytes().to_vec(),
+    )])
+    .unwrap();
+    let mut json = serde_json::to_value(&ir).unwrap();
+    // Give the bodiless signature a body copied from the class method.
+    let class_body = json["modules"][0]["declarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"]["kind"] == "class")
+        .unwrap()["kind"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "area")
+        .unwrap()["kind"]["body"]
+        .clone();
+    assert!(!class_body.is_null());
+    interface_kind(&mut json)["members"][0]["kind"]["body"] = class_body;
+    let tampered: SemanticIr = serde_json::from_value(json).unwrap();
+    let validation = tampered.validate();
+    assert!(validation
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "invalid_interface_member"));
+}
+
+#[test]
+fn unsupported_interface_forms_are_refused() {
+    for (label, source) in [
+        (
+            "mixed data and methods",
+            "export interface A { n: number; f(): number; }\n",
+        ),
+        (
+            "interface extends",
+            "interface B { g(): number; }\nexport interface A extends B { f(): number; }\n",
+        ),
+        (
+            "generic interface",
+            "export interface A<T> { f(): number; }\n",
+        ),
+        (
+            "builtin method call",
+            "export function f(s: string): number { return s.length(); }\n",
+        ),
+    ] {
+        assert!(
+            extract_typescript_semantic_ir(&[("x.ts".to_string(), source.as_bytes().to_vec())])
+                .is_err(),
+            "{label} should be refused"
+        );
+    }
+}

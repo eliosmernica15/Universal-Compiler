@@ -322,6 +322,22 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                         }
                     }
                 }
+                DeclarationKind::Interface(interface) => {
+                    let mut method_names = Vec::new();
+                    for member in &interface.members {
+                        names.insert(member.id.clone(), member.name.clone());
+                        method_names.push(member.name.clone());
+                        if let ClassMemberKind::Method(function) = &member.kind {
+                            for parameter in &function.parameters {
+                                names.insert(parameter.id.clone(), parameter.name.clone());
+                            }
+                        }
+                    }
+                    names.insert(
+                        format!("{}#methods", declaration.id),
+                        method_names.join(","),
+                    );
+                }
                 DeclarationKind::Variable(_) => {}
             }
         }
@@ -435,6 +451,15 @@ fn python_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String>
     })
 }
 
+fn rust_parameter_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
+    if let TypeRefKind::Named(id) = &ty.kind {
+        if names.contains_key(&format!("{id}#methods")) {
+            return Some(format!("impl {}", names.get(id)?));
+        }
+    }
+    rust_type(ty, names)
+}
+
 fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
     Some(match &ty.kind {
         TypeRefKind::Primitive(PrimitiveType::String) => "String".to_string(),
@@ -443,6 +468,9 @@ fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
         TypeRefKind::Primitive(PrimitiveType::Boolean) => "bool".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Unit) => "()".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Bytes) => "Vec<u8>".to_string(),
+        // A trait is not a sized type: it may only appear as `impl Trait` in a parameter
+        // (see `rust_parameter_type`); fields, locals and returns are refused.
+        TypeRefKind::Named(id) if names.contains_key(&format!("{id}#methods")) => return None,
         TypeRefKind::Named(id) => names.get(id)?.clone(),
         TypeRefKind::Array(inner) => format!("Vec<{}>", rust_type(inner, names)?),
         TypeRefKind::Optional(inner) => format!("Option<{}>", rust_type(inner, names)?),
@@ -1390,7 +1418,7 @@ fn rust_function(
             } else {
                 ""
             };
-            rust_type(&parameter.ty, names)
+            rust_parameter_type(&parameter.ty, names)
                 .map(|ty| format!("{mutability}{}: {}", parameter.name, ty))
                 .ok_or_else(|| {
                     PluginError::Unsupported(format!(
@@ -1496,6 +1524,120 @@ fn python_method(
     if lines.len() == before {
         lines.push(format!("{}pass", "    ".repeat(indent + 1)));
     }
+    Ok(lines)
+}
+
+fn interface_signature_parts(
+    name: &str,
+    function: &universal_core::FunctionDeclaration,
+    render: impl Fn(&TypeRef) -> Option<String>,
+) -> Result<(Vec<String>, String), PluginError> {
+    if function.async_ {
+        return Err(PluginError::Unsupported(format!(
+            "interface method `{name}` is async, which no backend maps to a bodiless signature"
+        )));
+    }
+    let mut parameters = Vec::new();
+    for parameter in &function.parameters {
+        let ty = render(&parameter.ty).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "no type mapping for parameter `{}` of interface method `{name}`",
+                parameter.name
+            ))
+        })?;
+        parameters.push(format!("{}: {}", parameter.name, ty));
+    }
+    let return_type = render(&function.return_type).ok_or_else(|| {
+        PluginError::Unsupported(format!(
+            "no return type mapping for interface method `{name}`"
+        ))
+    })?;
+    Ok((parameters, return_type))
+}
+
+fn python_protocol(
+    declaration: &Declaration,
+    interface: &universal_core::InterfaceDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    let mut bases = Vec::new();
+    for id in &interface.extends {
+        bases.push(names.get(id).cloned().ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "unresolved base of interface `{}`",
+                declaration.name
+            ))
+        })?);
+    }
+    bases.push("Protocol".to_string());
+    let mut lines = vec![format!("class {}({}):", declaration.name, bases.join(", "))];
+    let mut empty = true;
+    for member in &interface.members {
+        let ClassMemberKind::Method(function) = &member.kind else {
+            continue;
+        };
+        let (mut parameters, return_type) =
+            interface_signature_parts(&member.name, function, |ty| python_type(ty, names))?;
+        parameters.insert(0, "self".to_string());
+        lines.push(format!(
+            "    def {}({}) -> {return_type}: ...",
+            member.name,
+            parameters.join(", ")
+        ));
+        empty = false;
+    }
+    if empty {
+        lines.push("    pass".to_string());
+    }
+    Ok(lines)
+}
+
+fn rust_trait(
+    declaration: &Declaration,
+    interface: &universal_core::InterfaceDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    let mut supertraits = Vec::new();
+    for id in &interface.extends {
+        supertraits.push(names.get(id).cloned().ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "unresolved base of interface `{}`",
+                declaration.name
+            ))
+        })?);
+    }
+    let header = if supertraits.is_empty() {
+        format!("pub trait {} {{", declaration.name)
+    } else {
+        format!(
+            "pub trait {}: {} {{",
+            declaration.name,
+            supertraits.join(" + ")
+        )
+    };
+    let mut lines = vec![header];
+    for member in &interface.members {
+        let ClassMemberKind::Method(function) = &member.kind else {
+            continue;
+        };
+        let (mut parameters, return_type) =
+            interface_signature_parts(&member.name, function, |ty| rust_type(ty, names))?;
+        parameters.insert(0, "&self".to_string());
+        if return_type == "()" {
+            lines.push(format!(
+                "    fn {}({});",
+                member.name,
+                parameters.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "    fn {}({}) -> {return_type};",
+                member.name,
+                parameters.join(", ")
+            ));
+        }
+    }
+    lines.push("}".to_string());
     Ok(lines)
 }
 
@@ -1650,7 +1792,7 @@ fn rust_method(
         if parameter.name == "this" {
             continue;
         }
-        let ty = rust_type(&parameter.ty, names).ok_or_else(|| {
+        let ty = rust_parameter_type(&parameter.ty, names).ok_or_else(|| {
             PluginError::Unsupported(format!(
                 "no Rust type mapping for parameter `{}` of `{name}`",
                 parameter.name
@@ -1699,9 +1841,9 @@ fn rust_class(
     class: &universal_core::ClassDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PluginError> {
-    if !class.extends.is_empty() || !class.implements.is_empty() {
+    if !class.extends.is_empty() {
         return Err(PluginError::Unsupported(format!(
-            "Rust backend cannot preserve class inheritance or interface implementation for `{}`",
+            "Rust backend cannot preserve class inheritance for `{}`",
             declaration.name
         )));
     }
@@ -1805,12 +1947,69 @@ fn rust_class(
         lines.push("        }".to_string());
     }
     lines.push("    }".to_string());
+    // Methods promised by an implemented interface move into `impl Trait for Type`.
+    let mut trait_impls: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+    for id in &class.implements {
+        let trait_name = names.get(id).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "unresolved interface implemented by `{}`",
+                declaration.name
+            ))
+        })?;
+        let methods = names
+            .get(&format!("{id}#methods"))
+            .map(|joined| {
+                joined
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "`{}` implements `{trait_name}`, which is not an interface the Rust backend can emit as a trait",
+                    declaration.name
+                ))
+            })?;
+        trait_impls.push((trait_name.clone(), methods));
+    }
+    let in_trait = |name: &str| {
+        trait_impls
+            .iter()
+            .any(|(_, methods)| methods.contains(name))
+    };
     for member in &class.members {
         if let ClassMemberKind::Method(function) = &member.kind {
-            lines.extend(rust_method(&member.name, function, names, 1)?);
+            if !in_trait(&member.name) {
+                lines.extend(rust_method(&member.name, function, names, 1)?);
+            }
         }
     }
     lines.push("}".to_string());
+    for (trait_name, methods) in &trait_impls {
+        lines.push(String::new());
+        lines.push(format!("impl {trait_name} for {} {{", declaration.name));
+        for member in &class.members {
+            let ClassMemberKind::Method(function) = &member.kind else {
+                continue;
+            };
+            if !methods.contains(&member.name) {
+                continue;
+            }
+            if function.body.as_ref().is_some_and(assigns_field) {
+                return Err(PluginError::Unsupported(format!(
+                    "method `{}` of `{}` assigns fields but implements interface `{trait_name}`, whose `&self` signature cannot allow that",
+                    member.name, declaration.name
+                )));
+            }
+            let mut method = rust_method(&member.name, function, names, 1)?;
+            if let Some(first) = method.first_mut() {
+                *first = first.replacen("pub ", "", 1);
+            }
+            lines.extend(method);
+        }
+        lines.push("}".to_string());
+    }
     Ok(lines)
 }
 
@@ -2141,6 +2340,19 @@ fn collect_declaration_references(
                 }
             }
         },
+        DeclarationKind::Interface(interface) => {
+            for base in &interface.extends {
+                references.insert(base.clone());
+            }
+            for member in &interface.members {
+                if let ClassMemberKind::Method(function) = &member.kind {
+                    for parameter in &function.parameters {
+                        collect_type_references(&parameter.ty, references);
+                    }
+                    collect_type_references(&function.return_type, references);
+                }
+            }
+        }
         DeclarationKind::Class(class) => {
             for base in class.extends.iter().chain(class.implements.iter()) {
                 references.insert(base.clone());
@@ -2239,6 +2451,9 @@ fn emit_python_declaration(
         DeclarationKind::Class(class) => {
             lines.extend(python_class(declaration, class, names)?);
         }
+        DeclarationKind::Interface(interface) => {
+            lines.extend(python_protocol(declaration, interface, names)?);
+        }
         DeclarationKind::Variable(variable) => {
             let ty = python_type(&variable.ty, names).ok_or_else(|| {
                 PluginError::Unsupported(format!(
@@ -2302,6 +2517,13 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
             "from dataclasses import dataclass".to_string(),
             "from enum import Enum, auto".to_string(),
         ];
+        if module
+            .declarations
+            .iter()
+            .any(|declaration| matches!(declaration.kind, DeclarationKind::Interface(_)))
+        {
+            lines.push("from typing import Protocol".to_string());
+        }
         let mut references = std::collections::BTreeSet::new();
         for declaration in &module.declarations {
             collect_declaration_references(declaration, &mut references);
@@ -2453,6 +2675,9 @@ fn emit_rust_declaration(
         }
         DeclarationKind::Class(class) => {
             lines.extend(rust_class(declaration, class, names)?);
+        }
+        DeclarationKind::Interface(interface) => {
+            lines.extend(rust_trait(declaration, interface, names)?);
         }
         DeclarationKind::Variable(variable) => {
             let ty = rust_type(&variable.ty, names).ok_or_else(|| {

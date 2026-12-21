@@ -16,11 +16,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use universal_core::{
     BinaryOperator, CatchClause, ClassDeclaration, ClassMember, ClassMemberKind, Declaration,
-    DeclarationKind, Expression, ExpressionKind, Field, FunctionDeclaration, LiteralValue,
-    LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr, SemanticIrMetadata,
-    SemanticModule, SourceSpan, Statement, StatementKind, SwitchCase, TypeDeclaration,
-    TypeDefinition, TypeParameter, TypeRef, TypeRefKind, UnaryOperator, Visibility,
-    SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
+    DeclarationKind, Expression, ExpressionKind, Field, FunctionDeclaration, InterfaceDeclaration,
+    LiteralValue, LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr,
+    SemanticIrMetadata, SemanticModule, SourceSpan, Statement, StatementKind, SwitchCase,
+    TypeDeclaration, TypeDefinition, TypeParameter, TypeRef, TypeRefKind, UnaryOperator,
+    Visibility, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
 };
 
 use crate::ProjectError;
@@ -561,6 +561,70 @@ impl<'a> FunctionLowering<'a> {
         Ok(())
     }
 
+    /// `receiver.method(args)` where `receiver` is a variable (or `this`) typed as a
+    /// user class or interface. Anything else (builtin methods, chained receivers) is refused.
+    fn lower_method_call(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        callee: tree_sitter::Node<'_>,
+        span: SourceSpan,
+    ) -> Result<Expression, ProjectError> {
+        let target = callee
+            .child_by_field_name("object")
+            .ok_or_else(|| location(self.file, callee, "member expression has no object"))?;
+        let method = callee
+            .child_by_field_name("property")
+            .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
+        let receiver_name = match target.kind() {
+            "identifier" => text(self.file, target).trim().to_string(),
+            "this" => "this".to_string(),
+            _ => {
+                return Err(location(
+                    self.file,
+                    callee,
+                    "method calls require a variable or `this` receiver",
+                ))
+            }
+        };
+        let is_user_type = self
+            .resolve_value(&receiver_name)
+            .is_some_and(|(_, ty)| matches!(ty.kind, TypeRefKind::Named(_)));
+        if !is_user_type {
+            return Err(location(
+                self.file,
+                callee,
+                format!(
+                    "method call on `{receiver_name}` is unsupported: only user-defined class or interface receivers are modeled"
+                ),
+            ));
+        }
+        let arguments = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| location(self.file, node, "call expression has no arguments"))?;
+        let mut cursor = arguments.walk();
+        let mut lowered = Vec::new();
+        for argument in arguments.named_children(&mut cursor) {
+            lowered.push(self.lower_expression(argument)?);
+        }
+        let callee_span = source_span(&self.file.path, callee);
+        let target = self.lower_expression(target)?;
+        Ok(Expression {
+            id: format!("{span:?}"),
+            span,
+            kind: ExpressionKind::Call {
+                callee: Box::new(Expression {
+                    id: format!("{callee_span:?}"),
+                    span: callee_span,
+                    kind: ExpressionKind::Member {
+                        target: Box::new(target),
+                        member: text(self.file, method).trim().to_string(),
+                    },
+                }),
+                arguments: lowered,
+            },
+        })
+    }
+
     fn lower_expression(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -718,6 +782,9 @@ impl<'a> FunctionLowering<'a> {
                 let callee = node
                     .child_by_field_name("function")
                     .ok_or_else(|| location(self.file, node, "call expression has no callee"))?;
+                if callee.kind() == "member_expression" {
+                    return self.lower_method_call(node, callee, span);
+                }
                 if callee.kind() != "identifier" {
                     return Err(location(
                         self.file,
@@ -1589,9 +1656,10 @@ fn lower_function(
     }
     let body = match body {
         Some(body) => Some(lowering.lower_statement(body)?),
-        None if node
-            .children(&mut node.walk())
-            .any(|child| child.kind() == "abstract") =>
+        None if node.kind() == "method_signature"
+            || node
+                .children(&mut node.walk())
+                .any(|child| child.kind() == "abstract") =>
         {
             None
         }
@@ -1983,6 +2051,26 @@ pub fn extract_typescript_semantic_ir(
         if let Some(entries) = planned.get(&file.path) {
             for (name, plan) in entries {
                 match plan {
+                    DeclarationPlan::Interface(node) if interface_has_methods(*node) => {
+                        let id = declaration_id(&module_id(&file.path), "type", name);
+                        let interface = lower_interface_methods(
+                            file,
+                            *node,
+                            &id,
+                            LoweringContext {
+                                types: &file_types,
+                                imports: &imports,
+                                global_types: &global_types,
+                                functions: &file_functions,
+                            },
+                        )?;
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Interface(Box::new(interface)),
+                        });
+                    }
                     DeclarationPlan::Interface(node) => {
                         let id = declaration_id(&module_id(&file.path), "type", name);
                         let fields = lower_interface_fields(
@@ -2127,6 +2215,85 @@ pub fn extract_typescript_semantic_ir(
         )));
     }
     Ok(ir)
+}
+
+fn interface_has_methods(node: tree_sitter::Node<'_>) -> bool {
+    node.child_by_field_name("body").is_some_and(|body| {
+        let mut cursor = body.walk();
+        let found = body
+            .children(&mut cursor)
+            .any(|member| member.kind() == "method_signature");
+        found
+    })
+}
+
+fn lower_interface_methods(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+) -> Result<InterfaceDeclaration, ProjectError> {
+    for child in node.children(&mut node.walk()) {
+        if matches!(child.kind(), "extends_type_clause" | "type_parameters") {
+            return Err(location(
+                file,
+                child,
+                format!("interface feature `{}` is unsupported", child.kind()),
+            ));
+        }
+    }
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| location(file, node, "interface has no body"))?;
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for member in body.children(&mut cursor) {
+        match member.kind() {
+            "comment" | "{" | "}" | ";" | "," => {}
+            "method_signature" => {
+                let name_node = member
+                    .child_by_field_name("name")
+                    .ok_or_else(|| location(file, member, "method has no name"))?;
+                if name_node.kind() != "property_identifier" {
+                    return Err(location(
+                        file,
+                        name_node,
+                        "only plain method names are supported",
+                    ));
+                }
+                let name = text(file, name_node).trim().to_string();
+                if member
+                    .children(&mut member.walk())
+                    .any(|child| child.kind() == "?")
+                {
+                    return Err(location(file, member, "optional methods are unsupported"));
+                }
+                let member_id = format!("{declaration_id}::member::{name}");
+                let function = lower_function(file, member, &member_id, context, None)?;
+                members.push(ClassMember {
+                    id: member_id,
+                    name,
+                    span: source_span(&file.path, member),
+                    visibility: Visibility::Public,
+                    kind: ClassMemberKind::Method(function),
+                });
+            }
+            other => {
+                return Err(location(
+                    file,
+                    member,
+                    format!(
+                        "interface member `{other}` cannot be mixed with method signatures; \
+                         split data and behavior into separate interfaces"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(InterfaceDeclaration {
+        extends: Vec::new(),
+        members,
+    })
 }
 
 fn lower_interface_fields(

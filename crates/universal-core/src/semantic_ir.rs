@@ -95,6 +95,11 @@ fn declaration_json(declaration: &Declaration) -> serde_json::Value {
             "kind": "type",
             "definition": type_definition_json(&ty.definition),
         }),
+        DeclarationKind::Interface(interface) => serde_json::json!({
+            "kind": "interface",
+            "extends": interface.extends,
+            "members": interface.members.iter().map(class_member_json).collect::<Vec<_>>(),
+        }),
         DeclarationKind::Class(class) => serde_json::json!({
             "kind": "class",
             "abstract": class.abstract_,
@@ -535,6 +540,17 @@ pub enum DeclarationKind {
     Variable(VariableDeclaration),
     Type(TypeDeclaration),
     Class(Box<ClassDeclaration>),
+    Interface(Box<InterfaceDeclaration>),
+}
+
+/// A named set of method signatures (a TypeScript `interface` with methods, a Rust
+/// `trait`, a Python `Protocol`). Members must be bodiless methods; data-only
+/// interfaces remain `Type` structs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceDeclaration {
+    /// Extended interface declaration IDs.
+    pub extends: Vec<String>,
+    pub members: Vec<ClassMember>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -972,7 +988,9 @@ impl<'a> Validator<'a> {
                 self.declaration_ids.insert(&declaration.id);
                 if matches!(
                     &declaration.kind,
-                    DeclarationKind::Type(_) | DeclarationKind::Class(_)
+                    DeclarationKind::Type(_)
+                        | DeclarationKind::Class(_)
+                        | DeclarationKind::Interface(_)
                 ) {
                     self.type_ids.insert(&declaration.id);
                 }
@@ -1075,6 +1093,30 @@ impl<'a> Validator<'a> {
                     }
                 }
             },
+            DeclarationKind::Interface(interface) => {
+                for reference in &interface.extends {
+                    self.references.push((reference, "type", None));
+                }
+                for member in &interface.members {
+                    self.register_id(&member.id, Some(&member.span));
+                    match &member.kind {
+                        ClassMemberKind::Method(function) if function.body.is_none() => {
+                            for parameter in &function.parameters {
+                                self.register_id(&parameter.id, Some(&parameter.span));
+                                self.declaration_ids.insert(&parameter.id);
+                                self.collect_type(&parameter.ty);
+                            }
+                            self.collect_type(&function.return_type);
+                        }
+                        _ => self.push(
+                            "invalid_interface_member",
+                            "Interface members must be bodiless methods.".to_owned(),
+                            Some(member.id.clone()),
+                            Some(member.span.clone()),
+                        ),
+                    }
+                }
+            }
             DeclarationKind::Class(class) => {
                 for reference in class.extends.iter().chain(class.implements.iter()) {
                     self.references.push((reference, "type", None));
@@ -1593,6 +1635,19 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
                 abstract_: ir_bool(kind_object, "abstract", &kind_path)?,
                 extends: ir_string_array(kind_object, "extends", &kind_path)?,
                 implements: ir_string_array(kind_object, "implements", &kind_path)?,
+                members: ir_array(kind_object, "members", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, member)| {
+                        ir_class_member(member, &format!("{kind_path}.members[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }))
+        }
+        "interface" => {
+            ir_reject_unknown(kind_object, &["kind", "extends", "members"], &kind_path)?;
+            DeclarationKind::Interface(Box::new(InterfaceDeclaration {
+                extends: ir_string_array(kind_object, "extends", &kind_path)?,
                 members: ir_array(kind_object, "members", &kind_path)?
                     .iter()
                     .enumerate()
