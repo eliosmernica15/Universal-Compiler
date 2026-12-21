@@ -234,3 +234,85 @@ fn python_integer_overflow_fails_loudly_instead_of_wrapping() {
     assert!(run.stdout.is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn python_class_state_mutation_matches_in_rust() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let output = root.join("rust");
+    let result = convert(
+        &fixture.join("app"),
+        &fixture.join("specs/rust.toml"),
+        &output,
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    std::fs::copy(fixture.join("app/counter.py"), root.join("counter.py")).unwrap();
+    std::fs::write(
+        root.join("driver.py"),
+        "from counter import Counter\nc = Counter(2)\nprint(c.increment(3))\nprint(c.increment(-10))\nprint(c.describe())\nprint(c.count)\nd = Counter(0)\nprint(d.describe())\nprint(d.increment(1))\nprint(d.describe())\n",
+    )
+    .unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("driver.py"))
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+
+    let library = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(output.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    std::fs::write(
+        root.join("driver.rs"),
+        "use backend::counter::Counter;\nfn main() {\n let mut c = Counter::new(2);\n println!(\"{}\", c.increment(3));\n println!(\"{}\", c.increment(-10));\n println!(\"{}\", c.describe());\n println!(\"{}\", c.count);\n let mut d = Counter::new(0);\n println!(\"{}\", d.describe());\n println!(\"{}\", d.increment(1));\n println!(\"{}\", d.describe());\n}\n",
+    )
+    .unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(root.join("bin")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&rust.stdout),
+        String::from_utf8_lossy(&python.stdout)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

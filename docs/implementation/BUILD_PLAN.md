@@ -368,3 +368,12 @@ output reuse, release artifacts/attestation, independent security review, review
   remain covered only by refusal tests (`typescript_unsupported`).
 - Phase B status: Python→Rust and TS→{Python,Rust} have executable behavior evidence for their fixture subsets; Python→Rust
   overflow fails loudly; no behavior harness yet for classes/enums/async/collections.
+
+## Checkpoint: stateful classes (2026-12-21)
+
+- Rust backend: methods that assign fields now take `&mut self` (previously refused). Verified by
+  `tests/behavior.rs::python_class_state_mutation_matches_in_rust` (Python vs compiled Rust, 7 observations).
+- BUG FIXED (found by that test): Python frontend declared a field twice when it was both annotated and assigned in
+  `__init__`; generated Rust failed to compile (`E0124`). Duplicate derived fields are now skipped.
+- Known limits: Python constructor *calls* inside converted functions are still refused (`unresolved function`);
+  aliasing of mutable objects (Python reference semantics vs Rust ownership) has no equivalence evidence.

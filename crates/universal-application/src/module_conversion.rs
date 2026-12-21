@@ -1597,7 +1597,10 @@ fn rust_method(
         )));
     }
     let prefix = "    ".repeat(indent);
-    let mut parameters = vec!["&self".to_string()];
+    // A method that assigns fields needs exclusive access to its receiver.
+    let mutates_fields = function.body.as_ref().is_some_and(assigns_field);
+    let receiver = if mutates_fields { "&mut self" } else { "&self" };
+    let mut parameters = vec![receiver.to_string()];
     for parameter in &function.parameters {
         if parameter.name == "this" {
             continue;
@@ -1629,11 +1632,6 @@ fn rust_method(
         .body
         .as_ref()
         .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
-    if assigns_field(body) {
-        return Err(PluginError::Unsupported(format!(
-            "Rust backend cannot mutate fields through `&self` in method `{name}`"
-        )));
-    }
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
     rust_block(
@@ -3908,11 +3906,15 @@ export function classify(value: number): string {
             "export class Accumulator {\n  constructor(public total: number) {\n  }\n  public add(amount: number): number {\n    this.total = this.total + amount;\n    return this.total;\n  }\n}\n",
         )
         .unwrap();
-        let error = UniversalApplication
+        // Field mutation is lowered to an exclusive `&mut self` receiver.
+        UniversalApplication
             .convert_typescript_module_for_spec(&source, &spec(), &root.join("mutation"))
-            .unwrap_err();
-        assert!(error.to_string().contains("mutate fields"), "{error}");
-        assert!(!root.join("mutation").exists());
+            .unwrap();
+        let generated = fs::read_dir(root.join("mutation/shared"))
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+            .collect::<String>();
+        assert!(generated.contains("fn add(&mut self"), "{generated}");
 
         fs::remove_dir_all(root).unwrap();
     }

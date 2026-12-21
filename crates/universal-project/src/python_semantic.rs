@@ -1772,7 +1772,15 @@ fn lower_class(
                 )?;
                 if name == "__init__" {
                     let (function, derived_fields) = fold_constructor(function, &member_id)?;
-                    members.extend(derived_fields);
+                    // `x: int` plus `self.x = x` describes one field, not two.
+                    for derived in derived_fields {
+                        if !members.iter().any(|existing| {
+                            existing.name == derived.name
+                                && matches!(existing.kind, ClassMemberKind::Field { .. })
+                        }) {
+                            members.push(derived);
+                        }
+                    }
                     members.push(ClassMember {
                         id: member_id,
                         name,

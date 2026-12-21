@@ -34,7 +34,7 @@ covered separately at the end.
 | Enums | P | P | P | Unit variants. |
 | Type aliases | P | P | P | |
 | Typed functions | P | P | P | Parameter, return and local types are required. |
-| Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; `&self` methods cannot mutate fields (`X`). |
+| Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; Methods that assign fields are emitted with `&mut self` (behavior-tested for Python counters); callers need a mutable binding. |
 | Inheritance | P | X | X | Python target preserves base ordering; Rust refuses inheritance. |
 | Exceptions (`try`/`catch`/`throw`) | P | X | X | Rust has no exception semantics. |
 | `async`/`await` | P | X | X | Rust has no generated async runtime. |
