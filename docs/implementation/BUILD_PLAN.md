@@ -433,3 +433,9 @@ output reuse, release artifacts/attestation, independent security review, review
 - Not modeled: concurrency (`Promise.all`), rejection/exception propagation, event-loop ordering, Python `async def` as a source.
 - IR serialization speed was investigated and deliberately NOT changed: ~735 KB for 100 small modules in ~46 ms is allocation-bound
   by the `serde_json::Value` tree; a streaming rewrite must preserve sorted key order (fingerprints depend on it).
+
+## Checkpoint: conversion performance (2026-12-21)
+
+- Profiling found the module-IR cache serialized the entire IR to JSON on every miss only to measure its size; replaced by a source-size
+  estimate. End-to-end Python→Rust conversion of 200 modules: ~0.25 s → ~0.075 s. See `docs/BENCHMARKS.md` (method, flat remaining profile).
+- Phase K remains PARTIAL: no stored baseline/regression gate, no backend/transaction/plugin benchmarks, no incremental output reuse.

@@ -71,6 +71,8 @@ struct ConversionHooks<'a, C, P> {
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
 const MAX_MODULE_IR_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Conservative estimate of cached IR bytes per source byte (see `cached_module_ir`).
+const IR_BYTES_PER_SOURCE_BYTE: usize = 64;
 
 struct ModuleIrCacheEntry {
     key: String,
@@ -111,9 +113,14 @@ fn extract_module_ir_cached(
         "python" => universal_project::extract_python_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
-    let serialized_size = serde_json::to_vec(&ir)
-        .map_err(|error| universal_project::ProjectError::Scan(error.to_string()))?
-        .len();
+    // Memory bound for the cache. Serializing the whole IR just to measure it cost more
+    // than extracting it, so estimate from the sources instead: the IR grows with source
+    // size (measured ~22x as JSON for typical code, worst case well under 100x in memory).
+    let serialized_size = sources
+        .iter()
+        .map(|(_, bytes)| bytes.len())
+        .sum::<usize>()
+        .saturating_mul(IR_BYTES_PER_SOURCE_BYTE);
     if serialized_size > MAX_MODULE_IR_CACHE_BYTES {
         return Ok((ir, "bypass-oversized"));
     }

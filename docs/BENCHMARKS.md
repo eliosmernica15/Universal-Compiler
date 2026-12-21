@@ -27,3 +27,19 @@ Each workload runs 30 times after one warm-up; min / median / p95 / max are repo
 - IR **serialization is ~8x slower than parsing the source** and has a wide p95: it builds an intermediate
   `serde_json::Value` tree. This is the first optimization target if IR is persisted or cached at scale.
 - Not yet benchmarked: backends, transactions, plugin invocation, cache hit/miss, multi-target generation, discovery.
+
+## End-to-end conversion (CLI, release build)
+
+Measured with `date`-based wall clock, 3 runs each, same container as above (Python → Rust, 200 modules / 600 declarations,
+~210 output files incl. manifest, provenance and report):
+
+| Version | convert, 200 modules | `--version` startup |
+|---|---|---|
+| Before | ~0.25 s | 3 ms |
+| After removing whole-IR JSON serialization used only to size the module cache | ~0.075 s (3.3x faster) | 3 ms |
+
+For scale, `rustc --emit=metadata` on the generated 200-module crate takes ~0.48 s, so conversion is not the bottleneck.
+
+Remaining profile (callgrind, 40 modules) is flat: tree-sitter parsing ~15%, then `memset`, SipHash (`HashMap`), SHA-256 (fingerprints),
+and allocation. No single dominant hotspot remains; further gains need targeted work (e.g. a faster hasher, fewer clones).
+The cache size bound is now an estimate (64 bytes of IR per source byte) instead of an exact serialized size.
