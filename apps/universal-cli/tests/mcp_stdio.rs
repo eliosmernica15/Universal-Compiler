@@ -14,6 +14,37 @@ fn temporary_root() -> std::path::PathBuf {
     root.canonicalize().unwrap()
 }
 
+/// Waits for `expected` stdout lines BEFORE closing stdin, then shuts the server
+/// down. Closing stdin immediately after writing requests races in-flight
+/// handlers on a loaded machine; real clients keep the pipe open.
+fn finish(mut child: std::process::Child, expected: usize) -> std::process::Output {
+    use std::io::BufRead;
+    let stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if sender.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    while lines.len() < expected {
+        match receiver.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(line) => lines.push(line),
+            Err(_) => break,
+        }
+    }
+    drop(child.stdin.take());
+    // Drain anything emitted during shutdown (an unexpected extra line fails the count assert).
+    while let Ok(line) = receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+        lines.push(line);
+    }
+    let mut output = child.wait_with_output().unwrap();
+    output.stdout = lines.join("\n").into_bytes();
+    output
+}
+
 #[test]
 fn stdio_protocol_initializes_and_serves_tools_and_resources() {
     let root = temporary_root();
@@ -252,7 +283,7 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         }
     }
 
-    let output = child.wait_with_output().unwrap();
+    let output = finish(child, 34);
     assert!(
         output.status.success(),
         "MCP process failed: {}",
@@ -630,7 +661,7 @@ fn mcp_history_tool_lists_reports_within_the_startup_root() {
         .unwrap();
     }
 
-    let output = child.wait_with_output().unwrap();
+    let output = finish(child, 3);
     assert!(output.status.success());
     let responses = String::from_utf8(output.stdout)
         .unwrap()
@@ -701,7 +732,7 @@ fn stdio_server_bounds_request_lines_and_recovers_for_the_next_request() {
         .unwrap();
     }
 
-    let output = child.wait_with_output().unwrap();
+    let output = finish(child, 1);
     assert!(output.status.success());
     let responses = String::from_utf8(output.stdout)
         .unwrap()

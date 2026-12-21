@@ -357,7 +357,5 @@ output reuse, release artifacts/attestation, independent security review, review
 
 - Generated Rust `+ - *` now go through a private per-module checked adapter (`numeric`), so integer overflow
   panics with `integer overflow …` instead of wrapping; verified by `tests/behavior.rs`.
-- KNOWN FLAKE (OPEN): `apps/universal-cli/tests/mcp_stdio.rs::stdio_protocol_initializes_and_serves_tools_and_resources`
-  writes all requests then closes stdin; under heavy parallel test load the server can exit on EOF before all 34
-  responses are emitted (passes 6/6 in isolation, failed about 1 in 5 full-workspace runs). Fix needed: have the test
-  (or the server) wait for outstanding responses before treating EOF as shutdown. Not yet fixed.
+- FIXED: the `mcp_stdio` flake was a test race (stdin closed before responses were read). Tests now wait for the expected
+  response count before closing stdin (`finish()` helper); 0 failures in 6 full-workspace runs under 4-core CPU load.
