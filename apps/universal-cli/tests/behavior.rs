@@ -1,0 +1,181 @@
+//! Behavioral-equivalence tests for the Python -> Rust conversion.
+//!
+//! The original Python is run with the real interpreter and the generated Rust
+//! is compiled and run with `rustc`; both print the same lines, which must be
+//! identical. The interpreter and compiler are used only as test oracles.
+//! Constructs without a semantics-preserving mapping must be refused without
+//! publishing any output.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn temporary_root() -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        ".universal-behavior-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    root
+}
+
+fn convert(source: &Path, spec: &Path, output: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args(["convert"])
+        .arg(source)
+        .arg("--spec")
+        .arg(spec)
+        .arg("--output")
+        .arg(output)
+        .arg("--json")
+        .output()
+        .unwrap()
+}
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python_behavior")
+}
+
+const CASES: &[&str] = &[
+    "total_of(0)",
+    "total_of(1)",
+    "total_of(100)",
+    "fib(0)",
+    "fib(1)",
+    "fib(15)",
+    "power(2, 0)",
+    "power(2, 10)",
+    "power(-3, 3)",
+    "power(7, 0)",
+    "classify(5)",
+    "classify(0)",
+    "classify(-5)",
+    "greet(\"world\")",
+    "greet(\"\")",
+];
+
+/// Python and Rust spell calls identically for these cases, except that Rust
+/// needs `&str` string arguments to be owned and prints with `{}`.
+fn python_driver() -> String {
+    let mut script = String::from("from calc import *\n");
+    for case in CASES {
+        script.push_str(&format!("print({case})\n"));
+    }
+    script
+}
+
+fn rust_driver(library: &Path) -> String {
+    let mut script = format!(
+        "#[path = \"{}\"]\nmod backend;\nuse backend::calc::*;\nfn main() {{\n",
+        library.display()
+    );
+    for case in CASES {
+        let call = case
+            .replace("(\"", "(String::from(\"")
+            .replace("\")", "\"))");
+        script.push_str(&format!("    println!(\"{{}}\", {call});\n"));
+    }
+    script.push_str("}\n");
+    script
+}
+
+#[test]
+fn python_to_rust_preserves_in_range_integer_loop_recursion_and_string_behavior() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let output = root.join("rust");
+    let result = convert(
+        &fixture.join("app"),
+        &fixture.join("specs/rust.toml"),
+        &output,
+    );
+    assert!(
+        result.status.success(),
+        "conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    // Oracle: the real Python interpreter on the original source.
+    let python_file = root.join("driver.py");
+    std::fs::write(&python_file, python_driver()).unwrap();
+    std::fs::copy(fixture.join("app/calc.py"), root.join("calc.py")).unwrap();
+    let python = Command::new("python3")
+        .args(["-B"])
+        .arg(&python_file)
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+
+    // Generated Rust, compiled and run.
+    let driver = root.join("driver.rs");
+    std::fs::write(&driver, rust_driver(&output.join("backend/lib.rs"))).unwrap();
+    let binary = root.join("driver_bin");
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(&binary)
+        .arg(&driver)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(&binary).output().unwrap();
+    assert!(rust.status.success());
+
+    assert_eq!(
+        String::from_utf8_lossy(&rust.stdout),
+        String::from_utf8_lossy(&python.stdout),
+        "generated Rust behaves differently from the Python source"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_hazards_are_refused_and_publish_nothing() {
+    let fixture = fixture_dir();
+    // Each construct has Python semantics that Rust would silently change.
+    let hazards: &[(&str, &str)] = &[
+        (
+            "modulo",
+            "def f(a: int, b: int) -> int:\n    return a % b\n",
+        ),
+        (
+            "floor_div",
+            "def f(a: int, b: int) -> int:\n    return a // b\n",
+        ),
+        (
+            "operand_returning_and",
+            "def f(a: int, b: int) -> int:\n    return a and b\n",
+        ),
+        (
+            "truthiness",
+            "def f(a: int) -> str:\n    if a:\n        return \"x\"\n    return \"y\"\n",
+        ),
+    ];
+    for (name, source) in hazards {
+        let root = temporary_root();
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("m.py"), source).unwrap();
+        let output = root.join("out");
+        let result = convert(&src, &fixture.join("specs/rust.toml"), &output);
+        assert!(
+            !result.status.success(),
+            "{name}: hazardous construct was converted"
+        );
+        assert!(!output.exists(), "{name}: output was published");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

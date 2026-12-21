@@ -1161,6 +1161,7 @@ dependencies = [
 name = "universal-config"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "toml",
  "universal-core",
@@ -1207,6 +1208,7 @@ name = "universal-project"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "proptest",
  "serde_json",
  "sha2",
  "toml",

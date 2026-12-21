@@ -330,3 +330,25 @@ verification.
 Phases B (behavioral equivalence harness), C (IR gaps), D (more frontends), E (project conversion breadth),
 F (WASI sandbox, provider kinds), G–K (MCP parity, incremental output reuse, benchmarks), L (fuzzing/property tests),
 M (independent security review), N–O (green CI, release artifacts/attestation), Q–R (reviewed PR, post-merge verification).
+
+## Checkpoint: verification infrastructure (Linux, Rust 1.97.0, 2026-12-21)
+
+Added and passing (179 tests, 37 suites; fmt, Clippy `-D warnings`, deny, audit clean):
+
+- **Phase B (partial):** `tests/behavior.rs` runs Python source (real `python3`) against the generated Rust
+  (compiled with `rustc`) and compares stdout across 15 cases (loops, recursion, int arithmetic, strings);
+  `%`, `//`, operand-returning `and` and truthiness are verified to be refused with nothing published.
+  Still OPEN: integer overflow (Python bigint vs `i64`) is documented, not preserved; TS→Rust/Python
+  have executable/compile evidence only (`tests/fixtures.rs`), not a comparison harness.
+- **Phases C/L (partial):** proptest properties for frontends (no panic, deterministic, valid IR + round trip),
+  spec TOML parsing, plus existing IR property tests. `fuzz/` holds cargo-fuzz targets that were NOT run
+  (need nightly + Unix).
+- **Phase M (partial):** `tests/adversarial.rs` and `docs/THREAT-MODEL.md`. Plugin OS sandboxing, Windows
+  reparse-point/case-folding tests, journal/cache tampering remain OPEN.
+- **Phase K (partial):** `tests/determinism.rs` asserts byte-identical repeated conversions. No statistical benchmarks.
+- **Phase N (partial):** CI workflow now has least-privilege permissions, concurrency and `--locked`.
+  Third-party actions are not SHA-pinned (could not be resolved from this environment); CI jobs still do not start.
+
+OPEN (no implementation yet): generic/trait/pattern IR nodes, further frontends (JavaScript, Go, …),
+framework/build/formatter provider dispatch, WASI sandbox, toolchain/dependency installation, incremental
+output reuse, release artifacts/attestation, independent security review, reviewed PR and post-merge verification.

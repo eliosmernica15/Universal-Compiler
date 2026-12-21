@@ -1,0 +1,87 @@
+//! Property and robustness tests for the TypeScript and Python frontends.
+//!
+//! Invariants: arbitrary or mutated input never panics; extraction is
+//! deterministic; any IR a frontend does produce validates and survives a
+//! strict JSON round trip.
+
+use proptest::prelude::*;
+use universal_core::SemanticIr;
+use universal_project::{extract_python_semantic_ir, extract_typescript_semantic_ir};
+
+const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
+export enum Role { Admin, Member }\n\
+export function total(a: number, b: number): number {\n  let t: number = a;\n  while (t < b) { t = t + 1; }\n  return t;\n}\n\
+export class Box { constructor(public value: number) {} get(): number { return this.value; } }\n";
+
+const PY_SEED: &str = "from dataclasses import dataclass\nfrom enum import Enum, auto\n\n\
+class Status(Enum):\n    OPEN = auto()\n\n\
+@dataclass\nclass Order:\n    id: str\n    total: int\n\n\
+def total_of(value: int) -> int:\n    total: int = 0\n    while value > 0:\n        total = total + value\n        value = value - 1\n    return total\n";
+
+fn check_ir(ir: &SemanticIr) {
+    assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
+    let json = serde_json::to_string(ir).unwrap();
+    let back: SemanticIr = serde_json::from_str(&json).unwrap();
+    assert_eq!(serde_json::to_string(&back).unwrap(), json);
+}
+
+/// Replace a random byte range of `seed` with arbitrary text.
+fn mutate(seed: &str, start: usize, len: usize, insert: &str) -> String {
+    let bytes = seed.as_bytes();
+    let start = start % (bytes.len() + 1);
+    let end = (start + len % 24).min(bytes.len());
+    let mut out = bytes[..start].to_vec();
+    out.extend_from_slice(insert.as_bytes());
+    out.extend_from_slice(&bytes[end..]);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn typescript_never_panics_and_is_deterministic(
+        start in 0usize..400, len in 0usize..24, insert in "\\PC{0,16}"
+    ) {
+        let source = mutate(TS_SEED, start, len, &insert);
+        let input = vec![("m.ts".to_string(), source.into_bytes())];
+        let first = extract_typescript_semantic_ir(&input);
+        let second = extract_typescript_semantic_ir(&input);
+        prop_assert_eq!(first.is_ok(), second.is_ok());
+        if let (Ok(a), Ok(b)) = (first, second) {
+            prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+            check_ir(&a);
+        }
+    }
+
+    #[test]
+    fn python_never_panics_and_is_deterministic(
+        start in 0usize..400, len in 0usize..24, insert in "\\PC{0,16}"
+    ) {
+        let source = mutate(PY_SEED, start, len, &insert);
+        let input = vec![("m.py".to_string(), source.into_bytes())];
+        let first = extract_python_semantic_ir(&input);
+        let second = extract_python_semantic_ir(&input);
+        prop_assert_eq!(first.is_ok(), second.is_ok());
+        if let (Ok(a), Ok(b)) = (first, second) {
+            prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+            check_ir(&a);
+        }
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic_either_frontend(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
+        let _ = extract_typescript_semantic_ir(&[("m.ts".to_string(), bytes.clone())]);
+        let _ = extract_python_semantic_ir(&[("m.py".to_string(), bytes)]);
+    }
+}
+
+#[test]
+fn seed_programs_extract_valid_ir() {
+    let ts = extract_typescript_semantic_ir(&[("m.ts".to_string(), TS_SEED.as_bytes().to_vec())])
+        .expect("TypeScript seed must be supported");
+    check_ir(&ts);
+    let py = extract_python_semantic_ir(&[("m.py".to_string(), PY_SEED.as_bytes().to_vec())])
+        .expect("Python seed must be supported");
+    check_ir(&py);
+}

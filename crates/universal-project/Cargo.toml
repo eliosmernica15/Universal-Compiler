@@ -15,3 +15,6 @@ hex.workspace = true
 tree-sitter.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-python.workspace = true
+
+[dev-dependencies]
+proptest = "1"
