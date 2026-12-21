@@ -395,3 +395,11 @@ output reuse, release artifacts/attestation, independent security review, review
 - Evidence: `tests/behavior.rs::python_enum_dispatch_matches_in_rust` (Python vs Rust) and the extended
   `tests/ts_behavior.rs` (Node with `--experimental-transform-types` vs generated Python vs generated Rust, now 17 cases).
 - Limits: only payload-free enums; enum value semantics (`Color.RED.value`, iteration, int-valued TS enums used as numbers) are not modeled.
+
+## Checkpoint: Python `list[T]` (2026-12-21)
+
+- BUG FIXED: the Python frontend rejected every `list[int]`-style annotation (`generic_type` node from the current
+  tree-sitter-python grammar was unhandled), so list-typed Python never converted. `list/set/dict[...]` annotations now lower.
+- Evidence: `tests/behavior.rs::python_list_iteration_matches_in_rust` (iteration, accumulation, list literal, strings) vs Python;
+  `xs[0]` is still refused (negative/out-of-range index semantics differ) and covered by the hazard test.
+- Limits: no list mutation (`append`), slicing, comprehensions; list parameters move into Rust callees.

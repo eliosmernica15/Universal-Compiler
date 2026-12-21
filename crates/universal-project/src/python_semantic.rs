@@ -350,12 +350,22 @@ fn lower_type(
             }
         }
         "none" => TypeRefKind::Primitive(PrimitiveType::Unit),
-        "subscript" => {
-            let value = node
-                .child_by_field_name("value")
-                .ok_or_else(|| python_location(file, node, "generic type has no name"))?;
-            let slice = node
-                .child_by_field_name("subscript")
+        "subscript" | "generic_type" => {
+            // Newer grammars parse `list[int]` in an annotation as `generic_type`
+            // (name + `type_parameter`); expression-style annotations use `subscript`.
+            let (value, slice) = if node.kind() == "generic_type" {
+                let mut cursor = node.walk();
+                let mut children = node.named_children(&mut cursor);
+                (children.next(), children.next())
+            } else {
+                (
+                    node.child_by_field_name("value"),
+                    node.child_by_field_name("subscript"),
+                )
+            };
+            let value =
+                value.ok_or_else(|| python_location(file, node, "generic type has no name"))?;
+            let slice = slice
                 .ok_or_else(|| python_location(file, node, "generic type has no arguments"))?;
             let name = annotation_name(file, value, imports).ok_or_else(|| {
                 python_location(file, value, "generic type name is not resolvable")
@@ -365,7 +375,7 @@ fn lower_type(
                 let children = slice.named_children(&mut cursor).collect::<Vec<_>>();
                 if children.is_empty() {
                     vec![slice]
-                } else if slice.kind() == "tuple" {
+                } else if slice.kind() == "tuple" || slice.kind() == "type_parameter" {
                     children
                 } else {
                     vec![slice]

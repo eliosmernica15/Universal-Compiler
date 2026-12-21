@@ -181,6 +181,10 @@ fn python_hazards_are_refused_and_publish_nothing() {
             "def f(s: str) -> str:\n    return s.upper()\n",
         ),
         (
+            "list_index",
+            "def f(xs: list[int]) -> int:\n    return xs[0]\n",
+        ),
+        (
             "truthiness",
             "def f(a: int) -> str:\n    if a:\n        return \"x\"\n    return \"y\"\n",
         ),
@@ -400,6 +404,97 @@ fn python_enum_dispatch_matches_in_rust() {
     assert_eq!(
         String::from_utf8_lossy(&python.stdout),
         "red\ngreen\nblue\n"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_list_iteration_matches_in_rust() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let output = root.join("rust");
+    let result = convert(
+        &fixture.join("app"),
+        &fixture.join("specs/rust.toml"),
+        &output,
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::copy(fixture.join("app/lists.py"), root.join("lists.py")).unwrap();
+    // (python expression, rust expression); both print identically via Debug/str.
+    let cases = [
+        ("total([])", "total(vec![])"),
+        ("total([1, 2, 3, 4])", "total(vec![1, 2, 3, 4])"),
+        ("total([-5, 5])", "total(vec![-5, 5])"),
+        ("count_pos([3, -1, 0, 7])", "count_pos(vec![3, -1, 0, 7])"),
+        ("make()", "make()"),
+        (
+            "word_count(['a', 'b'])",
+            "word_count(vec![String::from(\"a\"), String::from(\"b\")])",
+        ),
+    ];
+    let mut py = String::from("from lists import *\n");
+    let mut rs = String::from("use backend::lists::*;\nfn main() {\n");
+    for (python_case, rust_case) in cases {
+        py.push_str(&format!("print({python_case})\n"));
+        rs.push_str(&format!("    println!(\"{{:?}}\", {rust_case});\n"));
+    }
+    rs.push_str("}\n");
+    std::fs::write(root.join("driver.py"), py).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("driver.py"))
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let library = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(output.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    std::fs::write(root.join("driver.rs"), rs).unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(root.join("bin")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&rust.stdout),
+        String::from_utf8_lossy(&python.stdout)
     );
     std::fs::remove_dir_all(root).unwrap();
 }
