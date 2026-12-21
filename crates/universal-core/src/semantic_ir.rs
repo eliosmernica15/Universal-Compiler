@@ -891,6 +891,8 @@ struct Validator<'a> {
     ids: HashMap<&'a str, Option<SourceSpan>>,
     declaration_ids: HashSet<&'a str>,
     type_ids: HashSet<&'a str>,
+    /// Type parameters of the function currently being collected; visible only there.
+    scoped_type_parameters: Vec<&'a str>,
     references: Vec<(&'a str, &'static str, Option<SourceSpan>)>,
 }
 
@@ -906,6 +908,7 @@ impl<'a> Validator<'a> {
             ids: HashMap::new(),
             declaration_ids: HashSet::new(),
             type_ids: HashSet::new(),
+            scoped_type_parameters: Vec::new(),
             references: Vec::new(),
         }
     }
@@ -1037,7 +1040,7 @@ impl<'a> Validator<'a> {
             DeclarationKind::Function(function) => {
                 for type_parameter in &function.type_parameters {
                     self.register_id(&type_parameter.id, Some(&type_parameter.span));
-                    self.type_ids.insert(&type_parameter.id);
+                    self.scoped_type_parameters.push(&type_parameter.id);
                 }
                 for parameter in &function.parameters {
                     self.register_id(&parameter.id, Some(&parameter.span));
@@ -1048,6 +1051,7 @@ impl<'a> Validator<'a> {
                 if let Some(body) = &function.body {
                     self.collect_statement(body);
                 }
+                self.scoped_type_parameters.clear();
             }
             DeclarationKind::Variable(variable) => {
                 self.collect_type(&variable.ty);
@@ -1106,7 +1110,9 @@ impl<'a> Validator<'a> {
         self.validate_span(&ty.span);
         match &ty.kind {
             TypeRefKind::Named(id) => {
-                self.references.push((id, "type", Some(ty.span.clone())));
+                if !self.scoped_type_parameters.contains(&id.as_str()) {
+                    self.references.push((id, "type", Some(ty.span.clone())));
+                }
             }
             TypeRefKind::Array(inner) | TypeRefKind::Optional(inner) => {
                 self.collect_type(inner);

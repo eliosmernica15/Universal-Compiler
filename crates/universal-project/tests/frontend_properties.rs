@@ -118,3 +118,34 @@ fn constrained_generics_are_refused() {
         assert!(result.is_err(), "constraint/default accepted: {source}");
     }
 }
+
+#[test]
+fn type_parameter_is_not_visible_outside_its_function() {
+    let source = "export function a<T>(x: T): T { return x; }\n\
+                  export function b<U>(y: U): U { return y; }\n";
+    let ir = extract_typescript_semantic_ir(&[("g.ts".to_string(), source.as_bytes().to_vec())])
+        .unwrap();
+    check_ir(&ir);
+    let json = serde_json::to_string(&ir).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let declarations = &value["modules"][0]["declarations"];
+    let a_param = declarations[0]["kind"]["type_parameters"][0]["id"]
+        .as_str()
+        .unwrap();
+    let b_param = declarations[1]["kind"]["type_parameters"][0]["id"]
+        .as_str()
+        .unwrap();
+    // Point `b`'s parameter type at `a`'s type parameter.
+    let b_parameters = serde_json::to_string(&declarations[1]["kind"]["parameters"]).unwrap();
+    let rewritten = json.replace(&b_parameters, &b_parameters.replace(b_param, a_param));
+    assert_ne!(rewritten, json);
+    let tampered: SemanticIr = serde_json::from_str(&rewritten).unwrap();
+    let validation = tampered.validate();
+    assert!(
+        validation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_type_reference"),
+        "cross-function type parameter reference was accepted"
+    );
+}

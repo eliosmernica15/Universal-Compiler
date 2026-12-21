@@ -415,3 +415,11 @@ output reuse, release artifacts/attestation, independent security review, review
   `universal-project/tests/frontend_properties.rs`.
 - Known weakness: type-parameter IDs are validated globally, not scoped to their function. Interfaces/traits as first-class
   IR declarations, constraints, generic classes, pattern matching and ownership metadata are NOT implemented.
+
+## Checkpoint: scoped type parameters; first benchmarks (2026-12-21)
+
+- Validator: a generic function's type parameters are now visible only inside that function (cross-function references
+  produce `invalid_type_reference`); test `type_parameter_is_not_visible_outside_its_function`. This closes the weakness noted above.
+- `docs/BENCHMARKS.md`: std-only benchmark of frontends and IR validate/serialize/deserialize with environment metadata.
+  Finding: IR serialization (~70 ms / 100 modules) is far slower than parsing (~9 ms).
+- Phase K remains PARTIAL: no backend/transaction/plugin/cache benchmarks, no stored baseline gate.
