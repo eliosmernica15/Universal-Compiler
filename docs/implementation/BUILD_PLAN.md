@@ -423,3 +423,13 @@ output reuse, release artifacts/attestation, independent security review, review
 - `docs/BENCHMARKS.md`: std-only benchmark of frontends and IR validate/serialize/deserialize with environment metadata.
   Finding: IR serialization (~70 ms / 100 modules) is far slower than parsing (~9 ms).
 - Phase K remains PARTIAL: no backend/transaction/plugin/cache benchmarks, no stored baseline gate.
+
+## Checkpoint: async TypeScript → Python (2026-12-21)
+
+- TS frontend: `async function f(): Promise<T>` is modeled as an async function returning `T` (previously refused as
+  "unresolved TypeScript type Promise"). Python backend emits `async def`/`await`.
+- Evidence: `tests/ts_async.rs` — Node vs Python `asyncio` on 5 awaited calls (single-task, sequential awaits only);
+  Rust target refuses with no output published.
+- Not modeled: concurrency (`Promise.all`), rejection/exception propagation, event-loop ordering, Python `async def` as a source.
+- IR serialization speed was investigated and deliberately NOT changed: ~735 KB for 100 small modules in ~46 ms is allocation-bound
+  by the `serde_json::Value` tree; a streaming rewrite must preserve sorted key order (fingerprints depend on it).

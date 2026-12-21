@@ -37,7 +37,7 @@ covered separately at the end.
 | Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; Methods that assign fields are emitted with `&mut self` (behavior-tested for Python counters); callers need a mutable binding. |
 | Inheritance | P | X | X | Python target preserves base ordering; Rust refuses inheritance. |
 | Exceptions (`try`/`catch`/`throw`) | P | X | X | Rust has no exception semantics. |
-| `async`/`await` | P | X | X | Rust has no generated async runtime. |
+| `async`/`await` | P | X | X | TS `async f(): Promise<T>` lowers to an async function returning `T`; behavior-tested against Node via Python `asyncio` (`tests/ts_async.rs`). Rust has no generated async runtime and refuses. Python async is not yet supported as a source. |
 | `while`, `for`, `for ... of` | P | P | P | Loop bindings are scoped. |
 | `switch` without fallthrough | P | P | P | Lowered to `if`/`elif` or `if`/`else` chains. |
 | `switch` with fallthrough | X | X | X | Refused. |

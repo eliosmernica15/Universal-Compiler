@@ -1413,6 +1413,30 @@ impl<'a> FunctionLowering<'a> {
     }
 }
 
+/// For a return annotation `Promise<T>` (optionally wrapped in a `type_annotation`),
+/// returns the node of `T`.
+fn promise_argument<'tree>(
+    file: &ParsedFile,
+    annotation: tree_sitter::Node<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut node = annotation;
+    if node.kind() == "type_annotation" {
+        node = node.named_child(0)?;
+    }
+    if node.kind() != "generic_type" {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?;
+    if text(file, name).trim() != "Promise" {
+        return None;
+    }
+    let arguments = node.child_by_field_name("type_arguments")?;
+    if arguments.named_child_count() != 1 {
+        return None;
+    }
+    arguments.named_child(0)
+}
+
 fn lower_function(
     file: &ParsedFile,
     node: tree_sitter::Node<'_>,
@@ -1455,7 +1479,18 @@ fn lower_function(
             });
         }
     }
+    let is_async = node
+        .children(&mut node.walk())
+        .any(|child| child.kind() == "async");
     let return_type = match node.child_by_field_name("return_type") {
+        // `async f(): Promise<T>` is modeled as an async function returning `T`.
+        Some(annotation) if is_async && promise_argument(file, annotation).is_some() => lower_type(
+            file,
+            promise_argument(file, annotation).expect("checked above"),
+            &local_types,
+            context.imports,
+            context.global_types,
+        )?,
         Some(node) => lower_type(
             file,
             node,
