@@ -11,3 +11,6 @@ serde.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
 universal-plugin-conformance = { path = "../universal-plugin-conformance" }
+
+[lints]
+workspace = true

@@ -3562,6 +3562,8 @@ fn mcp_job_cache_cancelled(workspace: &Path, id: &str) -> bool {
     }
 }
 
+// Audited FFI: see docs/implementation/BUILD_PLAN.md (unsafe audit).
+#[allow(unsafe_code)]
 #[cfg(unix)]
 fn process_is_alive(process_id: u32) -> bool {
     if process_id == 0 || process_id > i32::MAX as u32 {
@@ -3574,6 +3576,8 @@ fn process_is_alive(process_id: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
+// Audited FFI: see docs/implementation/BUILD_PLAN.md (unsafe audit).
+#[allow(unsafe_code)]
 #[cfg(windows)]
 fn process_is_alive(process_id: u32) -> bool {
     use std::ffi::c_void;
@@ -6073,6 +6077,8 @@ fn replace_private_file(source: &Path, destination: &Path) -> std::io::Result<()
     std::fs::rename(source, destination)
 }
 
+// Audited FFI: see docs/implementation/BUILD_PLAN.md (unsafe audit).
+#[allow(unsafe_code)]
 #[cfg(windows)]
 fn replace_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;

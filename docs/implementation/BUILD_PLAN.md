@@ -615,3 +615,14 @@ up to 50,000. Go joined the proptest robustness suite (2,000 cases per property 
 and has a `fuzz/` target (`go_frontend`). NOT DONE: `cargo fuzz` itself has never run (no nightly
 toolchain or cargo-fuzz in this environment); the proptest suite is the substitute, not equivalent.
 Whether Python/TypeScript overflowed before the guard was not checked.
+
+## Checkpoint: unsafe/FFI audit (2026-12-22)
+
+Audit of first-party code: the only `unsafe` is in `apps/universal-cli/src/main.rs`, three functions
+(`process_is_alive` on Unix: `kill(pid, 0)` with pid range-checked, signal 0 sends nothing;
+`process_is_alive` on Windows: `OpenProcess`/`GetExitCodeProcess`/`CloseHandle`, handle always closed;
+`replace_private_file` on Windows: `MoveFileExW` with NUL-terminated buffers alive across the call).
+Reviewed by reading, not by an independent reviewer. The Windows functions are not compiled or run in
+this Linux environment. Policy now enforced by the compiler: workspace lint `unsafe_code = "deny"`
+for every first-party crate, with `#[allow(unsafe_code)]` only on those three functions; any new
+unsafe fails the build. Dependencies' unsafe (e.g. Tree-sitter C code) is out of scope for this audit.

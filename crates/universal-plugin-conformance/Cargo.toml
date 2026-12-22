@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 universal-plugin-api = { path = "../universal-plugin-api" }
+
+[lints]
+workspace = true
