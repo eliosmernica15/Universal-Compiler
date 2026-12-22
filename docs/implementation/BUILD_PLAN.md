@@ -536,3 +536,9 @@ output reuse, release artifacts/attestation, independent security review, review
 ## Checkpoint: call-result receivers (2026-12-22)
 
 - TS and Python frontends type `f().m()` via function return-type tables; refusal tests in `frontend_properties.rs`; behavior `via_factory` in both fixtures.
+
+## Checkpoint: Python exception fix (2026-12-22)
+
+- BUG FIXED (Python backend): `throw "x"` emitted `raise "x"`, invalid Python (TypeError); it only appeared to work because `except Exception` caught the TypeError,
+  and the catch binding held the TypeError instead of the thrown value. Now raises `_UniversalThrown(value)`; catch re-raises non-source exceptions and binds the value.
+- Rust target still refuses `throw`/`try`.

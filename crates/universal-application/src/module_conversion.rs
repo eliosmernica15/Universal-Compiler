@@ -1149,8 +1149,9 @@ fn python_block(
             }
             StatementKind::Break => lines.push(format!("{prefix}break")),
             StatementKind::Continue => lines.push(format!("{prefix}continue")),
+            // Source `throw` accepts any value; Python can only raise exceptions.
             StatementKind::Throw { value } => lines.push(format!(
-                "{prefix}raise {}",
+                "{prefix}raise _UniversalThrown({})",
                 python_expression(value, names)?
             )),
             StatementKind::Try {
@@ -1161,11 +1162,18 @@ fn python_block(
                 lines.push(format!("{prefix}try:"));
                 push_lines(body, indent + 1, lines, names)?;
                 if let Some(catch) = catch {
-                    match &catch.binding {
-                        Some(binding) => {
-                            lines.push(format!("{prefix}except Exception as {}:", binding.name))
-                        }
-                        None => lines.push(format!("{prefix}except Exception:")),
+                    // Only source-level throws are catchable (matches the Go backend);
+                    // duck-typed so a throw from another module is still recognized.
+                    lines.push(format!("{prefix}except Exception as _universal_caught:"));
+                    lines.push(format!(
+                        "{prefix}    if not hasattr(_universal_caught, \"universal_value\"):"
+                    ));
+                    lines.push(format!("{prefix}        raise"));
+                    if let Some(binding) = &catch.binding {
+                        lines.push(format!(
+                            "{prefix}    {} = _universal_caught.universal_value",
+                            binding.name
+                        ));
                     }
                     push_lines(&catch.body, indent + 1, lines, names)?;
                 }
@@ -2856,9 +2864,15 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
             lines.push(String::new());
             emit_python_declaration(declaration, &names, &mut lines)?;
         }
+        let mut contents = format!("{}\n", lines.join("\n"));
+        if contents.contains("_UniversalThrown(") {
+            contents.push_str(
+                "\n\nclass _UniversalThrown(Exception):\n    def __init__(self, value):\n        super().__init__(value)\n        self.universal_value = value\n",
+            );
+        }
         files.push(GeneratedFile {
             relative_path: format!("backend/{path}"),
-            contents: format!("{}\n", lines.join("\n")),
+            contents,
         });
     }
     validate_generated_files(&files)?;
@@ -4275,7 +4289,11 @@ export function classify(value: number): string {
             base < derived,
             "base class must be emitted first:\n{python}"
         );
-        assert!(python.contains("except Exception as error:"), "{python}");
+        assert!(
+            python.contains("except Exception as _universal_caught:")
+                && python.contains("error = _universal_caught.universal_value"),
+            "{python}"
+        );
         let python_run = std::process::Command::new("python")
             .args([
                 "-I",

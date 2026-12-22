@@ -363,6 +363,50 @@ fn go_try_catch_finally_matches_node() {
         String::from_utf8_lossy(&node.stdout),
         String::from_utf8_lossy(&run.stdout)
     );
+
+    // The Python target must agree too (it raises a wrapper for non-exception values).
+    let py_out = root.join("py");
+    let spec =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts_behavior/specs/python.toml");
+    let py_convert = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(&source)
+        .arg("--spec")
+        .arg(spec)
+        .arg("--output")
+        .arg(&py_out)
+        .output()
+        .unwrap();
+    assert!(
+        py_convert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&py_convert.stderr)
+    );
+    let mut driver = String::from("from backend.m import *\n");
+    for (name, a, b) in calls {
+        driver.push_str(&format!("print({})\n", render(name, a, b)));
+    }
+    std::fs::write(py_out.join("driver.py"), driver).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg("driver.py")
+        .current_dir(&py_out)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let normalize = |text: &str| {
+        text.lines()
+            .map(|line| line.trim_end_matches(".0").to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&node.stdout)),
+        normalize(&String::from_utf8_lossy(&python.stdout))
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
