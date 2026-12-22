@@ -479,3 +479,10 @@ output reuse, release artifacts/attestation, independent security review, review
   inheriting a Protocol records `implements`. Protocol classes are not constructible.
 - Evidence: `behavior.rs::python_protocol_dispatch_matches_in_rust` (real Python vs rustc-compiled trait dispatch, two protocols on one class).
 - Still open: Python generics (`TypeVar`/`Generic[T]`) as a source, structural (non-inherited) protocol conformance.
+
+## Checkpoint: Python generics as a source (2026-12-22)
+
+- Python frontend: module `TypeVar` symbols; generic functions (TypeVars used in the signature become scoped `type_parameters`);
+  `class X(Generic[T])`; `Box[int]` annotations lower to `Generic { base: Named, args }`; method calls on generic receivers.
+- Evidence: `behavior.rs::python_generics_match_in_rust` (real Python vs rustc, int and str instantiations) and refusal tests.
+- Still open: cross-module TypeVars, `Protocol[T]`, bounded/constrained TypeVars, generic methods.

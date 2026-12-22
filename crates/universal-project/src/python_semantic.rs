@@ -41,6 +41,9 @@ struct TypeSymbol {
     constructible: bool,
     /// True for `Protocol` classes (IR interfaces).
     protocol: bool,
+    /// A module-level `T = TypeVar("T")`; replaced by a scoped symbol inside generic
+    /// functions and classes.
+    type_var: bool,
 }
 
 #[derive(Clone)]
@@ -471,13 +474,30 @@ fn lower_type(
                         .map(|argument| lower_type(file, argument, types, imports, global_types))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
-                other => {
-                    return Err(python_location(
-                        file,
-                        node,
-                        format!("unsupported generic type `{other}`"),
-                    ))
-                }
+                other => match resolve_type_symbol(other, types, imports, global_types) {
+                    Some(symbol) if !symbol.type_var && symbol.constructible => {
+                        let value_span = source_span(&file.path, value);
+                        TypeRefKind::Generic {
+                            base: Box::new(TypeRef {
+                                span: value_span,
+                                kind: TypeRefKind::Named(symbol.declaration_id),
+                            }),
+                            arguments: arguments
+                                .into_iter()
+                                .map(|argument| {
+                                    lower_type(file, argument, types, imports, global_types)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        }
+                    }
+                    _ => {
+                        return Err(python_location(
+                            file,
+                            node,
+                            format!("unsupported generic type `{other}`"),
+                        ))
+                    }
+                },
             }
         }
         "binary_operator" => {
@@ -598,7 +618,13 @@ impl<'a> PythonLowering<'a> {
         let receiver_is_user_class = object.kind() == "identifier"
             && self
                 .resolve_value(text(self.file, object).trim())
-                .is_some_and(|(_, ty)| matches!(ty.kind, TypeRefKind::Named(_)));
+                .is_some_and(|(_, ty)| match ty.kind {
+                    TypeRefKind::Named(_) => true,
+                    TypeRefKind::Generic { base, .. } => {
+                        matches!(base.kind, TypeRefKind::Named(_))
+                    }
+                    _ => false,
+                });
         if !receiver_is_user_class {
             return Err(python_location(
                 self.file,
@@ -1632,15 +1658,22 @@ fn lower_function_inner(
     this_type: Option<&TypeRef>,
     stub: bool,
 ) -> Result<FunctionDeclaration, ProjectError> {
+    let parameters_node = node
+        .child_by_field_name("parameters")
+        .ok_or_else(|| python_location(file, node, "function has no parameters"))?;
+    let mut used_type_vars = Vec::new();
+    type_vars_under(file, parameters_node, context.types, &mut used_type_vars);
+    if let Some(annotation) = node.child_by_field_name("return_type") {
+        type_vars_under(file, annotation, context.types, &mut used_type_vars);
+    }
+    let (type_parameters, scoped_types) =
+        scope_type_vars(file, node, declaration_id, &used_type_vars, context.types);
     let (types, imports, global_types, functions) = (
-        context.types,
+        &scoped_types,
         context.imports,
         context.global_types,
         context.functions,
     );
-    let parameters_node = node
-        .child_by_field_name("parameters")
-        .ok_or_else(|| python_location(file, node, "function has no parameters"))?;
     let return_type = match node.child_by_field_name("return_type") {
         Some(annotation) => lower_type(file, annotation, types, imports, global_types)?,
         None => TypeRef {
@@ -1755,7 +1788,7 @@ fn lower_function_inner(
         .ok_or_else(|| python_location(file, node, "function has no body"))?;
     if stub {
         return Ok(FunctionDeclaration {
-            type_parameters: Vec::new(),
+            type_parameters,
             async_,
             parameters,
             return_type,
@@ -1774,12 +1807,112 @@ fn lower_function_inner(
         }),
     };
     Ok(FunctionDeclaration {
-        type_parameters: Vec::new(),
+        type_parameters,
         async_,
         parameters,
         return_type,
         body,
     })
+}
+
+/// Names bound by `T = TypeVar("T")` at module level. Bounds, constraints and variance
+/// are refused.
+fn module_type_vars(file: &PythonFile) -> Result<BTreeSet<String>, ProjectError> {
+    let mut names = BTreeSet::new();
+    let root = file.tree.root_node();
+    let mut cursor = root.walk();
+    for statement in root.children(&mut cursor) {
+        if statement.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(assignment) = statement.named_child(0) else {
+            continue;
+        };
+        if assignment.kind() != "assignment" || assignment.child_by_field_name("type").is_some() {
+            continue;
+        }
+        let (Some(left), Some(right)) = (
+            assignment.child_by_field_name("left"),
+            assignment.child_by_field_name("right"),
+        ) else {
+            continue;
+        };
+        if left.kind() != "identifier" || right.kind() != "call" {
+            continue;
+        }
+        let callee = right
+            .child_by_field_name("function")
+            .map(|node| text(file, node).trim().to_string())
+            .unwrap_or_default();
+        if callee != "TypeVar" && callee != "typing.TypeVar" {
+            continue;
+        }
+        let arguments = right
+            .child_by_field_name("arguments")
+            .map(|node| node.named_child_count())
+            .unwrap_or(0);
+        if arguments != 1 {
+            return Err(python_location(
+                file,
+                right,
+                "TypeVar bounds, constraints and variance are unsupported",
+            ));
+        }
+        names.insert(text(file, left).trim().to_string());
+    }
+    Ok(names)
+}
+
+/// Names of module TypeVars mentioned under `node`, in first-use order.
+fn type_vars_under(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    types: &BTreeMap<String, TypeSymbol>,
+    out: &mut Vec<String>,
+) {
+    if node.kind() == "identifier" {
+        let name = text(file, node).trim();
+        if types.get(name).is_some_and(|symbol| symbol.type_var) && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        type_vars_under(file, child, types, out);
+    }
+}
+
+/// Scoped copies of `names` as ordinary type symbols owned by `owner_id`.
+fn scope_type_vars(
+    file: &PythonFile,
+    anchor: tree_sitter::Node<'_>,
+    owner_id: &str,
+    names: &[String],
+    types: &BTreeMap<String, TypeSymbol>,
+) -> (
+    Vec<universal_core::TypeParameter>,
+    BTreeMap<String, TypeSymbol>,
+) {
+    let mut scoped = types.clone();
+    let mut parameters = Vec::new();
+    for name in names {
+        let id = format!("{owner_id}::type_param::{name}");
+        scoped.insert(
+            name.clone(),
+            TypeSymbol {
+                declaration_id: id.clone(),
+                constructible: false,
+                protocol: false,
+                type_var: false,
+            },
+        );
+        parameters.push(universal_core::TypeParameter {
+            id,
+            name: name.clone(),
+            span: source_span(&file.path, anchor),
+        });
+    }
+    (parameters, scoped)
 }
 
 /// True when a function body is only `...`, `pass` and/or a docstring.
@@ -1897,6 +2030,21 @@ fn lower_class(
     let mut bases = Vec::new();
     let mut implements = Vec::new();
     let mut is_protocol = false;
+    // `class Box(Generic[T])`: T becomes a type parameter scoped to this class.
+    let mut class_type_vars = Vec::new();
+    if let Some(superclasses) = node.child_by_field_name("superclasses") {
+        let mut cursor = superclasses.walk();
+        for base in superclasses.named_children(&mut cursor) {
+            if matches!(base.kind(), "subscript" | "generic_type")
+                && text(file, base).trim_start().starts_with("Generic[")
+            {
+                type_vars_under(file, base, types, &mut class_type_vars);
+            }
+        }
+    }
+    let (class_type_parameters, class_types) =
+        scope_type_vars(file, node, declaration_id, &class_type_vars, types);
+    let types = &class_types;
     if let Some(superclasses) = node.child_by_field_name("superclasses") {
         let mut cursor = superclasses.walk();
         for base in superclasses.named_children(&mut cursor) {
@@ -1906,6 +2054,11 @@ fn lower_class(
                     base,
                     "class keyword arguments (metaclasses) are unsupported",
                 ));
+            }
+            if matches!(base.kind(), "subscript" | "generic_type")
+                && text(file, base).trim_start().starts_with("Generic[")
+            {
+                continue;
             }
             let name = annotation_name(file, base, imports)
                 .ok_or_else(|| python_location(file, base, "base class name is not resolvable"))?;
@@ -2071,7 +2224,7 @@ fn lower_class(
     }
     let _ = module;
     Ok(DeclarationKind::Class(Box::new(ClassDeclaration {
-        type_parameters: Vec::new(),
+        type_parameters: class_type_parameters,
         abstract_: false,
         extends: bases,
         implements,
@@ -2321,9 +2474,21 @@ pub fn extract_python_semantic_ir(
                         declaration_id: symbol_id,
                         constructible: !header.contains("Enum") && !header.contains("Protocol"),
                         protocol: header.contains("Protocol"),
+                        type_var: false,
                     },
                 );
             }
+        }
+        for name in module_type_vars(file)? {
+            types.insert(
+                name,
+                TypeSymbol {
+                    declaration_id: format!("{module}::typevar"),
+                    constructible: false,
+                    protocol: false,
+                    type_var: true,
+                },
+            );
         }
         symbols.insert(file.path.clone(), types);
         function_symbols.insert(file.path.clone(), functions);
@@ -2481,6 +2646,9 @@ pub fn extract_python_semantic_ir(
                             ));
                         }
                         let name = text(file, left).trim().to_string();
+                        if file_types.get(&name).is_some_and(|symbol| symbol.type_var) {
+                            continue;
+                        }
                         return Err(python_location(
                             file,
                             child,

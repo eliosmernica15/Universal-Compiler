@@ -290,3 +290,36 @@ fn generic_class_ir_round_trips_and_refuses_unsupported_forms() {
         );
     }
 }
+
+#[test]
+fn python_generics_round_trip_and_unsupported_forms_are_refused() {
+    let source = "from typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\nclass Box(Generic[T]):\n    value: T\n\n    def __init__(self, value: T) -> None:\n        self.value = value\n\n    def get(self) -> T:\n        return self.value\n\n\ndef identity(x: T) -> T:\n    return x\n";
+    let ir = extract_python_semantic_ir(&[("g.py".to_string(), source.as_bytes().to_vec())])
+        .expect("unconstrained Python generics are supported");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    let round_tripped: SemanticIr = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(round_tripped, ir);
+    let text = json.to_string();
+    assert!(text.contains("type_param::T"));
+
+    for (label, bad) in [
+        (
+            "bound TypeVar",
+            "from typing import TypeVar\nT = TypeVar(\"T\", bound=int)\n\n\ndef f(x: T) -> T:\n    return x\n",
+        ),
+        (
+            "constrained TypeVar",
+            "from typing import TypeVar\nT = TypeVar(\"T\", int, str)\n\n\ndef f(x: T) -> T:\n    return x\n",
+        ),
+        (
+            "abstract base class",
+            "from abc import ABC\n\n\nclass A(ABC):\n    x: int\n",
+        ),
+    ] {
+        assert!(
+            extract_python_semantic_ir(&[("b.py".to_string(), bad.as_bytes().to_vec())]).is_err(),
+            "{label} should be refused"
+        );
+    }
+}
