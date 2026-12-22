@@ -6,7 +6,9 @@
 
 use proptest::prelude::*;
 use universal_core::SemanticIr;
-use universal_project::{extract_python_semantic_ir, extract_typescript_semantic_ir};
+use universal_project::{
+    extract_go_semantic_ir, extract_python_semantic_ir, extract_typescript_semantic_ir,
+};
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
 export enum Role { Admin, Member }\n\
@@ -17,6 +19,8 @@ const PY_SEED: &str = "from dataclasses import dataclass\nfrom enum import Enum,
 class Status(Enum):\n    OPEN = auto()\n\n\
 @dataclass\nclass Order:\n    id: str\n    total: int\n\n\
 def total_of(value: int) -> int:\n    total: int = 0\n    while value > 0:\n        total = total + value\n        value = value - 1\n    return total\n";
+
+const GO_SEED: &str = "package p\n\nconst Scale float64 = 2.5\n\ntype Box struct {\n\tn int64\n}\n\nfunc (b *Box) Bump(by int64) int64 {\n\tb.n += by\n\treturn b.n\n}\n\nfunc Sum(limit int64) int64 {\n\tt := int64(0)\n\tfor i := int64(0); i < limit; i++ {\n\t\tt += i\n\t}\n\tswitch t {\n\tcase 1, 2:\n\t\treturn 3\n\tdefault:\n\t\treturn t\n\t}\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -70,9 +74,25 @@ proptest! {
     }
 
     #[test]
+    fn go_never_panics_and_is_deterministic(
+        start in 0usize..400, len in 0usize..24, insert in "\\PC{0,16}"
+    ) {
+        let source = mutate(GO_SEED, start, len, &insert);
+        let input = vec![("m.go".to_string(), source.into_bytes())];
+        let first = extract_go_semantic_ir(&input);
+        let second = extract_go_semantic_ir(&input);
+        prop_assert_eq!(first.is_ok(), second.is_ok());
+        if let (Ok(a), Ok(b)) = (first, second) {
+            prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+            check_ir(&a);
+        }
+    }
+
+    #[test]
     fn arbitrary_bytes_never_panic_either_frontend(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
         let _ = extract_typescript_semantic_ir(&[("m.ts".to_string(), bytes.clone())]);
-        let _ = extract_python_semantic_ir(&[("m.py".to_string(), bytes)]);
+        let _ = extract_python_semantic_ir(&[("m.py".to_string(), bytes.clone())]);
+        let _ = extract_go_semantic_ir(&[("m.go".to_string(), bytes)]);
     }
 }
 
@@ -84,6 +104,9 @@ fn seed_programs_extract_valid_ir() {
     let py = extract_python_semantic_ir(&[("m.py".to_string(), PY_SEED.as_bytes().to_vec())])
         .expect("Python seed must be supported");
     check_ir(&py);
+    let go = extract_go_semantic_ir(&[("m.go".to_string(), GO_SEED.as_bytes().to_vec())])
+        .expect("Go seed must be supported");
+    check_ir(&go);
 }
 
 #[test]
@@ -481,4 +504,37 @@ fn value_returning_function_requires_a_return_annotation() {
         b"export function g(a: number) { let b: number = a; b = 1; }\n".to_vec()
     )])
     .is_ok());
+}
+
+#[test]
+fn deeply_nested_go_input_does_not_overflow_the_stack() {
+    for depth in [200usize, 5_000, 50_000] {
+        let expression = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let source = format!("package p\n\nfunc F() int64 {{\n\treturn {expression}\n}}\n");
+        // Either a clean refusal or a valid IR; never a crash.
+        let _ = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || extract_go_semantic_ir(&[("m.go".to_string(), source.into_bytes())]))
+            .unwrap()
+            .join()
+            .expect("Go frontend must not overflow the stack");
+    }
+}
+
+#[test]
+fn deeply_nested_typescript_and_python_do_not_overflow_the_stack() {
+    for depth in [200usize, 5_000, 50_000] {
+        let expression = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let ts = format!("export function f(): number {{ return {expression}; }}\n");
+        let py = format!("def f() -> int:\n    return {expression}\n");
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let _ = extract_typescript_semantic_ir(&[("m.ts".to_string(), ts.into_bytes())]);
+                let _ = extract_python_semantic_ir(&[("m.py".to_string(), py.into_bytes())]);
+            })
+            .unwrap()
+            .join()
+            .expect("frontends must not overflow the stack");
+    }
 }

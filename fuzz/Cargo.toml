@@ -29,6 +29,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "go_frontend"
+path = "fuzz_targets/go_frontend.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "ir_deserializer"
 path = "fuzz_targets/ir_deserializer.rs"
 test = false

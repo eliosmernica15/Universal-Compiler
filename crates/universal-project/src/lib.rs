@@ -158,6 +158,34 @@ impl From<std::io::Error> for ProjectError {
     }
 }
 
+/// Deepest syntax nesting the frontends lower. The lowering recurses once per nesting level,
+/// so unbounded depth would overflow the stack on hostile input.
+pub(crate) const MAX_SYNTAX_DEPTH: usize = 200;
+
+/// Iterative (non-recursive) depth check of a syntax tree.
+pub(crate) fn syntax_depth_exceeded(root: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > MAX_SYNTAX_DEPTH {
+                return true;
+            }
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 pub fn canonicalize_root(path: &Path) -> Result<PathBuf, ProjectError> {
     if !path.exists() {
         return Err(ProjectError::MissingPath(path.display().to_string()));

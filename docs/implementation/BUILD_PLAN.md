@@ -605,3 +605,13 @@ with Python and Rust (`ts_nullable.rs`). NOT DONE: optional locals/fields/return
 ## Checkpoint: JSDoc nullable types (2026-12-22)
 
 IMPLEMENTED/TESTED: `{?T}` and `{T|null}` in JS (Python and Rust vs Node). NOT DONE: `@typedef`, `[param]`.
+
+## Checkpoint: frontend robustness (2026-12-22)
+
+FOUND AND FIXED: the Go frontend overflowed the stack (process abort) on deeply parenthesized input
+(depth 5,000 at an 8 MiB stack). All three Tree-sitter frontends (Go, Python, TypeScript) now refuse
+syntax deeper than 200 levels with an iterative check before lowering; regression tests cover depths
+up to 50,000. Go joined the proptest robustness suite (2,000 cases per property run once, no panics)
+and has a `fuzz/` target (`go_frontend`). NOT DONE: `cargo fuzz` itself has never run (no nightly
+toolchain or cargo-fuzz in this environment); the proptest suite is the substitute, not equivalent.
+Whether Python/TypeScript overflowed before the guard was not checked.

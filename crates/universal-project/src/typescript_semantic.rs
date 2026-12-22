@@ -251,6 +251,12 @@ fn parse_source_file(path: String, source: Vec<u8>) -> Result<Option<ParsedFile>
     let tree = parser
         .parse(&source, None)
         .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
+    if crate::syntax_depth_exceeded(tree.root_node()) {
+        return Err(ProjectError::Unsupported(format!(
+            "TypeScript nesting deeper than {} levels is unsupported: {path}",
+            crate::MAX_SYNTAX_DEPTH
+        )));
+    }
     if tree.root_node().has_error() {
         return Err(ProjectError::Scan(format!(
             "TypeScript syntax errors block semantic extraction: {path}"
