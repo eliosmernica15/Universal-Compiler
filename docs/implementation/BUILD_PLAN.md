@@ -561,3 +561,10 @@ output reuse, release artifacts/attestation, independent security review, review
 
 - Rust backend: `throw`/`try`/`catch`/`finally` via `resume_unwind`/`catch_unwind` with a cross-module marker; Node = Go = Python = Rust, stderr clean.
   Thrown values are not carried in Rust; catch bodies reading the binding are refused.
+
+## Checkpoint: JS arrow functions; CI pinning blocked (2026-12-22)
+
+- JavaScript: top-level `const f = (..) => ..` declarations rewritten to functions before the JSDoc pass; Node = Python = Rust = Go; untyped arrow refused.
+- CI SHA-pinning remains BLOCKED: the session's GitHub access is scoped to this repository, so third-party action commit SHAs cannot be resolved here, and hashes are
+  not invented. Owner action: pin `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `actions/upload-artifact`, `actions/download-artifact`
+  to full commit SHAs (e.g. with `pin-github-action`/Dependabot) and fix Actions billing/settings so jobs start.

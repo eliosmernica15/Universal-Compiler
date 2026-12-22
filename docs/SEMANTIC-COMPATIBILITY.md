@@ -142,7 +142,7 @@ before `let`/`const`/`var`, and constructors of the form `constructor(a, b) { th
 properties; bare field declarations that the constructor re-declares are dropped). The text is normalized to TypeScript and goes through the normal
 lowering, so every TypeScript refusal applies: missing `@param`/`@returns`/`@type` is refused, never guessed. Verified against Node executing the original
 `.js` (`js_frontend.rs`: Python, Rust and Go agree). Limits: spans in the IR refer to the normalized text, not the `.js` bytes; imports resolve `./x`, `./x.js`,
-`./x.mjs`; no arrow-function declarations, optional/nullable JSDoc types or `@typedef`.
+`./x.mjs`; `export const f = (a, b) => ...` / `x => ...` (non-async, single-declarator `const`) is rewritten to a function declaration so the JSDoc above it applies (verified vs Node); no optional/nullable JSDoc types or `@typedef`.
 
 ## Frontend fixes in this round
 

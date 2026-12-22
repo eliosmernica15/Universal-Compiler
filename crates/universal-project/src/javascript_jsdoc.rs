@@ -317,24 +317,67 @@ fn collect(source: &str, node: tree_sitter::Node<'_>, edits: &mut Vec<Edit>) {
     }
 }
 
-/// Rewrites JSDoc-typed JavaScript into TypeScript text.
-pub(crate) fn jsdoc_to_typescript(path: &str, source: &[u8]) -> Result<Vec<u8>, ProjectError> {
-    let text = std::str::from_utf8(source)
-        .map_err(|_| ProjectError::Scan(format!("JavaScript source is not UTF-8: {path}")))?;
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
-        .map_err(|error| ProjectError::Scan(error.to_string()))?;
-    let tree = parser
-        .parse(text, None)
-        .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
-    if tree.root_node().has_error() {
-        return Err(ProjectError::Scan(format!(
-            "JavaScript syntax errors block semantic extraction: {path}"
-        )));
+/// `const f = (a, b) => expr;` / `=> { ... }` becomes `function f(a, b) { ... }` so the
+/// JSDoc written above it applies. Only plain, non-async arrow functions bound by a
+/// single-declarator `const` are rewritten; anything else is left untouched (and is
+/// then refused by the TypeScript lowering if it is a declaration it cannot model).
+fn arrow_edits(source: &str, node: tree_sitter::Node<'_>, edits: &mut Vec<Edit>) {
+    if node.kind() == "lexical_declaration" && node_text(source, node).starts_with("const") {
+        let mut cursor = node.walk();
+        let declarators = node
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "variable_declarator")
+            .collect::<Vec<_>>();
+        if let [declarator] = declarators.as_slice() {
+            if let (Some(name), Some(value)) = (
+                declarator.child_by_field_name("name"),
+                declarator.child_by_field_name("value"),
+            ) {
+                if name.kind() == "identifier"
+                    && value.kind() == "arrow_function"
+                    && declarator.child_by_field_name("type").is_none()
+                    && !has_child(value, "async")
+                {
+                    let parameters = match (
+                        value.child_by_field_name("parameters"),
+                        value.child_by_field_name("parameter"),
+                    ) {
+                        (Some(parameters), _) => Some(node_text(source, parameters).to_string()),
+                        (None, Some(parameter)) => {
+                            Some(format!("({})", node_text(source, parameter)))
+                        }
+                        _ => None,
+                    };
+                    let body = value.child_by_field_name("body");
+                    if let (Some(parameters), Some(body)) = (parameters, body) {
+                        let body_text = if body.kind() == "statement_block" {
+                            node_text(source, body).to_string()
+                        } else {
+                            format!("{{ return {}; }}", node_text(source, body))
+                        };
+                        edits.push(Edit {
+                            start: node.start_byte(),
+                            end: node.end_byte(),
+                            text: format!(
+                                "function {}{} {}",
+                                node_text(source, name),
+                                parameters,
+                                body_text
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
     }
-    let mut edits = Vec::new();
-    collect(text, tree.root_node(), &mut edits);
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        arrow_edits(source, child, edits);
+    }
+}
+
+fn apply(text: &str, edits: Vec<Edit>) -> String {
     // Apply back to front; identical-position insertions keep their push order.
     let mut indexed = edits.into_iter().enumerate().collect::<Vec<_>>();
     indexed.sort_by(|(ai, a), (bi, b)| {
@@ -347,5 +390,37 @@ pub(crate) fn jsdoc_to_typescript(path: &str, source: &[u8]) -> Result<Vec<u8>, 
     for (_, edit) in indexed {
         output.replace_range(edit.start..edit.end, &edit.text);
     }
-    Ok(output.into_bytes())
+    output
+}
+
+fn parse_typescript(path: &str, text: &str) -> Result<tree_sitter::Tree, ProjectError> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .map_err(|error| ProjectError::Scan(error.to_string()))?;
+    let tree = parser
+        .parse(text, None)
+        .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
+    if tree.root_node().has_error() {
+        return Err(ProjectError::Scan(format!(
+            "JavaScript syntax errors block semantic extraction: {path}"
+        )));
+    }
+    Ok(tree)
+}
+
+/// Rewrites JSDoc-typed JavaScript into TypeScript text.
+pub(crate) fn jsdoc_to_typescript(path: &str, source: &[u8]) -> Result<Vec<u8>, ProjectError> {
+    let text = std::str::from_utf8(source)
+        .map_err(|_| ProjectError::Scan(format!("JavaScript source is not UTF-8: {path}")))?;
+    // Pass 1: arrow-function declarations become function declarations.
+    let tree = parse_typescript(path, text)?;
+    let mut arrows = Vec::new();
+    arrow_edits(text, tree.root_node(), &mut arrows);
+    let text = apply(text, arrows);
+    // Pass 2: JSDoc becomes type annotations.
+    let tree = parse_typescript(path, &text)?;
+    let mut edits = Vec::new();
+    collect(&text, tree.root_node(), &mut edits);
+    Ok(apply(&text, edits).into_bytes())
 }

@@ -57,3 +57,31 @@ export function run(start, by) {
   c.bump(by);
   return c.bump(by);
 }
+
+/**
+ * @param {number} x
+ * @returns {number}
+ */
+export const double = (x) => x * 2;
+
+/**
+ * @param {number} x
+ * @returns {number}
+ */
+export const triple = x => x * 3;
+
+/**
+ * @param {number} n
+ * @returns {number}
+ */
+export const sumTo = (n) => {
+  /** @type {number} */
+  let total = 0;
+  /** @type {number} */
+  let i = 1;
+  while (i <= n) {
+    total = total + i;
+    i = i + 1;
+  }
+  return total;
+};

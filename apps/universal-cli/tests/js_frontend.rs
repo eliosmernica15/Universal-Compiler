@@ -53,6 +53,9 @@ fn jsdoc_typed_javascript_matches_node_in_python_rust_and_go() {
         ("add", vec![-4.0, 1.0]),
         ("run", vec![1.0, 2.0]),
         ("run", vec![-3.0, 5.0]),
+        ("double", vec![21.0]),
+        ("triple", vec![-2.5]),
+        ("sumTo", vec![10.0]),
     ];
     let render = |name: &str, args: &[f64]| {
         format!(
@@ -66,7 +69,7 @@ fn jsdoc_typed_javascript_matches_node_in_python_rust_and_go() {
 
     // Oracle: Node executes the original JavaScript.
     let mut oracle = format!(
-        "import {{ fib, add, run }} from {:?};\n",
+        "import {{ fib, add, run, double, triple, sumTo }} from {:?};\n",
         source.join("calc.js").display().to_string()
     );
     for (name, args) in &calls {
@@ -208,6 +211,7 @@ fn untyped_or_partially_typed_javascript_is_refused_without_output() {
     let root = root();
     for (label, source) in [
         ("untyped", "export function f(a, b) { return a + b; }\n"),
+        ("untyped-arrow", "export const f = (a, b) => a + b;\n"),
         (
             "missing-return",
             "/**\n * @param {number} a\n */\nexport function f(a) { return a; }\n",
