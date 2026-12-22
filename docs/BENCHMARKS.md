@@ -28,6 +28,16 @@ Each workload runs 30 times after one warm-up; min / median / p95 / max are repo
   `serde_json::Value` tree. This is the first optimization target if IR is persisted or cached at scale.
 - Not yet benchmarked: backends, transactions, plugin invocation, cache hit/miss, multi-target generation, discovery.
 
+## Go frontend and regression gate (2026-12-22)
+
+The first Go measurement showed 20 -> 100 modules growing 9.3x (median 2.2 ms -> 20.6 ms): quadratic, because each
+struct rescanned every file for its methods. Methods are now grouped in one pass; 100 modules take ~8.2 ms median
+(same container, noisy). Go: 1 module ~0.08 ms, 20 modules ~1.9 ms, 100 modules ~8.2 ms.
+
+`frontends_scale_roughly_linearly_with_module_count` (crates/universal-project/tests/frontend_properties.rs) now gates
+this for Go, Python and TypeScript by comparing 200 vs 40 modules (ratio < 12; linear ~5, quadratic ~25). It fails
+(15.3x) on the old Go code. It is a ratio test, not an absolute-time baseline, so it can still flake on a very noisy host.
+
 ## End-to-end conversion (CLI, release build)
 
 Measured with `date`-based wall clock, 3 runs each, same container as above (Python → Rust, 200 modules / 600 declarations,

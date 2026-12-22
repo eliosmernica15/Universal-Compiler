@@ -4,7 +4,9 @@
 //! environment (printed below) alongside any figure you quote.
 
 use std::time::{Duration, Instant};
-use universal_project::{extract_python_semantic_ir, extract_typescript_semantic_ir};
+use universal_project::{
+    extract_go_semantic_ir, extract_python_semantic_ir, extract_typescript_semantic_ir,
+};
 
 fn typescript_project(modules: usize) -> Vec<(String, Vec<u8>)> {
     (0..modules)
@@ -29,6 +31,19 @@ fn python_project(modules: usize) -> Vec<(String, Vec<u8>)> {
                  def total{index}(n: int) -> int:\n    t: int = 0\n    i: int = 0\n    while i < n:\n        t = t + i\n        i = i + 1\n    return t\n"
             );
             (format!("m{index}.py"), source.into_bytes())
+        })
+        .collect()
+}
+
+fn go_project(modules: usize) -> Vec<(String, Vec<u8>)> {
+    (0..modules)
+        .map(|index| {
+            let source = format!(
+                "package p\n\ntype Counter{index} struct {{\n\tcount int64\n}}\n\n\
+                 func (c *Counter{index}) Bump(by int64) int64 {{\n\tc.count += by\n\treturn c.count\n}}\n\n\
+                 func Total{index}(n int64) int64 {{\n\tt := int64(0)\n\ti := int64(0)\n\tfor i < n {{\n\t\tt += i\n\t\ti++\n\t}}\n\treturn t\n}}\n"
+            );
+            (format!("m{index}.go"), source.into_bytes())
         })
         .collect()
 }
@@ -68,6 +83,10 @@ fn main() {
                 std::hint::black_box(extract_typescript_semantic_ir(&ts).unwrap());
             },
         );
+        let go = go_project(modules);
+        measure(&format!("go semantic IR, {modules} modules"), 30, || {
+            std::hint::black_box(extract_go_semantic_ir(&go).unwrap());
+        });
         let py = python_project(modules);
         measure(
             &format!("python semantic IR, {modules} modules"),

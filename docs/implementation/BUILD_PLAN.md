@@ -626,3 +626,9 @@ Reviewed by reading, not by an independent reviewer. The Windows functions are n
 this Linux environment. Policy now enforced by the compiler: workspace lint `unsafe_code = "deny"`
 for every first-party crate, with `#[allow(unsafe_code)]` only on those three functions; any new
 unsafe fails the build. Dependencies' unsafe (e.g. Tree-sitter C code) is out of scope for this audit.
+
+## Checkpoint: performance gate (2026-12-22)
+
+FOUND AND FIXED: quadratic method collection in the Go frontend (2.5x faster at 100 modules). TESTED: scaling-ratio gate
+for all three frontends. NOT DONE: absolute-time baselines/regression gating in CI (CI does not run), backend/transaction/
+plugin benchmarks.

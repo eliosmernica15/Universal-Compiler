@@ -1992,6 +1992,43 @@ pub fn extract_go_semantic_ir(sources: &[(String, Vec<u8>)]) -> Result<SemanticI
     }
     let package = collect_package(&files)?;
     // Methods per (file, struct) so each class is emitted in the file declaring it.
+    // Methods grouped by owning struct in one pass over every file (linear, not per struct).
+    let mut methods_by_struct: BTreeMap<String, Vec<ClassMember>> = BTreeMap::new();
+    for other in &files {
+        let other_root = other.tree.root_node();
+        let mut other_cursor = other_root.walk();
+        for method in other_root.named_children(&mut other_cursor) {
+            if method.kind() != "method_declaration" {
+                continue;
+            }
+            let (name, receiver_name) = receiver_of(other, method, &package)?;
+            let method_name =
+                text(other, method.child_by_field_name("name").expect("name")).to_string();
+            let class_id = package.structs[&name].id.clone();
+            let member_id = format!("{class_id}::member::{method_name}");
+            let this_type = TypeRef {
+                span: span_of(other, method),
+                kind: TypeRefKind::Named(class_id),
+            };
+            let function = lower_function(
+                other,
+                method,
+                &package,
+                &member_id,
+                Some((&receiver_name, this_type)),
+            )?;
+            methods_by_struct
+                .entry(name)
+                .or_default()
+                .push(ClassMember {
+                    id: member_id,
+                    name: method_name,
+                    span: span_of(other, method),
+                    visibility: Visibility::Public,
+                    kind: ClassMemberKind::Method(function),
+                });
+        }
+    }
     let mut modules = Vec::new();
     for file in &files {
         let module = module_id(&file.path);
@@ -2069,44 +2106,7 @@ pub fn extract_go_semantic_ir(sources: &[(String, Vec<u8>)]) -> Result<SemanticI
                     for spec in item.named_children(&mut specs) {
                         let name =
                             text(file, spec.child_by_field_name("name").expect("name")).to_string();
-                        // Methods of this struct from every file.
-                        let mut methods = Vec::new();
-                        for other in &files {
-                            let other_root = other.tree.root_node();
-                            let mut other_cursor = other_root.walk();
-                            for method in other_root.named_children(&mut other_cursor) {
-                                if method.kind() != "method_declaration" {
-                                    continue;
-                                }
-                                let (owner, receiver_name) = receiver_of(other, method, &package)?;
-                                if owner != name {
-                                    continue;
-                                }
-                                let method_name =
-                                    text(other, method.child_by_field_name("name").expect("name"))
-                                        .to_string();
-                                let class_id = package.structs[&name].id.clone();
-                                let member_id = format!("{class_id}::member::{method_name}");
-                                let this_type = TypeRef {
-                                    span: span_of(other, method),
-                                    kind: TypeRefKind::Named(class_id),
-                                };
-                                let function = lower_function(
-                                    other,
-                                    method,
-                                    &package,
-                                    &member_id,
-                                    Some((&receiver_name, this_type)),
-                                )?;
-                                methods.push(ClassMember {
-                                    id: member_id,
-                                    name: method_name,
-                                    span: span_of(other, method),
-                                    visibility: Visibility::Public,
-                                    kind: ClassMemberKind::Method(function),
-                                });
-                            }
-                        }
+                        let methods = methods_by_struct.remove(&name).unwrap_or_default();
                         declarations.push(lower_struct(file, spec, &package, &name, methods)?);
                     }
                 }

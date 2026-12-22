@@ -538,3 +538,47 @@ fn deeply_nested_typescript_and_python_do_not_overflow_the_stack() {
             .expect("frontends must not overflow the stack");
     }
 }
+
+/// Complexity regression gate. Absolute timings are meaningless on shared machines, so
+/// compare 5x the modules against 1x: linear growth gives ~5x, quadratic ~25x. The Go
+/// frontend once scanned every file per struct (quadratic); this would have caught it.
+#[test]
+fn frontends_scale_roughly_linearly_with_module_count() {
+    fn project(kind: &str, modules: usize) -> Vec<(String, Vec<u8>)> {
+        (0..modules)
+            .map(|i| match kind {
+                "go" => (
+                    format!("m{i}.go"),
+                    format!("package p\n\ntype C{i} struct {{\n\tn int64\n}}\n\nfunc (c *C{i}) Bump(by int64) int64 {{\n\tc.n += by\n\treturn c.n\n}}\n\nfunc T{i}(n int64) int64 {{\n\treturn n\n}}\n").into_bytes(),
+                ),
+                "py" => (
+                    format!("m{i}.py"),
+                    format!("class C{i}:\n    n: int\n\n    def __init__(self, n: int) -> None:\n        self.n = n\n\ndef t{i}(n: int) -> int:\n    return n\n").into_bytes(),
+                ),
+                _ => (
+                    format!("m{i}.ts"),
+                    format!("export class C{i} {{ constructor(public n: number) {{}} }}\nexport function t{i}(n: number): number {{ return n; }}\n").into_bytes(),
+                ),
+            })
+            .collect()
+    }
+    fn best(kind: &str, input: &[(String, Vec<u8>)]) -> f64 {
+        (0..5)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let _ = match kind {
+                    "go" => extract_go_semantic_ir(input).map(|_| ()),
+                    "py" => extract_python_semantic_ir(input).map(|_| ()),
+                    _ => extract_typescript_semantic_ir(input).map(|_| ()),
+                };
+                started.elapsed().as_secs_f64()
+            })
+            .fold(f64::MAX, f64::min)
+    }
+    for kind in ["go", "py", "ts"] {
+        let small = project(kind, 40);
+        let large = project(kind, 200);
+        let ratio = best(kind, &large) / best(kind, &small);
+        assert!(ratio < 12.0, "{kind}: 5x modules took {ratio:.1}x as long");
+    }
+}
