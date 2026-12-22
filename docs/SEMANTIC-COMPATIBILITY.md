@@ -99,3 +99,20 @@ this audit found and closed: indexing, operand-returning logical operators,
 literal zero divisors, non-`Copy` aliasing bindings, numeric conditions,
 out-of-range integer literals, and `Option` equality/return handling. Each is
 covered by a regression test in `universal-application`.
+
+## Go target (TypeScript → Go, Python → Go)
+
+Spec: `language = "go"`, `framework = "module"`, `platform = "library"`. Output is one flat `package backend` plus `go.mod` and a
+small generated runtime (`uni_runtime.go`). Behavior-tested against Node (TypeScript fixture, 35 calls) and real Python (15 calls)
+with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
+
+| Construct | Go mapping / restriction |
+|---|---|
+| Functions, locals, `if`, `while`, `for ... of`/`in` | Direct. Every local is followed by `_ = x` so Go's unused-variable rule cannot reject valid source. |
+| Arithmetic | `+ - *` use generic helpers: `int64` overflow panics (Python ints are unbounded), floats and strings behave natively. `/` is float division; a literal zero divisor is refused. |
+| Conditions | Must be provably boolean; truthiness (`if n:`) is refused because Go has none. `and`/`or` refused (operand-returning in the source languages). |
+| Classes | `struct` + `NewX` constructor + pointer-receiver methods; generic classes use Go generics. Inheritance, abstract classes, optional fields refused. |
+| Interfaces / Protocols | Go `interface` (structural, so no `implements` emission); interface `extends` embeds. |
+| Generics and bounds | Go type parameters; an interface bound becomes the constraint. |
+| Enums | `type E int64` with `iota` constants named `E_Variant`; variants with data refused. |
+| Refused | async, exceptions (`try`/`throw`), `switch`, `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |

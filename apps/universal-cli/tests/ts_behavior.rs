@@ -206,7 +206,57 @@ fn typescript_python_and_rust_agree_on_behavior() {
     let rust = Command::new(root.join("driver_bin")).output().unwrap();
     let got_rs = lines(&rust, "rust");
 
+    // Generated Go: the generated files become `package main` next to a driver.
+    let got_go = if Command::new("go").arg("version").output().is_ok() {
+        convert(&fixture, "go", &root.join("go"));
+        let gopath = root.join("gopkg");
+        std::fs::create_dir(&gopath).unwrap();
+        for entry in std::fs::read_dir(root.join("go/backend")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let contents = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                gopath.join(&name),
+                contents.replace("package backend", "package main"),
+            )
+            .unwrap();
+        }
+        let mut driver = String::from("package main\n\nimport \"fmt\"\n\nfunc main() {\n");
+        for case in &cases {
+            let call = render(case, |s| format!("{s:?}"), |n| format!("float64({n:?})"));
+            driver.push_str(&format!("\tfmt.Println({call})\n"));
+        }
+        driver.push_str("}\n");
+        std::fs::write(gopath.join("driver.go"), driver).unwrap();
+        let build = Command::new("go")
+            .args(["build", "-o", "driver_bin", "."])
+            .current_dir(&gopath)
+            .env("GOFLAGS", "-mod=mod")
+            .env("GOCACHE", root.join("gocache"))
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let go = Command::new(gopath.join("driver_bin")).output().unwrap();
+        Some(lines(&go, "go"))
+    } else {
+        eprintln!("go not installed; skipping Go leg");
+        None
+    };
+
     for (index, case) in cases.iter().enumerate() {
+        if let Some(got_go) = &got_go {
+            assert!(
+                same(&expected[index], &got_go[index]),
+                "go differs for case {index} ({}): ts={} go={}",
+                case.function,
+                expected[index],
+                got_go[index]
+            );
+        }
         assert!(
             same(&expected[index], &got_py[index]),
             "python differs for case {index} ({}): ts={} py={}",

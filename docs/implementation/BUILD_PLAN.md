@@ -494,3 +494,14 @@ output reuse, release artifacts/attestation, independent security review, review
 - Backends: Rust `T: Shape` (and `T: Clone + Shape` on class impls); Python `bound="Shape"`; non-interface bounds refused.
 - Evidence: Node/Python/Rust behavior tests (`bounded`) and IR round-trip/tamper tests.
 - Still open: bounds on generic-class receivers (`this.item.area()` needs member-chain method calls), multiple bounds in TS, union/primitive constraints.
+
+## Checkpoint: Go backend (2026-12-22)
+
+- NEW third target language. `go_backend.rs` (Rust-only first-party code; the Go toolchain is only a test oracle) generates a flat Go package from
+  the shared IR: functions, classes (struct + constructor + pointer methods), interfaces, generics with interface constraints, enums, checked
+  integer arithmetic, string concatenation.
+- Evidence: TypeScript fixture compiles with `go build`/`go vet` and matches Node on 35 calls (together with Python and Rust);
+  the Python fixture app (calc, counter, color, lists, shapes, boxes) matches real Python on 15 calls; overflow panics; truthiness and `and`
+  are refused with nothing published (`tests/go_backend.rs`, `tests/ts_behavior.rs`).
+- Not done: Go for `for`/`switch`/exceptions/async/maps/optionals/inheritance, multi-package output, `gofmt` normalization of output,
+  Go as a *source* language, cross-platform runs (Linux only).

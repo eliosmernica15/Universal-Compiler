@@ -1,0 +1,212 @@
+//! Go backend: the generated Go for the Python fixtures is compiled with the real Go
+//! toolchain and compared with real Python; hazards the backend cannot preserve are
+//! refused without publishing anything.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn go_available() -> bool {
+    Command::new("go").arg("version").output().is_ok()
+}
+
+fn root() -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let r = std::env::temp_dir().join(format!(".universal-go-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&r).unwrap();
+    r
+}
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python_behavior")
+}
+
+fn convert(source: &Path, out: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(source)
+        .arg("--spec")
+        .arg(fixture().join("specs/go.toml"))
+        .arg("--output")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
+/// Copies the generated files as `package main` and adds `main` that prints `body`.
+fn build_driver(root: &Path, generated: &Path, body: &str) -> PathBuf {
+    let dir = root.join("gopkg");
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(generated.join("backend")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            dir.join(&name),
+            contents.replace("package backend", "package main"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("driver.go"),
+        format!("package main\n\nimport \"fmt\"\n\nfunc main() {{\n{body}}}\n"),
+    )
+    .unwrap();
+    let build = Command::new("go")
+        .args(["build", "-o", "driver_bin", "."])
+        .current_dir(&dir)
+        .env("GOCACHE", root.join("gocache"))
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    dir.join("driver_bin")
+}
+
+#[test]
+fn python_app_converted_to_go_matches_python() {
+    if !go_available() {
+        eprintln!("go not installed; skipping");
+        return;
+    }
+    let root = root();
+    let out = root.join("go");
+    let result = convert(&fixture().join("app"), &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    // (python expression, go expression)
+    let cases = [
+        ("fib(15)", "fib(int64(15))"),
+        ("total_of(10)", "total_of(int64(10))"),
+        ("power(2, 10)", "power(int64(2), int64(10))"),
+        ("classify(7)", "classify(int64(7))"),
+        ("greet('world')", "greet(\"world\")"),
+        ("make_and_bump(1, 2)", "make_and_bump(int64(1), int64(2))"),
+        (
+            "describe_after(-5, 2)",
+            "describe_after(int64(-5), int64(2))",
+        ),
+        ("label(-3)", "label(int64(-3))"),
+        ("label(7)", "label(int64(7))"),
+        ("run(3)", "run(int64(3))"),
+        ("bounded(-4)", "bounded(int64(-4))"),
+        ("boxed_num(4)", "boxed_num(int64(4))"),
+        ("boxed_str('hi')", "boxed_str(\"hi\")"),
+        ("total([1, 2, 3, 4])", "total([]int64{1, 2, 3, 4})"),
+        (
+            "count_pos([3, -1, 0, 7])",
+            "count_pos([]int64{3, -1, 0, 7})",
+        ),
+    ];
+    let mut py = String::from(
+        "from calc import *\nfrom counter import *\nfrom color import label\nfrom shapes import run, bounded\nfrom boxes import boxed_num, boxed_str\nfrom lists import total, count_pos\n",
+    );
+    let mut go = String::new();
+    for (python_case, go_case) in cases {
+        py.push_str(&format!("print({python_case})\n"));
+        go.push_str(&format!("\tfmt.Println({go_case})\n"));
+    }
+    for name in ["calc", "counter", "color", "shapes", "boxes", "lists"] {
+        std::fs::copy(
+            fixture().join(format!("app/{name}.py")),
+            root.join(format!("{name}.py")),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("driver.py"), py).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("driver.py"))
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let binary = build_driver(&root, &out, &go);
+    let golang = Command::new(binary).output().unwrap();
+    assert!(
+        golang.status.success(),
+        "{}",
+        String::from_utf8_lossy(&golang.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&python.stdout),
+        String::from_utf8_lossy(&golang.stdout)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_integer_overflow_panics_instead_of_wrapping() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.py"),
+        "def sq(a: int) -> int:\n    return a * a\n\ndef inc(a: int) -> int:\n    return a + 1\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let binary = build_driver(&root, &out, "\tfmt.Println(sq(int64(3037000500)))\n");
+    let run = Command::new(binary).output().unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("integer overflow"));
+    let binary = build_driver(
+        &root,
+        &out,
+        "\tfmt.Println(sq(int64(3037000499)))\n\tfmt.Println(inc(int64(9223372036854775806)))\n",
+    );
+    let ok = Command::new(binary).output().unwrap();
+    assert!(ok.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout),
+        "9223372030926249001\n9223372036854775807\n"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_backend_refuses_unpreservable_code_without_publishing() {
+    let root = root();
+    for (label, source) in [
+        (
+            "truthiness",
+            "def f(n: int) -> int:\n    if n:\n        return 1\n    return 0\n",
+        ),
+        (
+            "operand-returning and",
+            "def f(a: bool, b: bool) -> bool:\n    return a and b\n",
+        ),
+    ] {
+        let src = root.join(format!("src-{label}"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("m.py"), source).unwrap();
+        let out = root.join(format!("out-{label}"));
+        let result = convert(&src, &out);
+        assert!(!result.status.success(), "{label} should be refused");
+        assert!(!out.exists(), "{label} must not publish");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

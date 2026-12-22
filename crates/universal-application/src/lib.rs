@@ -23,6 +23,7 @@ use universal_project::{
     extract_typescript_semantic_ir, file_fingerprint, parse_typescript_syntax,
 };
 
+mod go_backend;
 mod module_conversion;
 mod move_check;
 pub use module_conversion::{

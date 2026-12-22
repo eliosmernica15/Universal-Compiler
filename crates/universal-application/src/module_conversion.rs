@@ -30,6 +30,7 @@ use crate::{
 pub enum ModuleTarget {
     PythonDataclasses,
     RustModule,
+    GoModule,
     /// A process-isolated plugin backend, identified by its installed plugin ID.
     External(String),
 }
@@ -189,6 +190,18 @@ impl ModuleTarget {
         {
             return Some(Self::RustModule);
         }
+        if target.language.eq_ignore_ascii_case("go")
+            && target
+                .framework
+                .as_deref()
+                .is_some_and(|framework| framework.eq_ignore_ascii_case("module"))
+            && target
+                .platform
+                .as_deref()
+                .is_none_or(|platform| platform.eq_ignore_ascii_case("library"))
+        {
+            return Some(Self::GoModule);
+        }
         None
     }
 
@@ -218,6 +231,7 @@ impl ModuleTarget {
         match self {
             Self::PythonDataclasses => "python-dataclasses",
             Self::RustModule => "rust-module",
+            Self::GoModule => "go-module",
             Self::External(id) => id,
         }
     }
@@ -3180,6 +3194,7 @@ fn generate_module_files(
     match target {
         ModuleTarget::PythonDataclasses => generate_python_project(ir),
         ModuleTarget::RustModule => generate_rust_project(ir),
+        ModuleTarget::GoModule => crate::go_backend::generate_go_project(ir),
         ModuleTarget::External(id) => {
             let backend = external.ok_or_else(|| {
                 PluginError::Unsupported(format!(
@@ -3693,6 +3708,7 @@ impl UniversalApplication {
             match &targets[0].1 {
                 ModuleTarget::PythonDataclasses => "typescript-to-python-module",
                 ModuleTarget::RustModule => "typescript-to-rust-module",
+                ModuleTarget::GoModule => "typescript-to-go-module",
                 ModuleTarget::External(_) => "typescript-to-plugin-module",
             }
         } else {
