@@ -472,3 +472,10 @@ output reuse, release artifacts/attestation, independent security review, review
   a clear message and nothing published. Strings are cloned instead (see previous checkpoint).
 - Evidence: `tests/ownership.rs` (reuse after move, reuse in loop refused; early return / fresh-per-iteration / reassignment compiled with rustc).
 - Limits: still no borrow checking (`&mut` aliasing), no field-level moves, lambdas ignored, refusal can be conservative for exotic flows.
+
+## Checkpoint: Python Protocol as a source (2026-12-22)
+
+- Python frontend: `class X(Protocol)` with stub methods -> IR `interface` (bases that are Protocols become `extends`); a normal class
+  inheriting a Protocol records `implements`. Protocol classes are not constructible.
+- Evidence: `behavior.rs::python_protocol_dispatch_matches_in_rust` (real Python vs rustc-compiled trait dispatch, two protocols on one class).
+- Still open: Python generics (`TypeVar`/`Generic[T]`) as a source, structural (non-inherited) protocol conformance.

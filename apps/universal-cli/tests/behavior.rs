@@ -498,3 +498,83 @@ fn python_list_iteration_matches_in_rust() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn python_protocol_dispatch_matches_in_rust() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let output = root.join("rust");
+    let result = convert(
+        &fixture.join("app"),
+        &fixture.join("specs/rust.toml"),
+        &output,
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::copy(fixture.join("app/shapes.py"), root.join("shapes.py")).unwrap();
+    let inputs = [0, 3, -4, 10];
+    let mut py = String::from("from shapes import run\n");
+    let mut rs = String::from("use backend::shapes::run;\nfn main() {\n");
+    for input in inputs {
+        py.push_str(&format!("print(run({input}))\n"));
+        rs.push_str(&format!("    println!(\"{{}}\", run({input}));\n"));
+    }
+    rs.push_str("}\n");
+    std::fs::write(root.join("driver.py"), py).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("driver.py"))
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let library = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(output.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    std::fs::write(root.join("driver.rs"), rs).unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(root.join("bin")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&python.stdout),
+        String::from_utf8_lossy(&rust.stdout)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

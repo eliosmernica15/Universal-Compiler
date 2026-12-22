@@ -17,10 +17,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use universal_core::{
     BinaryOperator, CatchClause, ClassDeclaration, ClassMember, ClassMemberKind, Declaration,
-    DeclarationKind, EnumVariant, Expression, ExpressionKind, FunctionDeclaration, LiteralValue,
-    LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr, SemanticIrMetadata,
-    SemanticModule, SourceSpan, Statement, StatementKind, TypeDeclaration, TypeDefinition, TypeRef,
-    TypeRefKind, UnaryOperator, Visibility, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
+    DeclarationKind, EnumVariant, Expression, ExpressionKind, FunctionDeclaration,
+    InterfaceDeclaration, LiteralValue, LocalBinding, ObjectEntry, Parameter, PrimitiveType,
+    SemanticIr, SemanticIrMetadata, SemanticModule, SourceSpan, Statement, StatementKind,
+    TypeDeclaration, TypeDefinition, TypeRef, TypeRefKind, UnaryOperator, Visibility,
+    SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
 };
 
 use crate::ProjectError;
@@ -38,6 +39,8 @@ struct TypeSymbol {
     declaration_id: String,
     /// False for enums, whose call syntax is a value lookup, not construction.
     constructible: bool,
+    /// True for `Protocol` classes (IR interfaces).
+    protocol: bool,
 }
 
 #[derive(Clone)]
@@ -1617,6 +1620,18 @@ fn lower_function(
     context: PythonContext<'_>,
     this_type: Option<&TypeRef>,
 ) -> Result<FunctionDeclaration, ProjectError> {
+    lower_function_inner(file, node, declaration_id, context, this_type, false)
+}
+
+/// `stub` lowers a bodiless signature (a protocol method): the body is not read.
+fn lower_function_inner(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: PythonContext<'_>,
+    this_type: Option<&TypeRef>,
+    stub: bool,
+) -> Result<FunctionDeclaration, ProjectError> {
     let (types, imports, global_types, functions) = (
         context.types,
         context.imports,
@@ -1738,6 +1753,15 @@ fn lower_function(
     let body_node = node
         .child_by_field_name("body")
         .ok_or_else(|| python_location(file, node, "function has no body"))?;
+    if stub {
+        return Ok(FunctionDeclaration {
+            type_parameters: Vec::new(),
+            async_,
+            parameters,
+            return_type,
+            body: None,
+        });
+    }
     let block = lowering.lower_statement(body_node)?;
     let body = match block {
         Some(statement) => Some(statement),
@@ -1758,6 +1782,104 @@ fn lower_function(
     })
 }
 
+/// True when a function body is only `...`, `pass` and/or a docstring.
+fn is_stub_body(file: &PythonFile, body: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = body.walk();
+    let stub = body.named_children(&mut cursor).all(|statement| {
+        statement.kind() == "pass_statement"
+            || (statement.kind() == "expression_statement"
+                && statement
+                    .named_child(0)
+                    .is_some_and(|child| matches!(child.kind(), "ellipsis" | "string")))
+    });
+    let _ = file;
+    stub
+}
+
+/// `class Shape(Protocol): def area(self) -> float: ...` becomes an IR interface.
+fn lower_protocol_class(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    bases: Vec<String>,
+    context: PythonContext<'_>,
+) -> Result<DeclarationKind, ProjectError> {
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| python_location(file, node, "protocol has no body"))?;
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "function_definition" => {
+                let name = declared_name(file, member)
+                    .ok_or_else(|| python_location(file, member, "method has no name"))?;
+                let body_node = member
+                    .child_by_field_name("body")
+                    .ok_or_else(|| python_location(file, member, "method has no body"))?;
+                if !is_stub_body(file, body_node) {
+                    return Err(python_location(
+                        file,
+                        member,
+                        "protocol methods must have a stub body (`...`)",
+                    ));
+                }
+                let member_id = format!("{declaration_id}::member::{name}");
+                let function = lower_function_inner(file, member, &member_id, context, None, true)?;
+                if function.async_ {
+                    return Err(python_location(
+                        file,
+                        member,
+                        "async protocol methods are unsupported",
+                    ));
+                }
+                members.push(ClassMember {
+                    id: member_id,
+                    name,
+                    span: source_span(&file.path, member),
+                    visibility: Visibility::Public,
+                    kind: ClassMemberKind::Method(function),
+                });
+            }
+            "expression_statement" | "pass_statement" => {
+                let is_docstring_or_pass = member.kind() == "pass_statement"
+                    || member
+                        .named_child(0)
+                        .is_some_and(|child| matches!(child.kind(), "string" | "ellipsis"));
+                if !is_docstring_or_pass {
+                    return Err(python_location(
+                        file,
+                        member,
+                        "protocol data members cannot be mixed with methods; only methods are supported",
+                    ));
+                }
+            }
+            other => {
+                return Err(python_location(
+                    file,
+                    member,
+                    format!("protocol member `{other}` is unsupported"),
+                ))
+            }
+        }
+    }
+    Ok(DeclarationKind::Interface(Box::new(InterfaceDeclaration {
+        extends: bases,
+        members,
+    })))
+}
+
+fn is_protocol_header(file: &PythonFile, node: tree_sitter::Node<'_>) -> bool {
+    node.child_by_field_name("superclasses")
+        .is_some_and(|superclasses| {
+            let mut cursor = superclasses.walk();
+            let found = superclasses
+                .named_children(&mut cursor)
+                .any(|base| text(file, base).trim().ends_with("Protocol"));
+            found
+        })
+}
+
 fn lower_class(
     file: &PythonFile,
     node: tree_sitter::Node<'_>,
@@ -1773,6 +1895,8 @@ fn lower_class(
         kind: TypeRefKind::Named(declaration_id.to_string()),
     };
     let mut bases = Vec::new();
+    let mut implements = Vec::new();
+    let mut is_protocol = false;
     if let Some(superclasses) = node.child_by_field_name("superclasses") {
         let mut cursor = superclasses.walk();
         for base in superclasses.named_children(&mut cursor) {
@@ -1788,19 +1912,41 @@ fn lower_class(
             if name == "Enum" || name == "IntEnum" || name == "StrEnum" {
                 return lower_enum_class(file, node, declaration_id);
             }
-            if name == "Protocol" || name == "ABC" {
+            if name == "Protocol" {
+                is_protocol = true;
+                continue;
+            }
+            if name == "ABC" {
                 return Err(python_location(
                     file,
                     base,
-                    "abstract base classes and protocols are unsupported",
+                    "abstract base classes are unsupported; use a Protocol",
                 ));
             }
             let symbol =
                 resolve_type_symbol(&name, types, imports, global_types).ok_or_else(|| {
                     python_location(file, base, format!("unresolved base class `{name}`"))
                 })?;
-            bases.push(symbol.declaration_id);
+            if symbol.protocol && !is_protocol_header(file, node) {
+                implements.push(symbol.declaration_id);
+            } else {
+                bases.push(symbol.declaration_id);
+            }
         }
+    }
+    if is_protocol {
+        return lower_protocol_class(
+            file,
+            node,
+            declaration_id,
+            bases,
+            PythonContext {
+                types,
+                imports,
+                global_types,
+                functions,
+            },
+        );
     }
     let body = node
         .child_by_field_name("body")
@@ -1928,7 +2074,7 @@ fn lower_class(
         type_parameters: Vec::new(),
         abstract_: false,
         extends: bases,
-        implements: Vec::new(),
+        implements,
         members,
     })))
 }
@@ -2173,7 +2319,8 @@ pub fn extract_python_semantic_ir(
                     name,
                     TypeSymbol {
                         declaration_id: symbol_id,
-                        constructible: !header.contains("Enum"),
+                        constructible: !header.contains("Enum") && !header.contains("Protocol"),
+                        protocol: header.contains("Protocol"),
                     },
                 );
             }
