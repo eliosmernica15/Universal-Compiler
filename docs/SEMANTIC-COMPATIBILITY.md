@@ -115,7 +115,8 @@ with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
 | Interfaces / Protocols | Go `interface` (structural, so no `implements` emission); interface `extends` embeds. |
 | Generics and bounds | Go type parameters; an interface bound becomes the constraint. |
 | Enums | `type E int64` with `iota` constants named `E_Variant`; variants with data refused. |
-| Refused | async, exceptions (`try`/`throw`), `switch`, `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
+| `switch` | `switch`/`case`; empty cases group into `case a, b:`. Each non-empty case must end in `break`/`return`/`continue` (fall-through is refused because Go has none). |
+| Refused | async, exceptions (`try`/`throw`), `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
 
 ## Method calls through member chains (TypeScript source)
 

@@ -1488,27 +1488,25 @@ impl<'a> FunctionLowering<'a> {
         &mut self,
         case: tree_sitter::Node<'_>,
     ) -> Result<Vec<Statement>, ProjectError> {
+        // `child_by_field_name("body")` yields only the FIRST statement of a case; take
+        // every named child except the case value (and comments), flattening a lone block.
         let mut statements = Vec::new();
-        match case.child_by_field_name("body") {
-            Some(body) if body.kind() == "statement_block" => {
-                let mut cursor = body.walk();
-                for child in body.named_children(&mut cursor) {
-                    statements.push(self.lower_statement(child)?);
-                }
+        let value_id = case
+            .child_by_field_name("value")
+            .map(|value| value.id())
+            .unwrap_or(usize::MAX);
+        let mut cursor = case.walk();
+        for child in case.named_children(&mut cursor) {
+            if child.id() == value_id || child.kind() == "comment" {
+                continue;
             }
-            Some(body) => statements.push(self.lower_statement(body)?),
-            None => {
-                let value_id = case
-                    .child_by_field_name("value")
-                    .map(|value| value.id())
-                    .unwrap_or(usize::MAX);
-                let mut cursor = case.walk();
-                for child in case.named_children(&mut cursor) {
-                    if child.id() == value_id {
-                        continue;
-                    }
-                    statements.push(self.lower_statement(child)?);
+            if child.kind() == "statement_block" {
+                let mut block_cursor = child.walk();
+                for inner in child.named_children(&mut block_cursor) {
+                    statements.push(self.lower_statement(inner)?);
                 }
+            } else {
+                statements.push(self.lower_statement(child)?);
             }
         }
         Ok(statements)

@@ -596,12 +596,58 @@ fn block(
         }
         StatementKind::Break => out.push(format!("{pad}break")),
         StatementKind::Continue => out.push(format!("{pad}continue")),
-        StatementKind::For { .. }
-        | StatementKind::Throw { .. }
-        | StatementKind::Try { .. }
-        | StatementKind::Switch { .. } => {
+        StatementKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            out.push(format!("{pad}switch {} {{", expression(discriminant, ctx)?));
+            let mut group: Vec<String> = Vec::new();
+            for (index, case) in cases.iter().enumerate() {
+                match &case.test {
+                    Some(test) => group.push(expression(test, ctx)?),
+                    None => {
+                        if index + 1 != cases.len() || !group.is_empty() {
+                            return unsupported(
+                                "`default` must be the last, ungrouped switch case",
+                            );
+                        }
+                    }
+                }
+                if case.statements.is_empty() && case.test.is_some() {
+                    // Empty case: falls into the next one in the source, i.e. a shared body.
+                    if index + 1 == cases.len() {
+                        return unsupported("trailing empty switch case");
+                    }
+                    continue;
+                }
+                let last = case.statements.last().map(|statement| &statement.kind);
+                if !matches!(
+                    last,
+                    Some(
+                        StatementKind::Break
+                            | StatementKind::Return { .. }
+                            | StatementKind::Continue
+                    )
+                ) {
+                    return unsupported(
+                        "switch case falls through; Go does not, so the behavior would change",
+                    );
+                }
+                if case.test.is_some() {
+                    out.push(format!("{pad}case {}:", group.join(", ")));
+                } else {
+                    out.push(format!("{pad}default:"));
+                }
+                group.clear();
+                for statement in &case.statements {
+                    block(statement, indent + 1, out, ctx)?;
+                }
+            }
+            out.push(format!("{pad}}}"));
+        }
+        StatementKind::For { .. } | StatementKind::Throw { .. } | StatementKind::Try { .. } => {
             return unsupported(
-                "`for`, `throw`, `try` and `switch` have no verified Go mapping yet",
+                "`for` with an update clause, `throw` and `try` have no verified Go mapping yet",
             )
         }
     }

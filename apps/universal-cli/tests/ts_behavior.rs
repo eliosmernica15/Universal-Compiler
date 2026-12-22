@@ -52,6 +52,9 @@ fn cases() -> Vec<Case> {
         c("pair_total", vec![Num(-2.0), Num(0.5)]),
         c("holder_twice", vec![Num(2.5)]),
         c("holder_twice", vec![Num(-1.0)]),
+        c("sw", vec![Num(1.0)]),
+        c("sw", vec![Num(2.0)]),
+        c("sw", vec![Num(7.0)]),
         c("join2", vec![Str("a"), Str("b")]),
         c("join2", vec![Str(""), Str("z")]),
     ]

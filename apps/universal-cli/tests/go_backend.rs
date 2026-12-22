@@ -211,3 +211,47 @@ fn go_backend_refuses_unpreservable_code_without_publishing() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn go_switch_groups_empty_cases_and_refuses_fallthrough() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.ts"),
+        "export function sw(n: number): number {\n  let r: number = 0;\n  switch (n) {\n    case 1:\n    case 2:\n      r = 20;\n      break;\n    default:\n      r = 30;\n      break;\n  }\n  return r;\n}\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    // Python/Rust cannot express grouped cases, Go can: only the Go target is used here.
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let binary = build_driver(
+        &root,
+        &out,
+        "\tfmt.Println(sw(float64(1)), sw(float64(2)), sw(float64(3)))\n",
+    );
+    let run = Command::new(binary).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "20 20 30\n");
+
+    let src2 = root.join("src2");
+    std::fs::create_dir(&src2).unwrap();
+    std::fs::write(
+        src2.join("m.ts"),
+        "export function sw(n: number): number {\n  let r: number = 0;\n  switch (n) {\n    case 1:\n      r = 1;\n    case 2:\n      r = 2;\n      break;\n  }\n  return r;\n}\n",
+    )
+    .unwrap();
+    let out2 = root.join("out2");
+    let refused = convert(&src2, &out2);
+    assert!(!refused.status.success());
+    assert!(!out2.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

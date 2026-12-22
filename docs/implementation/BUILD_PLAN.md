@@ -517,3 +517,11 @@ output reuse, release artifacts/attestation, independent security review, review
 
 - Python frontend: `PyClassTable` + `scan_class_fields` (class annotations and folded `__init__`) + `receiver_type`; `self.a.area()` / `p.a.area()` accepted,
   untyped chains refused. `pair_total` matches real Python in Rust and Go.
+
+## Checkpoint: Go switch + TypeScript switch-case bug fix (2026-12-22)
+
+- BUG FIXED (frontend): `lower_switch_body` used `child_by_field_name("body")`, which returns only the first statement of a `case`, silently dropping the
+  rest (e.g. `n = 10; break;` lost the `break`). Backends happened to refuse the result, so no wrong output shipped, but valid programs were rejected.
+  Regression: `frontend_properties.rs::switch_case_keeps_every_statement`; behavior: `sw` in `ts_behavior.rs` (Node = Python = Rust = Go).
+- Go backend: `switch` with grouped empty cases; fall-through refused.
+- Flaky-test hunt: one unexplained failure in a full run was not reproduced in 11 further full runs (3 under CPU load). Unresolved, not diagnosed.

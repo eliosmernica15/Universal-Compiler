@@ -155,3 +155,19 @@ export function holder_twice(s: number): number {
   const h: Holder<Square> = new Holder(new Square(s));
   return h.twice();
 }
+
+export function sw(n: number): number {
+  let r: number = 0;
+  switch (n) {
+    case 1:
+      r = 10;
+      break;
+    case 2:
+      r = 20;
+      break;
+    default:
+      r = 30;
+      break;
+  }
+  return r;
+}

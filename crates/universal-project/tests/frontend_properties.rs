@@ -398,3 +398,15 @@ fn python_attribute_chain_calls_are_typed_through_class_fields() {
         );
     }
 }
+
+#[test]
+fn switch_case_keeps_every_statement() {
+    let source = "export function f(n: number): number {\n  let r: number = 0;\n  switch (n) {\n    case 1:\n      r = 10;\n      r = r + 1;\n      break;\n    default:\n      r = 3;\n      break;\n  }\n  return r;\n}\n";
+    let ir = extract_typescript_semantic_ir(&[("m.ts".to_string(), source.as_bytes().to_vec())])
+        .unwrap();
+    let json = serde_json::to_value(&ir).unwrap();
+    let text = json.to_string();
+    // The first case holds two assignments and the break: all must survive lowering.
+    assert_eq!(text.matches("\"kind\":\"break\"").count(), 2, "{text}");
+    assert_eq!(text.matches("\"kind\":\"assignment\"").count(), 3, "{text}");
+}
