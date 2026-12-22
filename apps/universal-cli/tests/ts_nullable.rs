@@ -131,3 +131,77 @@ fn nullable_parameters_match_node_in_python_and_rust() {
     assert!(!go.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+const PY_SOURCE: &str = "from typing import Optional\n\ndef pick(a: float, b: Optional[float]) -> float:\n    if b is None:\n        return a\n    return a + b\n\ndef has(b: float | None) -> bool:\n    return b is not None\n";
+
+#[test]
+fn python_is_none_matches_real_python_in_rust() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!(".universal-pynull-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("m.py"), PY_SOURCE).unwrap();
+    let driver =
+        "print(pick(1.0, 2.0))\nprint(pick(1.0, None))\nprint(has(None))\nprint(has(0.0))\n";
+    std::fs::write(
+        root.join("oracle.py"),
+        format!(
+            "import sys\nsys.path.insert(0, {:?})\nfrom m import *\n{driver}",
+            src.display().to_string()
+        ),
+    )
+    .unwrap();
+    let py = Command::new("python3")
+        .arg("-B")
+        .arg(root.join("oracle.py"))
+        .output()
+        .unwrap();
+    let expected = text(py, "python oracle");
+
+    let rs = root.join("rs");
+    let r = convert(&src, "rust", &rs);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let lib = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(rs.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        lib.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lib.stderr)
+    );
+    std::fs::write(
+        root.join("driver.rs"),
+        "use backend::m::*;\nfn main() {\n println!(\"{}\", pick(1.0, Some(2.0)));\n println!(\"{}\", pick(1.0, None));\n println!(\"{}\", has(None));\n println!(\"{}\", has(Some(0.0)));\n}\n",
+    )
+    .unwrap();
+    let c = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("driver_bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    let out = Command::new(root.join("driver_bin")).output().unwrap();
+    assert_eq!(expected, text(out, "rust"));
+    std::fs::remove_dir_all(root).unwrap();
+}

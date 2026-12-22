@@ -591,3 +591,8 @@ IMPLEMENTED/TESTED: TS `null` literal, `T | null` params, `x is None` in Python,
 Rust (unwrap on guarded reads; see SEMANTIC-COMPATIBILITY). Before this, Rust emitted
 uncompilable code for an optional used in arithmetic. NOT DONE: flow-sensitive narrowing proof,
 optional assignment in Rust, Go optionals, `undefined` distinct from `null`.
+
+## Checkpoint: Python `is None` (2026-12-22)
+
+IMPLEMENTED/TESTED: Python frontend accepts `is None` / `is not None`; Python -> Rust output
+matches real Python (`ts_nullable.rs`). Other identity tests and membership (`in`) remain refused.

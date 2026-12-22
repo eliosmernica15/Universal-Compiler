@@ -924,11 +924,22 @@ impl<'a> PythonLowering<'a> {
                     "<=" => BinaryOperator::LessThanOrEqual,
                     ">" => BinaryOperator::GreaterThan,
                     ">=" => BinaryOperator::GreaterThanOrEqual,
+                    // `x is None` / `x is not None` is the only identity test with a
+                    // defined meaning in every target.
+                    "is" | "is not"
+                        if operands.iter().filter(|o| o.kind() == "none").count() == 1 =>
+                    {
+                        if operator.kind() == "is" {
+                            BinaryOperator::Equal
+                        } else {
+                            BinaryOperator::NotEqual
+                        }
+                    }
                     "is" | "is not" | "in" | "not in" => {
                         return Err(python_location(
                             self.file,
                             operator,
-                            "identity and membership comparisons are unsupported",
+                            "identity comparisons other than `is None` and membership comparisons are unsupported",
                         ))
                     }
                     other => {

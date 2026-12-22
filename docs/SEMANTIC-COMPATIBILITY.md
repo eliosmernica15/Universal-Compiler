@@ -172,7 +172,7 @@ empty `switch` cases (Python and Rust).
 optional outside a null comparison is emitted as `.clone().unwrap()` (the source is assumed to
 have narrowed it with a guard such as `if (x === null) return ...;`), so a `None` there panics
 rather than computing with `null`. Assigning to an optional variable and returning a non-literal
-optional are refused in Rust. The Go target refuses optionals. Verified against Node in
+optional are refused in Rust. The Go target refuses optionals. Python source accepts `x is None` / `x is not None` (the only identity test supported) with the same lowering. Verified against Node and real Python in
 `apps/universal-cli/tests/ts_nullable.rs`.
 
 ## Frontend fixes in this round
