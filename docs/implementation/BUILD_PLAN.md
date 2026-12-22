@@ -532,3 +532,7 @@ output reuse, release artifacts/attestation, independent security review, review
 - TypeScript: explicit `new X<T>(...)` type arguments are validated (must resolve); `new C(...).m()` and parenthesized receivers typed.
 - Not done: call-result receivers (`f().m()`; needs function return-type table), JavaScript frontend (needs JSDoc typing design; plain JS has no types and the
   frontend refuses untyped declarations), Go maps/optionals/async, Python/Rust exception targets.
+
+## Checkpoint: call-result receivers (2026-12-22)
+
+- TS and Python frontends type `f().m()` via function return-type tables; refusal tests in `frontend_properties.rs`; behavior `via_factory` in both fixtures.

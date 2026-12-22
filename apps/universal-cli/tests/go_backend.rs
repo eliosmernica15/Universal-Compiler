@@ -100,6 +100,7 @@ fn python_app_converted_to_go_matches_python() {
         ("run(3)", "run(int64(3))"),
         ("bounded(-4)", "bounded(int64(-4))"),
         ("pair_total(3, -4)", "pair_total(int64(3), int64(-4))"),
+        ("via_factory(5)", "via_factory(int64(5))"),
         ("boxed_num(4)", "boxed_num(int64(4))"),
         ("boxed_str('hi')", "boxed_str(\"hi\")"),
         ("total([1, 2, 3, 4])", "total([]int64{1, 2, 3, 4})"),
@@ -109,7 +110,7 @@ fn python_app_converted_to_go_matches_python() {
         ),
     ];
     let mut py = String::from(
-        "from calc import *\nfrom counter import *\nfrom color import label\nfrom shapes import run, bounded, pair_total\nfrom boxes import boxed_num, boxed_str\nfrom lists import total, count_pos\n",
+        "from calc import *\nfrom counter import *\nfrom color import label\nfrom shapes import run, bounded, pair_total, via_factory\nfrom boxes import boxed_num, boxed_str\nfrom lists import total, count_pos\n",
     );
     let mut go = String::new();
     for (python_case, go_case) in cases {

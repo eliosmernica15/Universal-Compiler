@@ -175,3 +175,11 @@ export function sw(n: number): number {
 export function fresh_area(s: number): number {
   return new Square(s).area();
 }
+
+export function make_square(s: number): Square {
+  return new Square(s);
+}
+
+export function via_factory(s: number): number {
+  return make_square(s).area() + make_square(s + 1).scaled(2);
+}

@@ -424,3 +424,30 @@ fn explicit_new_type_arguments_must_resolve() {
         extract_typescript_semantic_ir(&[("m.ts".to_string(), bad.as_bytes().to_vec())]).is_err()
     );
 }
+
+#[test]
+fn call_result_receivers_need_a_known_class_return_type() {
+    let ts_ok =
+        "export class S { constructor(public s: number) {} area(): number { return this.s; } }\n\
+                 export function mk(n: number): S { return new S(n); }\n\
+                 export function f(n: number): number { return mk(n).area(); }\n";
+    let ir =
+        extract_typescript_semantic_ir(&[("m.ts".to_string(), ts_ok.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    let ts_bad = "export function n(): number { return 1; }\n\
+                  export function f(): number { return n().area(); }\n";
+    assert!(
+        extract_typescript_semantic_ir(&[("m.ts".to_string(), ts_bad.as_bytes().to_vec())])
+            .is_err()
+    );
+    let py_ok = "class S:\n    s: int\n    def __init__(self, s: int) -> None:\n        self.s = s\n    def area(self) -> int:\n        return self.s\n\n\
+                 def mk(n: int) -> S:\n    return S(n)\n\n\
+                 def f(n: int) -> int:\n    return mk(n).area()\n";
+    let ir =
+        extract_python_semantic_ir(&[("m.py".to_string(), py_ok.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    let py_bad = "def n() -> int:\n    return 1\n\ndef f() -> int:\n    return n().area()\n";
+    assert!(
+        extract_python_semantic_ir(&[("m.py".to_string(), py_bad.as_bytes().to_vec())]).is_err()
+    );
+}

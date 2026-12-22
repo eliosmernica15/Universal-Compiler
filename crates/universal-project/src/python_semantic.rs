@@ -573,6 +573,8 @@ fn union_kind(
 #[derive(Default)]
 struct PyClassTable {
     fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    /// Return types of non-generic top-level functions by declaration id.
+    returns: BTreeMap<String, TypeRef>,
 }
 
 struct PythonLowering<'a> {
@@ -619,6 +621,14 @@ impl<'a> PythonLowering<'a> {
             "identifier" => self
                 .resolve_value(text(self.file, node).trim())
                 .map(|(_, ty)| ty),
+            "call" => {
+                let callee = node.child_by_field_name("function")?;
+                if callee.kind() != "identifier" {
+                    return None;
+                }
+                let symbol = self.functions.get(text(self.file, callee).trim())?;
+                self.classes.returns.get(&symbol.declaration_id).cloned()
+            }
             "attribute" => {
                 let owner = self.receiver_type(node.child_by_field_name("object")?)?;
                 let class_id = match owner.kind {
@@ -2689,6 +2699,25 @@ pub fn extract_python_semantic_ir(
         let module = module_id(&file.path);
         let mut cursor = file.tree.root_node().walk();
         for statement in file.tree.root_node().children(&mut cursor) {
+            if statement.kind() == "function_definition" {
+                if let (Some(name), Some(annotation)) = (
+                    declared_name(file, statement),
+                    statement.child_by_field_name("return_type"),
+                ) {
+                    let mut used = Vec::new();
+                    type_vars_under(file, annotation, &file_types, &mut used);
+                    if used.is_empty() {
+                        if let Ok(ty) =
+                            lower_type(file, annotation, &file_types, &file_imports, &global_types)
+                        {
+                            class_table
+                                .returns
+                                .insert(declaration_id(&module, "function", &name), ty);
+                        }
+                    }
+                }
+                continue;
+            }
             let definition = match statement.kind() {
                 "class_definition" => Some(statement),
                 "decorated_definition" => statement

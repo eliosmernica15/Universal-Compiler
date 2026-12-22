@@ -57,6 +57,8 @@ fn cases() -> Vec<Case> {
         c("sw", vec![Num(7.0)]),
         c("fresh_area", vec![Num(1.5)]),
         c("fresh_area", vec![Num(-2.0)]),
+        c("via_factory", vec![Num(2.0)]),
+        c("via_factory", vec![Num(-0.5)]),
         c("join2", vec![Str("a"), Str("b")]),
         c("join2", vec![Str(""), Str("z")]),
     ]

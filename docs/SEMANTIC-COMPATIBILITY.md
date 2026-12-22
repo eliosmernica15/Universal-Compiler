@@ -127,3 +127,6 @@ properties). The final receiver must be a user class/interface/bounded type para
 refused. This makes bounded generic classes (`class Holder<T extends Shape>`) usable end to end; verified Node = Python = Rust = Go
 (`ts_behavior.rs`: `pair_total`, `holder_twice`). Python sources get the same treatment (annotated fields and `self.x = x` constructor folds feed the table; verified vs real Python in Rust and Go via `pair_total`). Not covered: chains through optional/union fields, call results
 as receivers (`f().m()`), `new Holder<Square>(...)` explicit type arguments.
+
+Call-result receivers: `make_square(s).area()` (TypeScript and Python) resolve through a pre-pass table of non-async, non-generic top-level function
+return types; a function returning a primitive or an unknown type is refused as a receiver. Verified Node/Python = Rust = Go (`via_factory`).

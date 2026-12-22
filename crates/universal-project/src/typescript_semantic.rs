@@ -491,6 +491,8 @@ fn resolve_type_symbol(
 #[derive(Default)]
 struct ClassTable {
     fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    /// Return types of non-async, non-generic top-level functions by declaration id.
+    returns: BTreeMap<String, TypeRef>,
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +600,14 @@ impl<'a> FunctionLowering<'a> {
                 })
             }
             "parenthesized_expression" => self.receiver_type(node.named_child(0)?),
+            "call_expression" => {
+                let callee = node.child_by_field_name("function")?;
+                if callee.kind() != "identifier" {
+                    return None;
+                }
+                let symbol = self.functions.get(text(self.file, callee).trim())?;
+                self.classes.returns.get(&symbol.declaration_id).cloned()
+            }
             "member_expression" => {
                 let object = node.child_by_field_name("object")?;
                 let property = node.child_by_field_name("property")?;
@@ -2227,6 +2237,32 @@ pub fn extract_typescript_semantic_ir(
         let empty_table = ClassTable::default();
         if let Some(entries) = planned.get(&file.path) {
             for (name, plan) in entries {
+                if let DeclarationPlan::Function(node) = plan {
+                    let is_async = node
+                        .children(&mut node.walk())
+                        .any(|child| child.kind() == "async");
+                    if is_async || node.child_by_field_name("type_parameters").is_some() {
+                        continue;
+                    }
+                    if let Some(annotation) = node.child_by_field_name("return_type") {
+                        // Annotation nodes wrap the type; unwrap `: T`.
+                        let inner = if annotation.kind() == "type_annotation" {
+                            annotation.named_child(0)
+                        } else {
+                            Some(annotation)
+                        };
+                        if let Some(inner) = inner {
+                            if let Ok(ty) =
+                                lower_type(file, inner, &file_types, &imports, &global_types)
+                            {
+                                class_table.returns.insert(
+                                    declaration_id(&module_id(&file.path), "function", name),
+                                    ty,
+                                );
+                            }
+                        }
+                    }
+                }
                 if let DeclarationPlan::Class(node) = plan {
                     let id = declaration_id(&module_id(&file.path), "class", name);
                     let fields = scan_class_fields(

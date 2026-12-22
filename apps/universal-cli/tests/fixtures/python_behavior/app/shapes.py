@@ -63,3 +63,11 @@ class Pair:
 def pair_total(a: int, b: int) -> int:
     p: Pair = Pair(Square(a), Square(b))
     return p.total() + p.left.area()
+
+
+def make_square(side: int) -> Square:
+    return Square(side)
+
+
+def via_factory(side: int) -> int:
+    return make_square(side).area() + make_square(side + 1).scaled(2)
