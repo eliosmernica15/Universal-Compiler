@@ -364,3 +364,41 @@ fn indexing_assignment_is_refused_in_rust() {
     assert!(!root.join("rs").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn go_index_assignment_aliases_the_callers_slice_like_python() {
+    if Command::new("go").arg("version").output().is_err() {
+        return;
+    }
+    let root = tmp("index-assign-go");
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.py"),
+        "def put(xs: list[int], v: int) -> int:\n    xs[0] = v\n    return xs[0]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("oracle.py"),
+        format!(
+            "import sys\nsys.path.insert(0, {:?})\nfrom m import *\nxs = [1, 2]\nprint(put(xs, 9))\nprint(xs[0])\nprint(xs[1])\n",
+            src.display().to_string()
+        ),
+    )
+    .unwrap();
+    let expected = lines(
+        Command::new("python3")
+            .arg("-B")
+            .arg(root.join("oracle.py"))
+            .output()
+            .unwrap(),
+        "python oracle",
+    );
+    let go = root.join("go");
+    convert(&src, "go", &go);
+    assert_eq!(
+        expected,
+        go_run(&root, &go, "\txs := []int64{1, 2}\n\tfmt.Println(put(xs, 9))\n\tfmt.Println(xs[0])\n\tfmt.Println(xs[1])\n")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

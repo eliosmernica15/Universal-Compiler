@@ -643,3 +643,8 @@ Go `int` vs `int64` are conflated by the Go frontend (it accepts some programs r
 
 IMPLEMENTED/TESTED: index reads in Rust and Go backends (Python oracle, plus out-of-range panic check); Rust index
 assignment refused. NOT DONE: verified Go index assignment, string indexing, negative-index wraparound parity.
+
+## Checkpoint: Go index assignment (2026-12-22)
+
+CORRECTION: the previous checkpoint's doc said the Go backend emitted index assignment; it actually refused it. It now
+emits it and aliasing with the caller's slice is verified against Python (`length.rs`). Rust still refuses (owned `Vec`).

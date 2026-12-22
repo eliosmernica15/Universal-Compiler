@@ -188,7 +188,7 @@ Indexing reads (`xs[i]`): Rust `xs[usize::try_from(i as i64).expect(..)].clone()
 or out-of-range index panics in Rust/Go (Python raises `IndexError`; Python negative indices wrap and JavaScript yields
 `undefined`, which the targets do not reproduce, so literal negative indices are refused). String indexing is refused in
 Rust and fails to compile in Go (byte vs string). Assignment through an index is refused in Rust (`Vec` parameters are
-owned, so the caller would not see the mutation); the Go backend emits it with slice aliasing but this is not yet verified.
+owned, so the caller would not see the mutation). The Go backend emits it; slices alias like Python lists, verified against Python in `length.rs`.
 
 ## Frontend fixes in this round
 

@@ -672,7 +672,9 @@ fn block(
         StatementKind::Assignment { target, value } => {
             if !matches!(
                 target.kind,
-                ExpressionKind::Identifier { .. } | ExpressionKind::Member { .. }
+                ExpressionKind::Identifier { .. }
+                    | ExpressionKind::Member { .. }
+                    | ExpressionKind::Index { .. }
             ) {
                 return unsupported("assignment target form");
             }
