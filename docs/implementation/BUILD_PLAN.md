@@ -451,3 +451,16 @@ output reuse, release artifacts/attestation, independent security review, review
 - Interface `extends` now supported end to end (Rust emits supertraits and `impl` for each, behavior-tested); extending a non-interface is refused by both backends.
 - Still open: generic interfaces/classes, Python `Protocol` as a source,
   `dyn Trait` for interface-typed fields.
+
+## Checkpoint: generic classes + Rust ownership/string fixes (2026-12-22)
+
+- IR: `ClassDeclaration.type_parameters` (optional in JSON, scoped to the class, validator-checked). TS frontend lowers unconstrained
+  class generics; generic methods and constraints are refused. `receiver.method()` accepts `Box<T>` receivers.
+- Backends: Python `Generic[T]`; Rust `struct Box<T>` / `impl<T: Clone>`.
+- FOUND AND FIXED (pre-existing, not generics-related): Rust codegen emitted `numeric::add(a, b)` for `String + String` when neither
+  operand was a literal (rustc rejects), returned non-Copy fields out of `&self` (E0507), and passed `String` variables by value
+  then reused them (E0382). Now: string-typed ids/fields tracked, `+` on strings becomes `format!`, `self.<non-Copy field>` reads are
+  cloned when moved, string variable arguments are cloned. Class/Vec arguments are deliberately NOT cloned (it would break aliasing).
+- Lesson recorded: Rust output is only trustworthy where the three-way behavior test compiles it; ownership analysis is still
+  heuristic (no real borrow/move analysis). Reusing a moved non-String, non-Copy value (e.g. a class instance passed by value then used)
+  can still produce rustc errors.

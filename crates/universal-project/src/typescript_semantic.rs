@@ -586,9 +586,13 @@ impl<'a> FunctionLowering<'a> {
                 ))
             }
         };
-        let is_user_type = self
-            .resolve_value(&receiver_name)
-            .is_some_and(|(_, ty)| matches!(ty.kind, TypeRefKind::Named(_)));
+        let is_user_type =
+            self.resolve_value(&receiver_name)
+                .is_some_and(|(_, ty)| match ty.kind {
+                    TypeRefKind::Named(_) => true,
+                    TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
+                    _ => false,
+                });
         if !is_user_type {
             return Err(location(
                 self.file,
@@ -1504,18 +1508,15 @@ fn promise_argument<'tree>(
     arguments.named_child(0)
 }
 
-fn lower_function(
+/// Lowers `<T, U>` on a function or class into type parameters plus a type map in which
+/// they resolve. Constraints and defaults are refused.
+fn lower_type_parameters(
     file: &ParsedFile,
     node: tree_sitter::Node<'_>,
     declaration_id: &str,
-    context: LoweringContext<'_>,
-    this_type: Option<&TypeRef>,
-) -> Result<FunctionDeclaration, ProjectError> {
-    let parameters_node = node
-        .child_by_field_name("parameters")
-        .ok_or_else(|| location(file, node, "function has no parameters"))?;
-    // Unconstrained generic parameters become type symbols visible to this function only.
-    let mut local_types = context.types.clone();
+    base_types: &BTreeMap<String, TypeSymbol>,
+) -> Result<(Vec<TypeParameter>, BTreeMap<String, TypeSymbol>), ProjectError> {
+    let mut local_types = base_types.clone();
     let mut type_parameters = Vec::new();
     if let Some(list) = node.child_by_field_name("type_parameters") {
         let mut cursor = list.walk();
@@ -1546,6 +1547,22 @@ fn lower_function(
             });
         }
     }
+    Ok((type_parameters, local_types))
+}
+
+fn lower_function(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+    this_type: Option<&TypeRef>,
+) -> Result<FunctionDeclaration, ProjectError> {
+    let parameters_node = node
+        .child_by_field_name("parameters")
+        .ok_or_else(|| location(file, node, "function has no parameters"))?;
+    // Unconstrained generic parameters become type symbols visible to this function only.
+    let (type_parameters, local_types) =
+        lower_type_parameters(file, node, declaration_id, context.types)?;
     let is_async = node
         .children(&mut node.walk())
         .any(|child| child.kind() == "async");
@@ -1696,6 +1713,12 @@ fn lower_class(
     declaration_id: &str,
     context: LoweringContext<'_>,
 ) -> Result<ClassDeclaration, ProjectError> {
+    let (type_parameters, class_types) =
+        lower_type_parameters(file, node, declaration_id, context.types)?;
+    let context = LoweringContext {
+        types: &class_types,
+        ..context
+    };
     let mut extends = Vec::new();
     let mut implements = Vec::new();
     let mut heritage_cursor = node.walk();
@@ -1774,6 +1797,13 @@ fn lower_class(
                     kind: TypeRefKind::Named(declaration_id.to_string()),
                 };
                 let function = lower_function(file, member, &member_id, context, Some(&this_type))?;
+                if !function.type_parameters.is_empty() {
+                    return Err(location(
+                        file,
+                        member,
+                        "generic methods are unsupported; only the class itself may be generic",
+                    ));
+                }
                 if name == "constructor" {
                     let parameters = member
                         .child_by_field_name("parameters")
@@ -1896,6 +1926,7 @@ fn lower_class(
         }
     }
     Ok(ClassDeclaration {
+        type_parameters,
         abstract_,
         extends,
         implements,

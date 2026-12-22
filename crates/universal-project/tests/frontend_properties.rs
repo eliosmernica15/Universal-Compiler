@@ -242,3 +242,51 @@ fn unsupported_interface_forms_are_refused() {
         );
     }
 }
+
+const GENERIC_CLASS: &str = "export class Box<T> {\n  constructor(public value: T) {}\n  get(): T { return this.value; }\n}\n\
+export function other(x: T): number { return 1; }\n";
+
+#[test]
+fn class_type_parameter_is_scoped_to_its_class() {
+    // `T` is visible inside `Box` but must not leak to a sibling function.
+    assert!(extract_typescript_semantic_ir(&[(
+        "g.ts".to_string(),
+        GENERIC_CLASS.as_bytes().to_vec()
+    )])
+    .is_err());
+}
+
+#[test]
+fn generic_class_ir_round_trips_and_refuses_unsupported_forms() {
+    let source = "export class Box<T> {\n  constructor(public value: T) {}\n  get(): T { return this.value; }\n}\n";
+    let ir = extract_typescript_semantic_ir(&[("g.ts".to_string(), source.as_bytes().to_vec())])
+        .expect("unconstrained generic classes are supported");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    assert_eq!(
+        json["modules"][0]["declarations"][0]["kind"]["type_parameters"][0]["name"],
+        "T"
+    );
+    let round_tripped: SemanticIr = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(round_tripped, ir);
+
+    // Removing the declaration leaves dangling references that must not validate.
+    let mut tampered = json;
+    tampered["modules"][0]["declarations"][0]["kind"]
+        .as_object_mut()
+        .unwrap()
+        .remove("type_parameters");
+    let tampered: SemanticIr = serde_json::from_value(tampered).unwrap();
+    assert!(!tampered.validate().is_valid());
+
+    for bad in [
+        "export class B<T extends number> { constructor(public v: T) {} }\n",
+        "export class B { constructor(public v: number) {}\n  m<T>(x: T): T { return x; } }\n",
+    ] {
+        assert!(
+            extract_typescript_semantic_ir(&[("b.ts".to_string(), bad.as_bytes().to_vec())])
+                .is_err(),
+            "{bad}"
+        );
+    }
+}

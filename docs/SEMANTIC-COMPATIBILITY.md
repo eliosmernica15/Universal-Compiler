@@ -35,6 +35,7 @@ covered separately at the end.
 | Type aliases | P | P | P | |
 | Typed functions | P | P | P | Parameter, return and local types are required. |
 | Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; Methods that assign fields are emitted with `&mut self` (behavior-tested for Python counters); callers need a mutable binding. |
+| Generic classes (`class Box<T>`) | P | P | X | Unconstrained class type parameters only (IR `type_parameters` on classes, scoped to the class). Python `Generic[T]`; Rust `struct Box<T>` + `impl<T: Clone>`. Behavior-tested with number and string instantiations. Refused: constraints/defaults, generic methods, generic class + `implements` on Rust. `new Box<T>(..)` type arguments are inferred from the declared type, not read. |
 | Interfaces (method signatures) | P | P | X | TS `interface` with only method signatures is a first-class IR `interface` declaration: Python `Protocol`, Rust `trait` (+ `impl Trait for Type`; parameters become `impl Trait`). Behavior-tested against Node (`ts_behavior.rs`). Rust refuses interface-typed fields/locals/returns, implementing methods that mutate fields, generics and mixed data+method interfaces. Interface `extends` is supported. |
 | Inheritance | P | X | X | Python target preserves base ordering; Rust refuses inheritance. |
 | Exceptions (`try`/`catch`/`throw`) | P | X | X | Rust has no exception semantics. |

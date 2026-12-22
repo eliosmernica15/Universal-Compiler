@@ -100,13 +100,25 @@ fn declaration_json(declaration: &Declaration) -> serde_json::Value {
             "extends": interface.extends,
             "members": interface.members.iter().map(class_member_json).collect::<Vec<_>>(),
         }),
-        DeclarationKind::Class(class) => serde_json::json!({
-            "kind": "class",
-            "abstract": class.abstract_,
-            "extends": class.extends,
-            "implements": class.implements,
-            "members": class.members.iter().map(class_member_json).collect::<Vec<_>>(),
-        }),
+        DeclarationKind::Class(class) => {
+            let mut value = serde_json::json!({
+                "kind": "class",
+                "abstract": class.abstract_,
+                "extends": class.extends,
+                "implements": class.implements,
+                "members": class.members.iter().map(class_member_json).collect::<Vec<_>>(),
+            });
+            if !class.type_parameters.is_empty() {
+                value["type_parameters"] = serde_json::Value::Array(
+                    class
+                        .type_parameters
+                        .iter()
+                        .map(type_parameter_json)
+                        .collect(),
+                );
+            }
+            value
+        }
     };
     serde_json::json!({
         "id": declaration.id,
@@ -556,6 +568,8 @@ pub struct InterfaceDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassDeclaration {
     pub abstract_: bool,
+    /// Unconstrained type parameters, visible only inside this class.
+    pub type_parameters: Vec<TypeParameter>,
     /// Base class or interface declaration IDs.
     pub extends: Vec<String>,
     /// Implemented interface declaration IDs.
@@ -1056,6 +1070,7 @@ impl<'a> Validator<'a> {
     fn collect_declaration(&mut self, declaration: &'a Declaration) {
         match &declaration.kind {
             DeclarationKind::Function(function) => {
+                let scope_start = self.scoped_type_parameters.len();
                 for type_parameter in &function.type_parameters {
                     self.register_id(&type_parameter.id, Some(&type_parameter.span));
                     self.scoped_type_parameters.push(&type_parameter.id);
@@ -1069,7 +1084,7 @@ impl<'a> Validator<'a> {
                 if let Some(body) = &function.body {
                     self.collect_statement(body);
                 }
-                self.scoped_type_parameters.clear();
+                self.scoped_type_parameters.truncate(scope_start);
             }
             DeclarationKind::Variable(variable) => {
                 self.collect_type(&variable.ty);
@@ -1118,6 +1133,11 @@ impl<'a> Validator<'a> {
                 }
             }
             DeclarationKind::Class(class) => {
+                let class_scope_start = self.scoped_type_parameters.len();
+                for type_parameter in &class.type_parameters {
+                    self.register_id(&type_parameter.id, Some(&type_parameter.span));
+                    self.scoped_type_parameters.push(&type_parameter.id);
+                }
                 for reference in class.extends.iter().chain(class.implements.iter()) {
                     self.references.push((reference, "type", None));
                 }
@@ -1139,6 +1159,7 @@ impl<'a> Validator<'a> {
                         }
                     }
                 }
+                self.scoped_type_parameters.truncate(class_scope_start);
             }
         }
     }
@@ -1628,11 +1649,19 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
         "class" => {
             ir_reject_unknown(
                 kind_object,
-                &["kind", "abstract", "extends", "implements", "members"],
+                &[
+                    "kind",
+                    "abstract",
+                    "type_parameters",
+                    "extends",
+                    "implements",
+                    "members",
+                ],
                 &kind_path,
             )?;
             DeclarationKind::Class(Box::new(ClassDeclaration {
                 abstract_: ir_bool(kind_object, "abstract", &kind_path)?,
+                type_parameters: ir_type_parameters(kind_object, &kind_path)?,
                 extends: ir_string_array(kind_object, "extends", &kind_path)?,
                 implements: ir_string_array(kind_object, "implements", &kind_path)?,
                 members: ir_array(kind_object, "members", &kind_path)?
@@ -1665,6 +1694,29 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
         span: ir_span(declaration, path)?,
         kind,
     })
+}
+
+fn ir_type_parameters(
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Result<Vec<TypeParameter>, String> {
+    match map.get("type_parameters") {
+        None => Ok(Vec::new()),
+        Some(_) => ir_array(map, "type_parameters", path)?
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let at = format!("{path}.type_parameters[{index}]");
+                let object = ir_object(value, &at)?;
+                ir_reject_unknown(object, &["id", "name", "span"], &at)?;
+                Ok(TypeParameter {
+                    id: ir_string(object, "id", &at)?,
+                    name: ir_string(object, "name", &at)?,
+                    span: ir_span(object, &at)?,
+                })
+            })
+            .collect(),
+    }
 }
 
 fn ir_class_member(value: &serde_json::Value, path: &str) -> Result<ClassMember, String> {
@@ -1747,23 +1799,7 @@ fn ir_function_fields(
         None | Some(serde_json::Value::Null) => None,
         Some(body) => Some(ir_statement(body, &format!("{path}.body"))?),
     };
-    let type_parameters = match map.get("type_parameters") {
-        None => Vec::new(),
-        Some(_) => ir_array(map, "type_parameters", path)?
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let at = format!("{path}.type_parameters[{index}]");
-                let object = ir_object(value, &at)?;
-                ir_reject_unknown(object, &["id", "name", "span"], &at)?;
-                Ok(TypeParameter {
-                    id: ir_string(object, "id", &at)?,
-                    name: ir_string(object, "name", &at)?,
-                    span: ir_span(object, &at)?,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?,
-    };
+    let type_parameters = ir_type_parameters(map, path)?;
     Ok(FunctionDeclaration {
         async_: ir_bool(map, "async", path)?,
         type_parameters,

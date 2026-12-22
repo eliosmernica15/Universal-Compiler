@@ -238,6 +238,18 @@ fn record_boolean(names: &mut BTreeMap<String, String>, id: &str) {
     names.insert(boolean_marker(id), String::new());
 }
 
+/// Records what Rust codegen cannot infer from a bare identifier: whether it holds a
+/// `String` (so `+` concatenates) and whether it is non-`Copy` (so passing it by value
+/// must clone, as the source language would keep using it).
+fn record_value_kind(names: &mut BTreeMap<String, String>, id: &str, ty: &TypeRef) {
+    if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String)) {
+        names.insert(format!("@str:{id}"), String::new());
+    }
+    if !is_rust_copy_field(ty, names) {
+        names.insert(format!("@nc:{id}"), String::new());
+    }
+}
+
 fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
     let mut names = BTreeMap::new();
     for module in &ir.modules {
@@ -251,6 +263,7 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                     if is_boolean_type(&function.return_type) {
                         record_boolean(&mut names, &declaration.id);
                     }
+                    record_value_kind(&mut names, &declaration.id, &function.return_type);
                     for parameter in &function.parameters {
                         names.insert(
                             parameter.id.clone(),
@@ -263,6 +276,7 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                         if is_boolean_type(&parameter.ty) {
                             record_boolean(&mut names, &parameter.id);
                         }
+                        record_value_kind(&mut names, &parameter.id, &parameter.ty);
                     }
                     if let Some(body) = &function.body {
                         collect_statement_names(body, &mut names);
@@ -275,6 +289,7 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                             if is_boolean_type(&field.ty) {
                                 record_boolean(&mut names, &field.id);
                             }
+                            record_value_kind(&mut names, &field.id, &field.ty);
                         }
                     }
                     TypeDefinition::Enum { variants } => {
@@ -286,18 +301,34 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                                 if is_boolean_type(&field.ty) {
                                     record_boolean(&mut names, &field.id);
                                 }
+                                record_value_kind(&mut names, &field.id, &field.ty);
                             }
                         }
                     }
                     TypeDefinition::Alias { .. } => {}
                 },
                 DeclarationKind::Class(class) => {
+                    for type_parameter in &class.type_parameters {
+                        names.insert(type_parameter.id.clone(), type_parameter.name.clone());
+                    }
                     for member in &class.members {
                         names.insert(member.id.clone(), member.name.clone());
                         match &member.kind {
                             ClassMemberKind::Field { ty, .. } => {
                                 if is_boolean_type(ty) {
                                     record_boolean(&mut names, &member.id);
+                                }
+                                record_value_kind(&mut names, &member.id, ty);
+                                if !is_rust_copy_field(ty, &names) {
+                                    names
+                                        .insert(format!("#noncopy:{}", member.name), String::new());
+                                }
+                                if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String))
+                                {
+                                    names.insert(
+                                        format!("#strfield:{}", member.name),
+                                        String::new(),
+                                    );
                                 }
                             }
                             ClassMemberKind::Method(function)
@@ -314,6 +345,7 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                                     if is_boolean_type(&parameter.ty) {
                                         record_boolean(&mut names, &parameter.id);
                                     }
+                                    record_value_kind(&mut names, &parameter.id, &parameter.ty);
                                 }
                                 if let Some(body) = &function.body {
                                     collect_statement_names(body, &mut names);
@@ -361,6 +393,9 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
             if binding.ty.as_ref().is_some_and(is_boolean_type) {
                 record_boolean(names, &binding.id);
             }
+            if let Some(ty) = &binding.ty {
+                record_value_kind(names, &binding.id, ty);
+            }
         }
         StatementKind::Expression { .. } | StatementKind::Return { .. } => {}
         StatementKind::If {
@@ -387,6 +422,9 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
             names.insert(binding.id.clone(), binding.name.clone());
             if binding.ty.as_ref().is_some_and(is_boolean_type) {
                 record_boolean(names, &binding.id);
+            }
+            if let Some(ty) = &binding.ty {
+                record_value_kind(names, &binding.id, ty);
             }
             collect_statement_names(body, names);
         }
@@ -629,6 +667,40 @@ fn rust_float_literal(value: &str) -> String {
 }
 
 /// Rust types whose assignment copies instead of moving.
+/// Field types that are `Copy` in generated Rust (numbers, booleans, unit, enums).
+/// Reading anything else out of `&self` must clone. Enum markers are inserted before
+/// classes are visited only when enums precede them, so unknown names count as non-Copy,
+/// which is always safe (an extra clone).
+fn is_rust_copy_field(ty: &TypeRef, names: &BTreeMap<String, String>) -> bool {
+    match &ty.kind {
+        TypeRefKind::Primitive(PrimitiveType::Integer)
+        | TypeRefKind::Primitive(PrimitiveType::Float)
+        | TypeRefKind::Primitive(PrimitiveType::Boolean)
+        | TypeRefKind::Primitive(PrimitiveType::Unit) => true,
+        TypeRefKind::Named(id) => names.contains_key(&format!("{id}#enum")),
+        _ => false,
+    }
+}
+
+/// Renders an expression whose value is moved out (returned, bound, assigned). A field
+/// read through `self` of a non-`Copy` type is cloned, since `&self` cannot give it up.
+fn rust_value_expression(
+    expression: &Expression,
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
+    let rendered = rust_expression(expression, names)?;
+    if let ExpressionKind::Member { target, member } = &expression.kind {
+        if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+            if names.get(declaration_id).is_some_and(|name| name == "self")
+                && names.contains_key(&format!("#noncopy:{member}"))
+            {
+                return Some(format!("{rendered}.clone()"));
+            }
+        }
+    }
+    Some(rendered)
+}
+
 fn is_rust_copy_type(ty: &TypeRef) -> bool {
     match &ty.kind {
         TypeRefKind::Primitive(_) => true,
@@ -678,6 +750,41 @@ fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> 
     }
 }
 
+fn is_string_expression(expression: &Expression, names: &BTreeMap<String, String>) -> bool {
+    match &expression.kind {
+        ExpressionKind::Literal {
+            value: LiteralValue::String(_),
+        } => true,
+        ExpressionKind::Identifier { declaration_id } => {
+            names.contains_key(&format!("@str:{declaration_id}"))
+        }
+        ExpressionKind::Call { callee, .. } => match &callee.kind {
+            ExpressionKind::Identifier { declaration_id } => {
+                names.contains_key(&format!("@str:{declaration_id}"))
+            }
+            _ => false,
+        },
+        ExpressionKind::Member { member, .. } => names.contains_key(&format!("#strfield:{member}")),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Add,
+            left,
+            right,
+        } => is_string_expression(left, names) || is_string_expression(right, names),
+        _ => false,
+    }
+}
+
+/// A call argument is moved into the callee. Strings are immutable in the source
+/// languages and often reused afterwards, so pass a clone of a string variable.
+fn rust_argument(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+    if let ExpressionKind::Identifier { declaration_id } = &expression.kind {
+        if names.contains_key(&format!("@str:{declaration_id}")) {
+            return Some(format!("{}.clone()", names.get(declaration_id)?));
+        }
+    }
+    rust_value_expression(expression, names)
+}
+
 fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
     Some(match &expression.kind {
         ExpressionKind::Literal { value } => match value {
@@ -705,7 +812,7 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             rust_expression(callee, names)?,
             arguments
                 .iter()
-                .map(|argument| rust_expression(argument, names))
+                .map(|argument| rust_argument(argument, names))
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
@@ -749,18 +856,8 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                     format!("({rendered}).is_some()")
                 });
             }
-            let left_is_string = matches!(
-                &left.kind,
-                ExpressionKind::Literal {
-                    value: LiteralValue::String(_)
-                }
-            );
-            let right_is_string = matches!(
-                &right.kind,
-                ExpressionKind::Literal {
-                    value: LiteralValue::String(_)
-                }
-            );
+            let left_is_string = is_string_expression(left, names);
+            let right_is_string = is_string_expression(right, names);
             let left = rust_expression(left, names)?;
             let right = rust_expression(right, names)?;
             match operator {
@@ -837,7 +934,7 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             rust_expression(callee, names)?,
             arguments
                 .iter()
-                .map(|argument| rust_expression(argument, names))
+                .map(|argument| rust_argument(argument, names))
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
@@ -1163,6 +1260,8 @@ fn rust_block(
                 // is harmless (an `unused_mut` warning at worst).
                 let mutability = if assigned.contains(&binding.id)
                     || matches!(binding_ty.kind, universal_core::TypeRefKind::Named(_))
+                    || matches!(&binding_ty.kind, universal_core::TypeRefKind::Generic { base, .. }
+                        if matches!(base.kind, universal_core::TypeRefKind::Named(_)))
                 {
                     "mut "
                 } else {
@@ -1173,7 +1272,7 @@ fn rust_block(
                         "{prefix}let {mutability}{}: {} = {};",
                         binding.name,
                         ty,
-                        rust_expression(initializer, names)?
+                        rust_value_expression(initializer, names)?
                     )),
                     None => {
                         lines.push(format!("{prefix}let {mutability}{}: {};", binding.name, ty))
@@ -1201,7 +1300,7 @@ fn rust_block(
                             _ => return None,
                         }
                     } else {
-                        rust_expression(value, names)?
+                        rust_value_expression(value, names)?
                     };
                     lines.push(format!("{prefix}return {rendered};"))
                 }
@@ -1235,7 +1334,7 @@ fn rust_block(
             StatementKind::Assignment { target, value } => lines.push(format!(
                 "{prefix}{} = {};",
                 rust_expression(target, names)?,
-                rust_expression(value, names)?
+                rust_value_expression(value, names)?
             )),
             StatementKind::For {
                 initializer,
@@ -1692,6 +1791,22 @@ fn python_class(
         .collect::<Vec<_>>();
 
     let mut lines = Vec::new();
+    let mut generic_base = None;
+    if !class.type_parameters.is_empty() {
+        lines.push("from typing import Generic, TypeVar".to_string());
+        for parameter in &class.type_parameters {
+            lines.push(format!("{0} = TypeVar(\"{0}\")", parameter.name));
+        }
+        generic_base = Some(format!(
+            "Generic[{}]",
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if constructor.is_none() && bases.is_empty() {
         lines.push("@dataclass".to_string());
     }
@@ -1702,8 +1817,13 @@ fn python_class(
         )));
     }
     let mut header = format!("class {}", declaration.name);
-    if !bases.is_empty() {
-        header.push_str(&format!("({})", bases.join(", ")));
+    let header_bases = bases
+        .iter()
+        .cloned()
+        .chain(generic_base)
+        .collect::<Vec<_>>();
+    if !header_bases.is_empty() {
+        header.push_str(&format!("({})", header_bases.join(", ")));
     }
     lines.push(format!("{header}:"));
     let mut has_body = false;
@@ -1903,9 +2023,28 @@ fn rust_class(
         }
     }
 
+    if !class.type_parameters.is_empty() && !class.implements.is_empty() {
+        return Err(PluginError::Unsupported(format!(
+            "Rust backend cannot yet combine generics with interface implementation for `{}`",
+            declaration.name
+        )));
+    }
+    let generics = if class.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     let mut lines = vec![
         "#[derive(Debug, Clone, PartialEq)]".to_string(),
-        format!("pub struct {} {{", declaration.name),
+        format!("pub struct {}{generics} {{", declaration.name),
     ];
     for (name, ty, optional) in &fields {
         let ty = rust_type(ty, names).ok_or_else(|| {
@@ -1922,7 +2061,23 @@ fn rust_class(
     }
     lines.push("}".to_string());
     lines.push(String::new());
-    lines.push(format!("impl {} {{", declaration.name));
+    let impl_generics = if class.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| format!("{}: Clone", parameter.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    lines.push(format!(
+        "impl{impl_generics} {}{generics} {{",
+        declaration.name
+    ));
 
     let parameters = match constructor {
         Some(function) => function

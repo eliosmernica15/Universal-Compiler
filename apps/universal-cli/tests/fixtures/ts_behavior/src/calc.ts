@@ -94,3 +94,31 @@ export function run(side: number): number {
   const sq: Square = new Square(side);
   return describe(sq);
 }
+
+export class Box<T> {
+  constructor(public value: T) {}
+  get(): T {
+    return this.value;
+  }
+  set(v: T): number {
+    this.value = v;
+    return 1;
+  }
+}
+
+export function boxed_num(n: number): number {
+  const b: Box<number> = new Box(n);
+  b.set(n + 1);
+  return b.get();
+}
+
+export function boxed_str(s: string): string {
+  const b: Box<string> = new Box(s);
+  b.set(s + "!");
+  return b.get();
+}
+
+export function join2(a: string, b: string): string {
+  const c: string = identity(a);
+  return a + b + c;
+}

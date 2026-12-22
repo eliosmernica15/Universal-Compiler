@@ -1925,6 +1925,7 @@ fn lower_class(
     }
     let _ = module;
     Ok(DeclarationKind::Class(Box::new(ClassDeclaration {
+        type_parameters: Vec::new(),
         abstract_: false,
         extends: bases,
         implements: Vec::new(),
