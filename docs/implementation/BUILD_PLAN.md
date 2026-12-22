@@ -638,3 +638,8 @@ plugin benchmarks.
 IMPLEMENTED/TESTED: IR `Length` node, three frontends, three backends, strict (de)serialization, behavior tests against
 Node/Python/Go. Found while probing: `len` was unsupported everywhere. NOT DONE: indexing in Rust/Go, string length,
 Go `int` vs `int64` are conflated by the Go frontend (it accepts some programs real Go would reject).
+
+## Checkpoint: array indexing reads (2026-12-22)
+
+IMPLEMENTED/TESTED: index reads in Rust and Go backends (Python oracle, plus out-of-range panic check); Rust index
+assignment refused. NOT DONE: verified Go index assignment, string indexing, negative-index wraparound parity.

@@ -249,6 +249,20 @@ fn is_boolean_type(ty: &TypeRef) -> bool {
     matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Boolean))
 }
 
+/// A literal negative index (`xs[-1]`), written either as negation or as a negative literal.
+pub(crate) fn is_negative_index(index: &Expression) -> bool {
+    match &index.kind {
+        ExpressionKind::Unary {
+            operator: universal_core::UnaryOperator::Negate,
+            ..
+        } => true,
+        ExpressionKind::Literal {
+            value: LiteralValue::Integer(v) | LiteralValue::Float(v),
+        } => v.starts_with('-'),
+        _ => false,
+    }
+}
+
 fn is_unit_literal(expression: &Expression) -> bool {
     matches!(
         expression.kind,
@@ -1056,10 +1070,20 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             },
             rust_expression(operand, names)?
         ),
-        // Numeric indices need an integer cast and `String` indexing has no
-        // faithful Rust equivalent. Element types are not tracked here, so
-        // refuse instead of emitting uncompilable or lossy code.
-        ExpressionKind::Index { .. } => return None,
+        // Reads of `Vec` elements: the index is converted through `i64` and `usize::try_from`
+        // so a negative index panics (Python would wrap, JavaScript would yield undefined).
+        // `String` indexing has no faithful Rust equivalent and element types are not
+        // tracked, so only non-string targets are accepted and the element is cloned.
+        ExpressionKind::Index { target, index } => {
+            if is_string_expression(target, names) || is_negative_index(index) {
+                return None;
+            }
+            format!(
+                "{}[usize::try_from(({}) as i64).expect(\"negative index\")].clone()",
+                rust_expression(target, names)?,
+                rust_expression(index, names)?
+            )
+        }
         ExpressionKind::Length { value, float } => format!(
             "({}.len() as {})",
             rust_expression(value, names)?,
@@ -1495,6 +1519,9 @@ fn rust_block(
                 lines.push(format!("{prefix}}}"));
             }
             StatementKind::Assignment { target, value } => {
+                if matches!(target.kind, ExpressionKind::Index { .. }) {
+                    return None; // `Vec` parameters are owned: mutation would not reach the caller
+                }
                 if let ExpressionKind::Identifier { declaration_id } = &target.kind {
                     if names.contains_key(&format!("@opt:{declaration_id}")) {
                         return None; // would need `Some(..)`/`None` wrapping of the value
@@ -4987,8 +5014,8 @@ export function classify(value: number): string {
         };
         let cases = [
             (
-                "array index",
-                "export function first(values: number[]): number { return values[0]; }\n",
+                "negative array index",
+                "export function first(values: number[]): number { return values[-1]; }\n",
             ),
             (
                 "string index",

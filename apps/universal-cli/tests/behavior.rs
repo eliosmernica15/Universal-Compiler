@@ -180,10 +180,7 @@ fn python_hazards_are_refused_and_publish_nothing() {
             "builtin_method_call",
             "def f(s: str) -> str:\n    return s.upper()\n",
         ),
-        (
-            "list_index",
-            "def f(xs: list[int]) -> int:\n    return xs[0]\n",
-        ),
+        ("string_index", "def f(s: str) -> str:\n    return s[0]\n"),
         (
             "truthiness",
             "def f(a: int) -> str:\n    if a:\n        return \"x\"\n    return \"y\"\n",

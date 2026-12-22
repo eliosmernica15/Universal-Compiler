@@ -183,7 +183,12 @@ New IR expression `Length { value, float }` (IR JSON kind `length`). Frontends: 
 Go `len(xs)`, each only on values statically typed as arrays (`T[]`, `list[T]`, `[]T`); strings, dicts and maps are
 refused because their length differs per language/encoding. `float` is true for TypeScript (`number`). Backends: Python
 `len(x)` (`float(len(x))`), Rust `(x.len() as i64|f64)`, Go `int64|float64(len(x))`. Verified against Node, Python and
-Go in `apps/universal-cli/tests/length.rs`. Indexing (`xs[i]`) is still refused by the Rust and Go backends.
+Go in `apps/universal-cli/tests/length.rs`. 
+Indexing reads (`xs[i]`): Rust `xs[usize::try_from(i as i64).expect(..)].clone()` and Go `xs[int64(i)]`; a negative
+or out-of-range index panics in Rust/Go (Python raises `IndexError`; Python negative indices wrap and JavaScript yields
+`undefined`, which the targets do not reproduce, so literal negative indices are refused). String indexing is refused in
+Rust and fails to compile in Go (byte vs string). Assignment through an index is refused in Rust (`Vec` parameters are
+owned, so the caller would not see the mutation); the Go backend emits it with slice aliasing but this is not yet verified.
 
 ## Frontend fixes in this round
 

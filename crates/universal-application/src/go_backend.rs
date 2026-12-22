@@ -560,8 +560,17 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
             if *float { "float64" } else { "int64" },
             self::expression(value, ctx)?
         ),
-        ExpressionKind::Index { .. }
-        | ExpressionKind::Await { .. }
+        ExpressionKind::Index { target, index } => {
+            if crate::module_conversion::is_negative_index(index) {
+                return unsupported("negative index (Python wraps around, Go panics)");
+            }
+            format!(
+                "{}[int64({})]",
+                self::expression(target, ctx)?,
+                self::expression(index, ctx)?
+            )
+        }
+        ExpressionKind::Await { .. }
         | ExpressionKind::Object { .. }
         | ExpressionKind::Conditional { .. }
         | ExpressionKind::Lambda { .. } => {

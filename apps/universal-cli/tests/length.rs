@@ -274,3 +274,93 @@ fn go_len_matches_go_in_python_and_rust() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn array_indexing_matches_python_in_rust_and_go() {
+    let root = tmp("index-py");
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.py"),
+        "def first(xs: list[int]) -> int:\n    return xs[0]\n\ndef pair(xs: list[int], i: int) -> int:\n    return xs[i] + xs[i + 1]\n\ndef total(xs: list[int]) -> int:\n    t: int = 0\n    i: int = 0\n    while i < len(xs):\n        t = t + xs[i]\n        i = i + 1\n    return t\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("oracle.py"),
+        format!(
+            "import sys\nsys.path.insert(0, {:?})\nfrom m import *\nprint(first([7, 8, 9]))\nprint(pair([7, 8, 9], 1))\nprint(total([7, 8, 9]))\nprint(total([]))\n",
+            src.display().to_string()
+        ),
+    )
+    .unwrap();
+    let expected = lines(
+        Command::new("python3")
+            .arg("-B")
+            .arg(root.join("oracle.py"))
+            .output()
+            .unwrap(),
+        "python oracle",
+    );
+    let rs = root.join("rs");
+    convert(&src, "rust", &rs);
+    assert_eq!(
+        expected,
+        rust_run(&root, &rs, "m", "println!(\"{}\", first(vec![7, 8, 9]));\nprintln!(\"{}\", pair(vec![7, 8, 9], 1));\nprintln!(\"{}\", total(vec![7, 8, 9]));\nprintln!(\"{}\", total(vec![]));\n")
+    );
+    if Command::new("go").arg("version").output().is_ok() {
+        let go = root.join("go");
+        convert(&src, "go", &go);
+        assert_eq!(
+            expected,
+            go_run(&root, &go, "\tfmt.Println(first([]int64{7, 8, 9}))\n\tfmt.Println(pair([]int64{7, 8, 9}, 1))\n\tfmt.Println(total([]int64{7, 8, 9}))\n\tfmt.Println(total([]int64{}))\n")
+        );
+    }
+    // Out of range fails loudly in Rust (and Go), like Python's IndexError.
+    std::fs::write(
+        root.join("oob.rs"),
+        "use backend::m::*;\nfn main() { println!(\"{}\", first(vec![])); }\n",
+    )
+    .unwrap();
+    let c = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("oob_bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("oob.rs"))
+        .output()
+        .unwrap();
+    assert!(c.status.success());
+    assert!(!Command::new(root.join("oob_bin"))
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn indexing_assignment_is_refused_in_rust() {
+    let root = tmp("index-assign");
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.py"),
+        "def put(xs: list[int], v: int) -> int:\n    xs[0] = v\n    return xs[0]\n",
+    )
+    .unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(&src)
+        .arg("--spec")
+        .arg(spec("rust"))
+        .arg("--output")
+        .arg(root.join("rs"))
+        .output()
+        .unwrap();
+    assert!(!r.status.success());
+    assert!(!root.join("rs").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
