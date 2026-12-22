@@ -596,3 +596,8 @@ optional assignment in Rust, Go optionals, `undefined` distinct from `null`.
 
 IMPLEMENTED/TESTED: Python frontend accepts `is None` / `is not None`; Python -> Rust output
 matches real Python (`ts_nullable.rs`). Other identity tests and membership (`in`) remain refused.
+
+## Checkpoint: Go optionals (2026-12-22)
+
+IMPLEMENTED/TESTED: optional primitive parameters in the Go target (`*T`), verified against Node
+with Python and Rust (`ts_nullable.rs`). NOT DONE: optional locals/fields/returns in Go, maps.

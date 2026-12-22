@@ -1,6 +1,6 @@
 //! `T | null` parameters: Node is the oracle; Python and Rust must agree. The Rust output
-//! unwraps an optional that is read after a null guard. Go has no optional mapping yet and
-//! must refuse without publishing.
+//! unwraps an optional that is read after a null guard. Go maps optional primitive
+//! parameters to `*T`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -124,11 +124,36 @@ fn nullable_parameters_match_node_in_python_and_rust() {
     let out = Command::new(root.join("driver_bin")).output().unwrap();
     assert_eq!(expected, text(out, "rust"));
 
-    // Go cannot represent the optional yet: refuse, publish nothing.
-    let go = root.join("go");
-    let r = convert(&src, "go", &go);
-    assert!(!r.status.success());
-    assert!(!go.exists());
+    // Go: optional primitives are `*T` parameters; nil is null.
+    if Command::new("go").arg("version").output().is_ok() {
+        let go = root.join("go");
+        let r = convert(&src, "go", &go);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let dir = root.join("gopkg");
+        std::fs::create_dir(&dir).unwrap();
+        for entry in std::fs::read_dir(go.join("backend")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let body = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                dir.join(name),
+                body.replace("package backend", "package main"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("driver.go"),
+            "package main\n\nimport \"fmt\"\n\nfunc main() {\n\ttwo, zero := 2.0, 0.0\n\tfmt.Println(pick(1.0, &two))\n\tfmt.Println(pick(1.0, nil))\n\tfmt.Println(has(nil))\n\tfmt.Println(has(&zero))\n}\n",
+        )
+        .unwrap();
+        let run = Command::new("go")
+            .args(["run", "."])
+            .current_dir(&dir)
+            .env("GOCACHE", root.join("gocache"))
+            .output()
+            .unwrap();
+        assert_eq!(expected, text(run, "go"));
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

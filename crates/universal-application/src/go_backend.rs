@@ -95,6 +95,8 @@ struct Ctx {
     kinds: BTreeMap<String, Kind>,
     /// Ids (and `field:<name>` keys) known to be boolean.
     bools: BTreeSet<String>,
+    /// Parameters of optional primitive type, represented as `*T` (nil is null).
+    optionals: BTreeSet<String>,
 }
 
 fn ident(name: &str) -> String {
@@ -195,6 +197,10 @@ fn register_function(id: &str, function: &FunctionDeclaration, ctx: &mut Ctx) {
         if is_bool_type(&parameter.ty) {
             ctx.bools.insert(parameter.id.clone());
         }
+        if matches!(&parameter.ty.kind, TypeRefKind::Optional(inner) if matches!(inner.kind, TypeRefKind::Primitive(PrimitiveType::Integer | PrimitiveType::Float | PrimitiveType::String | PrimitiveType::Boolean)))
+        {
+            ctx.optionals.insert(parameter.id.clone());
+        }
     }
     if let Some(body) = &function.body {
         register_statement(body, ctx);
@@ -216,6 +222,7 @@ fn build_context(ir: &SemanticIr) -> Result<Ctx, PluginError> {
         names: BTreeMap::new(),
         kinds: BTreeMap::new(),
         bools: BTreeSet::new(),
+        optionals: BTreeSet::new(),
     };
     let mut seen = BTreeMap::<String, String>::new();
     for module in &ir.modules {
@@ -309,6 +316,20 @@ fn go_type(ty: &TypeRef, ctx: &Ctx) -> Option<String> {
             }
         }
         TypeRefKind::Array(inner) => format!("[]{}", go_type(inner, ctx)?),
+        // Only optional primitives (as parameters) are represented, as `*T`.
+        TypeRefKind::Optional(inner)
+            if matches!(
+                inner.kind,
+                TypeRefKind::Primitive(
+                    PrimitiveType::Integer
+                        | PrimitiveType::Float
+                        | PrimitiveType::String
+                        | PrimitiveType::Boolean
+                )
+            ) =>
+        {
+            format!("*{}", go_type(inner, ctx)?)
+        }
         TypeRefKind::Generic { base, arguments } => {
             let TypeRefKind::Named(id) = &base.kind else {
                 return None;
@@ -387,6 +408,14 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
             LiteralValue::String(value) => serde_json::to_string(value)
                 .map_err(|error| PluginError::Failed(error.to_string()))?,
         },
+        // Reading an optional outside a null comparison assumes the source narrowed it;
+        // a nil dereference panics rather than computing with null.
+        ExpressionKind::Identifier { declaration_id } if ctx.optionals.contains(declaration_id) => {
+            format!(
+                "(*{})",
+                ctx.names.get(declaration_id).cloned().unwrap_or_default()
+            )
+        }
         ExpressionKind::Identifier { declaration_id } => ctx
             .names
             .get(declaration_id)
@@ -438,6 +467,33 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
             left,
             right,
         } => {
+            if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                let is_null = |e: &Expression| {
+                    matches!(
+                        e.kind,
+                        ExpressionKind::Literal {
+                            value: LiteralValue::Unit
+                        }
+                    )
+                };
+                if is_null(left) != is_null(right) {
+                    let operand = if is_null(right) { left } else { right };
+                    return match &operand.kind {
+                        ExpressionKind::Identifier { declaration_id }
+                            if ctx.optionals.contains(declaration_id) =>
+                        {
+                            let name = ctx.names.get(declaration_id).cloned().unwrap_or_default();
+                            let op = if matches!(operator, BinaryOperator::Equal) {
+                                "=="
+                            } else {
+                                "!="
+                            };
+                            Ok(format!("({name} {op} nil)"))
+                        }
+                        _ => unsupported("null comparison of a non-optional-parameter value"),
+                    };
+                }
+            }
             let boolean_logic = matches!(operator, BinaryOperator::And | BinaryOperator::Or);
             // `and`/`or` return an operand in Python/TypeScript; with two provably boolean
             // operands that is exactly Go's `&&`/`||`.
