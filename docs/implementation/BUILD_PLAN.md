@@ -601,3 +601,7 @@ matches real Python (`ts_nullable.rs`). Other identity tests and membership (`in
 
 IMPLEMENTED/TESTED: optional primitive parameters in the Go target (`*T`), verified against Node
 with Python and Rust (`ts_nullable.rs`). NOT DONE: optional locals/fields/returns in Go, maps.
+
+## Checkpoint: JSDoc nullable types (2026-12-22)
+
+IMPLEMENTED/TESTED: `{?T}` and `{T|null}` in JS (Python and Rust vs Node). NOT DONE: `@typedef`, `[param]`.

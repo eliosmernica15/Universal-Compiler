@@ -49,7 +49,12 @@ fn braced(text: &str) -> Option<(&str, &str)> {
 }
 
 fn clean_type(raw: &str) -> String {
-    raw.trim().trim_start_matches('!').trim().to_string()
+    let cleaned = raw.trim().trim_start_matches('!').trim();
+    // Closure-style `?T` means `T | null`.
+    match cleaned.strip_prefix('?') {
+        Some(inner) => format!("{} | null", inner.trim()),
+        None => cleaned.to_string(),
+    }
 }
 
 fn parse_doc(comment: &str) -> Option<Doc> {

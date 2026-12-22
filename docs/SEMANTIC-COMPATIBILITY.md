@@ -175,6 +175,8 @@ rather than computing with `null`. Assigning to an optional variable and returni
 optional are refused in Rust. Go maps optional primitive parameters (`int`, `float`, `string`, `bool`) to `*T`: `x === null` becomes `x == nil` and a guarded read becomes `(*x)` (nil dereference panics). Optional locals, fields and non-primitive optionals are still refused or fail to compile in Go. Python source accepts `x is None` / `x is not None` (the only identity test supported) with the same lowering. Verified against Node and real Python in
 `apps/universal-cli/tests/ts_nullable.rs`.
 
+JSDoc nullable types `{number|null}` and `{?number}` (rewritten to `number | null`) take the same path, verified against Node in `ts_nullable.rs`. JSDoc `@typedef` and optional `[param]` syntax remain unsupported.
+
 ## Frontend fixes in this round
 
 - Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).

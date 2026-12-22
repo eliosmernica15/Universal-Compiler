@@ -230,3 +230,90 @@ fn python_is_none_matches_real_python_in_rust() {
     assert_eq!(expected, text(out, "rust"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+const JS_SOURCE: &str = "/**\n * @param {number} a\n * @param {number|null} b\n * @returns {number}\n */\nexport function pick(a, b) {\n  if (b === null) {\n    return a;\n  }\n  return a + b;\n}\n\n/**\n * @param {?number} b\n * @returns {boolean}\n */\nexport function has(b) {\n  return b !== null;\n}\n";
+
+#[test]
+fn jsdoc_nullable_types_match_node_in_python_and_rust() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!(".universal-jsnull-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("m.js"), JS_SOURCE).unwrap();
+    std::fs::write(
+        root.join("oracle.mjs"),
+        format!(
+            "import {{ pick, has }} from {:?};\nconsole.log(pick(1, 2));\nconsole.log(pick(1, null));\nconsole.log(has(null));\nconsole.log(has(0));\n",
+            src.join("m.js").display().to_string()
+        ),
+    )
+    .unwrap();
+    let node = Command::new("node")
+        .arg(root.join("oracle.mjs"))
+        .output()
+        .unwrap();
+    let expected = text(node, "node");
+
+    let py = root.join("py");
+    let r = convert(&src, "python", &py);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    std::fs::write(
+        py.join("backend/driver.py"),
+        "from m import *\nprint(pick(1.0, 2.0))\nprint(pick(1.0, None))\nprint(has(None))\nprint(has(0.0))\n",
+    )
+    .unwrap();
+    let out = Command::new("python3")
+        .arg("-B")
+        .arg("driver.py")
+        .current_dir(py.join("backend"))
+        .output()
+        .unwrap();
+    assert_eq!(expected, text(out, "python"));
+
+    let rs = root.join("rs");
+    let r = convert(&src, "rust", &rs);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let lib = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(rs.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        lib.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lib.stderr)
+    );
+    std::fs::write(
+        root.join("driver.rs"),
+        "use backend::m::*;\nfn main() {\n println!(\"{}\", pick(1.0, Some(2.0)));\n println!(\"{}\", pick(1.0, None));\n println!(\"{}\", has(None));\n println!(\"{}\", has(Some(0.0)));\n}\n",
+    )
+    .unwrap();
+    let c = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("driver_bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    let out = Command::new(root.join("driver_bin")).output().unwrap();
+    assert_eq!(expected, text(out, "rust"));
+    std::fs::remove_dir_all(root).unwrap();
+}
