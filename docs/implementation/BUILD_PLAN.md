@@ -556,3 +556,8 @@ output reuse, release artifacts/attestation, independent security review, review
 - NEW `javascript_jsdoc.rs`: JSDoc -> TypeScript normalization feeding the TS lowering; Node = Python = Rust = Go on the JS fixture; untyped JS refused.
 - BUGS FIXED (both frontends): comments in blocks/class bodies were refused; functions that return a value without a return annotation were typed as unit.
 - Not done: IR spans map to normalized text, arrow-function/`@typedef`/nullable JSDoc, CommonJS `require`.
+
+## Checkpoint: Rust exceptions (2026-12-22)
+
+- Rust backend: `throw`/`try`/`catch`/`finally` via `resume_unwind`/`catch_unwind` with a cross-module marker; Node = Go = Python = Rust, stderr clean.
+  Thrown values are not carried in Rust; catch bodies reading the binding are refused.

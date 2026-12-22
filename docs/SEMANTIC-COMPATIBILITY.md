@@ -116,7 +116,7 @@ with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
 | Generics and bounds | Go type parameters; an interface bound becomes the constraint. |
 | Enums | `type E int64` with `iota` constants named `E_Variant`; variants with data refused. |
 | `switch` | `switch`/`case`; empty cases group into `case a, b:`. Each non-empty case must end in `break`/`return`/`continue` (fall-through is refused because Go has none). |
-| Exceptions | `throw` -> `panic(uniThrown{...})`; `try/catch/finally` -> `uniTry` closures with `recover`, so function signatures are unchanged. Only source-level throws are catchable (runtime panics such as integer overflow still propagate). `return`/`break`/`continue` inside a closure-wrapped body are refused. Catch bindings are `any`. Verified against Node (`go_backend.rs`). The Python target also supports them (see below); Rust still refuses exceptions. |
+| Exceptions | `throw` -> `panic(uniThrown{...})`; `try/catch/finally` -> `uniTry` closures with `recover`, so function signatures are unchanged. Only source-level throws are catchable (runtime panics such as integer overflow still propagate). `return`/`break`/`continue` inside a closure-wrapped body are refused. Catch bindings are `any`. Verified against Node (`go_backend.rs`). The Python and Rust targets support them too (see below). |
 | Refused | async, `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
 
 ## Method calls through member chains (TypeScript source)
@@ -148,3 +148,8 @@ lowering, so every TypeScript refusal applies: missing `@param`/`@returns`/`@typ
 
 - Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).
 - A function with no return annotation that returns a value is refused (it used to be silently typed as unit).
+
+Rust target exceptions: `throw` -> `std::panic::resume_unwind(Box::new("universal-throw"))` (skips the panic hook, so caught throws print nothing); `try` ->
+`catch_unwind(AssertUnwindSafe(|| ...))` recognizing only that marker payload (a `&'static str`, so it works across generated modules), re-raising anything else;
+`finally` runs on every path before any unwind continues. Function signatures are unchanged. Refused: `return`/`break`/`continue` that would leave the closure,
+and a catch body that reads its binding (the thrown value is not carried). Verified against Node together with Go and Python (`go_backend.rs`).

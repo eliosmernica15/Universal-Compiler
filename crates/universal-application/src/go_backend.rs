@@ -756,7 +756,7 @@ fn bind_catch(
 
 /// True if a statement contains `return`/`break`/`continue` that would leave a closure.
 /// `break`/`continue` inside a nested loop or switch stay inside it and are fine.
-fn has_escaping_control_flow(statement: &Statement) -> bool {
+pub(crate) fn has_escaping_control_flow(statement: &Statement) -> bool {
     fn walk(statement: &Statement, in_loop: bool, in_switch: bool) -> bool {
         match &statement.kind {
             StatementKind::Return { .. } => true,

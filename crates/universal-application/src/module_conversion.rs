@@ -1462,9 +1462,91 @@ fn rust_block(
             }
             StatementKind::Break => lines.push(format!("{prefix}break;")),
             StatementKind::Continue => lines.push(format!("{prefix}continue;")),
-            // Rust has no exceptions; try/throw would change the function's
-            // return type and are explicitly unsupported instead of approximated.
-            StatementKind::Throw { .. } | StatementKind::Try { .. } => return None,
+            // Source-level throws unwind with a marker payload via `resume_unwind` (which
+            // skips the panic hook, so nothing is printed) and `try` uses `catch_unwind`,
+            // so no function signature changes. The payload is a `&'static str` so the
+            // marker is recognized across generated modules.
+            StatementKind::Throw { value } => {
+                // The thrown value must at least be a valid expression; it is not carried.
+                rust_expression(value, names)?;
+                lines.push(format!(
+                    "{prefix}std::panic::resume_unwind(Box::new(\"universal-throw\"));"
+                ));
+            }
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                if catch.is_none() && finally.is_none() {
+                    return None;
+                }
+                if crate::go_backend::has_escaping_control_flow(body)
+                    || catch.as_ref().is_some_and(|c| {
+                        crate::go_backend::has_escaping_control_flow(&c.body) && finally.is_some()
+                    })
+                    || finally
+                        .as_ref()
+                        .is_some_and(|f| crate::go_backend::has_escaping_control_flow(f))
+                {
+                    return None;
+                }
+                // The thrown value is not carried, so a catch body that reads its binding
+                // cannot be represented.
+                if let Some(binding) = catch.as_ref().and_then(|c| c.binding.as_ref()) {
+                    let needle = format!("{:?}", binding.id);
+                    if format!("{:?}", catch.as_ref()?.body).contains(&needle) {
+                        return None;
+                    }
+                }
+                let marker = "p.downcast_ref::<&'static str>() == Some(&\"universal-throw\")";
+                lines.push(format!("{prefix}{{"));
+                let inner = "    ".repeat(indent + 1);
+                lines.push(format!(
+                    "{inner}let uni_body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+                ));
+                push_lines(body, indent + 2, lines, names, assigned, return_ty)?;
+                lines.push(format!("{inner}}}));"));
+                match finally {
+                    None => {
+                        let catch = catch.as_ref()?;
+                        lines.push(format!("{inner}if let Err(p) = uni_body {{"));
+                        lines.push(format!("{inner}    if !({marker}) {{"));
+                        lines.push(format!("{inner}        std::panic::resume_unwind(p);"));
+                        lines.push(format!("{inner}    }}"));
+                        push_lines(&catch.body, indent + 2, lines, names, assigned, return_ty)?;
+                        lines.push(format!("{inner}}}"));
+                    }
+                    Some(finally) => {
+                        lines.push(format!("{inner}let uni_after = match uni_body {{"));
+                        if let Some(catch) = catch {
+                            {
+                                lines.push(format!("{inner}    Err(p) if {marker} => {{"));
+                                lines.push(format!(
+                                    "{inner}        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+                                ));
+                                push_lines(
+                                    &catch.body,
+                                    indent + 4,
+                                    lines,
+                                    names,
+                                    assigned,
+                                    return_ty,
+                                )?;
+                                lines.push(format!("{inner}        }}))"));
+                                lines.push(format!("{inner}    }}"));
+                            }
+                        }
+                        lines.push(format!("{inner}    other => other,"));
+                        lines.push(format!("{inner}}};"));
+                        push_lines(finally, indent + 1, lines, names, assigned, return_ty)?;
+                        lines.push(format!("{inner}if let Err(p) = uni_after {{"));
+                        lines.push(format!("{inner}    std::panic::resume_unwind(p);"));
+                        lines.push(format!("{inner}}}"));
+                    }
+                }
+                lines.push(format!("{prefix}}}"));
+            }
             StatementKind::Switch {
                 discriminant,
                 cases,

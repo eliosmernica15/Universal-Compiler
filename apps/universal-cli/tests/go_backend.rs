@@ -407,6 +407,83 @@ fn go_try_catch_finally_matches_node() {
         normalize(&String::from_utf8_lossy(&node.stdout)),
         normalize(&String::from_utf8_lossy(&python.stdout))
     );
+
+    // Rust target: throw unwinds with a marker payload, try uses catch_unwind.
+    let rs_out = root.join("rs");
+    let rs_spec =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts_behavior/specs/rust.toml");
+    let rs_convert = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(&source)
+        .arg("--spec")
+        .arg(rs_spec)
+        .arg("--output")
+        .arg(&rs_out)
+        .output()
+        .unwrap();
+    assert!(
+        rs_convert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rs_convert.stderr)
+    );
+    let library = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(rs_out.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        library.status.success(),
+        "{}",
+        String::from_utf8_lossy(&library.stderr)
+    );
+    let mut rs = String::from("use backend::m::*;\nfn main() {\n");
+    for (name, a, b) in calls {
+        rs.push_str(&format!(
+            "    println!(\"{{}}\", {});\n",
+            render(name, a, b)
+        ));
+    }
+    rs.push_str("}\n");
+    std::fs::write(root.join("driver.rs"), rs).unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("driver_bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(root.join("driver_bin")).output().unwrap();
+    assert!(
+        rust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rust.stderr)
+    );
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&node.stdout)),
+        normalize(&String::from_utf8_lossy(&rust.stdout))
+    );
+    assert!(
+        rust.stderr.is_empty(),
+        "caught throws must not print panic messages: {}",
+        String::from_utf8_lossy(&rust.stderr)
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -422,6 +499,34 @@ fn go_refuses_return_inside_try_body() {
     .unwrap();
     let out = root.join("out");
     let result = convert(&source, &out);
+    assert!(!result.status.success());
+    assert!(!out.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rust_refuses_return_inside_try_body() {
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.ts"),
+        "export function f(n: number): number {\n  try {\n    return n;\n  } catch (e) {\n    return 0;\n  }\n}\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(&source)
+        .arg("--spec")
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/ts_behavior/specs/rust.toml"),
+        )
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
     assert!(!result.status.success());
     assert!(!out.exists());
     std::fs::remove_dir_all(root).unwrap();
