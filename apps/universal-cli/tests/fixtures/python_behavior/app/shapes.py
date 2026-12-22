@@ -1,4 +1,4 @@
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 
 class Shape(Protocol):
@@ -34,3 +34,15 @@ def describe(s: Shape) -> int:
 def run(side: int) -> int:
     sq: Square = Square(side)
     return describe(sq)
+
+
+S = TypeVar("S", bound=Shape)
+
+
+def total_area(s: S) -> int:
+    return s.area() + s.scaled(3)
+
+
+def bounded(side: int) -> int:
+    sq: Square = Square(side)
+    return total_area(sq)

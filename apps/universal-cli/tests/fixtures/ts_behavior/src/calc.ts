@@ -122,3 +122,12 @@ export function join2(a: string, b: string): string {
   const c: string = identity(a);
   return a + b + c;
 }
+
+export function total_area<T extends Shape>(s: T): number {
+  return s.area() + s.scaled(3);
+}
+
+export function bounded(side: number): number {
+  const sq: Square = new Square(side);
+  return total_area(sq);
+}

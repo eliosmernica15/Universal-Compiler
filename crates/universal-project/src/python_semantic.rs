@@ -44,6 +44,8 @@ struct TypeSymbol {
     /// A module-level `T = TypeVar("T")`; replaced by a scoped symbol inside generic
     /// functions and classes.
     type_var: bool,
+    /// For a TypeVar: the name of its `bound=` Protocol, resolved when scoped.
+    type_var_bound: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1817,8 +1819,8 @@ fn lower_function_inner(
 
 /// Names bound by `T = TypeVar("T")` at module level. Bounds, constraints and variance
 /// are refused.
-fn module_type_vars(file: &PythonFile) -> Result<BTreeSet<String>, ProjectError> {
-    let mut names = BTreeSet::new();
+fn module_type_vars(file: &PythonFile) -> Result<BTreeMap<String, Option<String>>, ProjectError> {
+    let mut names = BTreeMap::new();
     let root = file.tree.root_node();
     let mut cursor = root.walk();
     for statement in root.children(&mut cursor) {
@@ -1847,18 +1849,35 @@ fn module_type_vars(file: &PythonFile) -> Result<BTreeSet<String>, ProjectError>
         if callee != "TypeVar" && callee != "typing.TypeVar" {
             continue;
         }
-        let arguments = right
-            .child_by_field_name("arguments")
-            .map(|node| node.named_child_count())
-            .unwrap_or(0);
-        if arguments != 1 {
-            return Err(python_location(
-                file,
-                right,
-                "TypeVar bounds, constraints and variance are unsupported",
-            ));
+        let mut bound = None;
+        if let Some(arguments) = right.child_by_field_name("arguments") {
+            let mut arguments_cursor = arguments.walk();
+            for (index, argument) in arguments.named_children(&mut arguments_cursor).enumerate() {
+                let is_bound = argument.kind() == "keyword_argument"
+                    && argument
+                        .child_by_field_name("name")
+                        .is_some_and(|name| text(file, name).trim() == "bound");
+                if index == 0 && argument.kind() == "string" {
+                    continue;
+                }
+                if is_bound {
+                    let value = argument.child_by_field_name("value");
+                    match value {
+                        Some(value) if value.kind() == "identifier" => {
+                            bound = Some(text(file, value).trim().to_string());
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(python_location(
+                    file,
+                    argument,
+                    "only `bound=<Protocol>` is supported on a TypeVar; constraints and variance are unsupported",
+                ));
+            }
         }
-        names.insert(text(file, left).trim().to_string());
+        names.insert(text(file, left).trim().to_string(), bound);
     }
     Ok(names)
 }
@@ -1897,6 +1916,13 @@ fn scope_type_vars(
     let mut parameters = Vec::new();
     for name in names {
         let id = format!("{owner_id}::type_param::{name}");
+        let bounds = types
+            .get(name)
+            .and_then(|symbol| symbol.type_var_bound.as_ref())
+            .and_then(|bound| types.get(bound))
+            .filter(|symbol| symbol.protocol)
+            .map(|symbol| vec![symbol.declaration_id.clone()])
+            .unwrap_or_default();
         scoped.insert(
             name.clone(),
             TypeSymbol {
@@ -1904,11 +1930,13 @@ fn scope_type_vars(
                 constructible: false,
                 protocol: false,
                 type_var: false,
+                type_var_bound: None,
             },
         );
         parameters.push(universal_core::TypeParameter {
             id,
             name: name.clone(),
+            bounds,
             span: source_span(&file.path, anchor),
         });
     }
@@ -2475,11 +2503,12 @@ pub fn extract_python_semantic_ir(
                         constructible: !header.contains("Enum") && !header.contains("Protocol"),
                         protocol: header.contains("Protocol"),
                         type_var: false,
+                        type_var_bound: None,
                     },
                 );
             }
         }
-        for name in module_type_vars(file)? {
+        for (name, bound) in module_type_vars(file)? {
             types.insert(
                 name,
                 TypeSymbol {
@@ -2487,8 +2516,19 @@ pub fn extract_python_semantic_ir(
                     constructible: false,
                     protocol: false,
                     type_var: true,
+                    type_var_bound: bound,
                 },
             );
+        }
+        for (name, symbol) in &types {
+            if let Some(bound) = &symbol.type_var_bound {
+                if !types.get(bound).is_some_and(|target| target.protocol) {
+                    return Err(ProjectError::Scan(format!(
+                        "{}: TypeVar `{name}` is bound to `{bound}`, which is not a Protocol class in the same file",
+                        file.path
+                    )));
+                }
+            }
         }
         symbols.insert(file.path.clone(), types);
         function_symbols.insert(file.path.clone(), functions);

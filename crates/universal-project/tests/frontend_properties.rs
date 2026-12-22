@@ -323,3 +323,40 @@ fn python_generics_round_trip_and_unsupported_forms_are_refused() {
         );
     }
 }
+
+#[test]
+fn bounded_type_parameters_round_trip_and_reject_dangling_bounds() {
+    let source = "export interface Shape { area(): number; }\n\
+export function total<T extends Shape>(s: T): number { return s.area(); }\n";
+    let ir = extract_typescript_semantic_ir(&[("b.ts".to_string(), source.as_bytes().to_vec())])
+        .expect("interface-bounded generics are supported");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    let text = json.to_string();
+    assert!(text.contains("\"bounds\""));
+    let round_tripped: SemanticIr = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(round_tripped, ir);
+
+    let mut tampered = json;
+    let declarations = tampered["modules"][0]["declarations"]
+        .as_array_mut()
+        .unwrap();
+    let function = declarations
+        .iter_mut()
+        .find(|d| d["kind"]["kind"] == "function")
+        .unwrap();
+    function["kind"]["type_parameters"][0]["bounds"] = serde_json::json!(["nowhere"]);
+    let tampered: SemanticIr = serde_json::from_value(tampered).unwrap();
+    assert!(!tampered.validate().is_valid());
+
+    // Python: a Protocol bound lowers; a non-Protocol bound is refused.
+    let python = "from typing import Protocol, TypeVar\n\n\nclass Shape(Protocol):\n    def area(self) -> int: ...\n\n\nS = TypeVar(\"S\", bound=Shape)\n\n\ndef f(s: S) -> int:\n    return s.area()\n";
+    let ir = extract_python_semantic_ir(&[("p.py".to_string(), python.as_bytes().to_vec())])
+        .expect("Protocol-bounded TypeVars are supported");
+    check_ir(&ir);
+    let not_protocol = "from typing import TypeVar\n\n\nclass Plain:\n    x: int\n\n\nS = TypeVar(\"S\", bound=Plain)\n\n\ndef f(s: S) -> int:\n    return 1\n";
+    assert!(
+        extract_python_semantic_ir(&[("q.py".to_string(), not_protocol.as_bytes().to_vec())])
+            .is_err()
+    );
+}

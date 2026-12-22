@@ -493,6 +493,67 @@ fn python_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String>
     })
 }
 
+/// Resolves interface bounds of a type parameter to their names. Anything that is not an
+/// emitted interface (a class, an alias) cannot be a Rust trait bound or a Protocol bound.
+fn bound_names(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    parameter
+        .bounds
+        .iter()
+        .map(|id| {
+            if !names.contains_key(&format!("{id}#methods")) {
+                return Err(PluginError::Unsupported(format!(
+                    "type parameter `{}` is constrained by a declaration that is not an interface",
+                    parameter.name
+                )));
+            }
+            names.get(id).cloned().ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "unresolved constraint on type parameter `{}`",
+                    parameter.name
+                ))
+            })
+        })
+        .collect()
+}
+
+fn python_type_var(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+) -> Result<String, PluginError> {
+    let bounds = bound_names(parameter, names)?;
+    match bounds.as_slice() {
+        [] => Ok(format!("{0} = TypeVar(\"{0}\")", parameter.name)),
+        [single] => Ok(format!(
+            "{0} = TypeVar(\"{0}\", bound=\"{single}\")",
+            parameter.name
+        )),
+        _ => Err(PluginError::Unsupported(format!(
+            "Python cannot express several bounds on `{}`",
+            parameter.name
+        ))),
+    }
+}
+
+fn rust_bounded(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+    extra: &[&str],
+) -> Result<String, PluginError> {
+    let mut parts = extra
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    parts.extend(bound_names(parameter, names)?);
+    Ok(if parts.is_empty() {
+        parameter.name.clone()
+    } else {
+        format!("{}: {}", parameter.name, parts.join(" + "))
+    })
+}
+
 fn rust_parameter_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
     if let TypeRefKind::Named(id) = &ty.kind {
         if names.contains_key(&format!("{id}#methods")) {
@@ -1471,7 +1532,7 @@ fn python_function(
     if !function.type_parameters.is_empty() {
         lines.push("from typing import TypeVar".to_string());
         for parameter in &function.type_parameters {
-            lines.push(format!("{0} = TypeVar(\"{0}\")", parameter.name));
+            lines.push(python_type_var(parameter, names)?);
         }
         lines.push(String::new());
     }
@@ -1549,8 +1610,8 @@ fn rust_function(
             function
                 .type_parameters
                 .iter()
-                .map(|parameter| parameter.name.as_str())
-                .collect::<Vec<_>>()
+                .map(|parameter| rust_bounded(parameter, names, &[]))
+                .collect::<Result<Vec<_>, _>>()?
                 .join(", ")
         )
     };
@@ -1798,7 +1859,7 @@ fn python_class(
     if !class.type_parameters.is_empty() {
         lines.push("from typing import Generic, TypeVar".to_string());
         for parameter in &class.type_parameters {
-            lines.push(format!("{0} = TypeVar(\"{0}\")", parameter.name));
+            lines.push(python_type_var(parameter, names)?);
         }
         generic_base = Some(format!(
             "Generic[{}]",
@@ -2074,8 +2135,8 @@ fn rust_class(
             class
                 .type_parameters
                 .iter()
-                .map(|parameter| format!("{}: Clone", parameter.name))
-                .collect::<Vec<_>>()
+                .map(|parameter| rust_bounded(parameter, names, &["Clone"]))
+                .collect::<Result<Vec<_>, _>>()?
                 .join(", ")
         )
     };

@@ -1514,9 +1514,9 @@ fn lower_type_parameters(
     file: &ParsedFile,
     node: tree_sitter::Node<'_>,
     declaration_id: &str,
-    base_types: &BTreeMap<String, TypeSymbol>,
+    context: LoweringContext<'_>,
 ) -> Result<(Vec<TypeParameter>, BTreeMap<String, TypeSymbol>), ProjectError> {
-    let mut local_types = base_types.clone();
+    let mut local_types = context.types.clone();
     let mut type_parameters = Vec::new();
     if let Some(list) = node.child_by_field_name("type_parameters") {
         let mut cursor = list.walk();
@@ -1524,12 +1524,45 @@ fn lower_type_parameters(
             let name_node = parameter
                 .child_by_field_name("name")
                 .ok_or_else(|| location(file, parameter, "type parameter has no name"))?;
-            if parameter.named_child_count() != 1 {
-                return Err(location(
-                    file,
-                    parameter,
-                    "type parameter constraints and defaults are unsupported",
-                ));
+            let mut bounds = Vec::new();
+            let mut parameter_cursor = parameter.walk();
+            for part in parameter.named_children(&mut parameter_cursor) {
+                if part.id() == name_node.id() {
+                    continue;
+                }
+                if part.kind() != "constraint" {
+                    return Err(location(
+                        file,
+                        part,
+                        "type parameter defaults are unsupported",
+                    ));
+                }
+                // `T extends Shape`: the bound must name a user interface.
+                let bound = part
+                    .named_child(0)
+                    .ok_or_else(|| location(file, part, "type parameter constraint has no type"))?;
+                if !matches!(bound.kind(), "type_identifier" | "identifier") {
+                    return Err(location(
+                        file,
+                        bound,
+                        "only an interface name is supported as a type parameter constraint",
+                    ));
+                }
+                let bound_name = text(file, bound).trim();
+                let symbol = resolve_type_symbol(
+                    bound_name,
+                    context.types,
+                    context.imports,
+                    context.global_types,
+                )
+                .ok_or_else(|| {
+                    location(
+                        file,
+                        bound,
+                        format!("unresolved type parameter constraint `{bound_name}`"),
+                    )
+                })?;
+                bounds.push(symbol.declaration_id);
             }
             let name = text(file, name_node).trim().to_string();
             let id = format!("{declaration_id}::type_param::{name}");
@@ -1543,6 +1576,7 @@ fn lower_type_parameters(
             type_parameters.push(TypeParameter {
                 id,
                 name,
+                bounds,
                 span: source_span(&file.path, parameter),
             });
         }
@@ -1562,7 +1596,7 @@ fn lower_function(
         .ok_or_else(|| location(file, node, "function has no parameters"))?;
     // Unconstrained generic parameters become type symbols visible to this function only.
     let (type_parameters, local_types) =
-        lower_type_parameters(file, node, declaration_id, context.types)?;
+        lower_type_parameters(file, node, declaration_id, context)?;
     let is_async = node
         .children(&mut node.walk())
         .any(|child| child.kind() == "async");
@@ -1714,7 +1748,7 @@ fn lower_class(
     context: LoweringContext<'_>,
 ) -> Result<ClassDeclaration, ProjectError> {
     let (type_parameters, class_types) =
-        lower_type_parameters(file, node, declaration_id, context.types)?;
+        lower_type_parameters(file, node, declaration_id, context)?;
     let context = LoweringContext {
         types: &class_types,
         ..context

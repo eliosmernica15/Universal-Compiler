@@ -486,3 +486,11 @@ output reuse, release artifacts/attestation, independent security review, review
   `class X(Generic[T])`; `Box[int]` annotations lower to `Generic { base: Named, args }`; method calls on generic receivers.
 - Evidence: `behavior.rs::python_generics_match_in_rust` (real Python vs rustc, int and str instantiations) and refusal tests.
 - Still open: cross-module TypeVars, `Protocol[T]`, bounded/constrained TypeVars, generic methods.
+
+## Checkpoint: generic constraints (2026-12-22)
+
+- IR: `TypeParameter.bounds` (interface ids; optional JSON; validator treats them as type references).
+- TS `T extends Shape` and Python `TypeVar("T", bound=Shape)` lower when the bound is an interface/Protocol; others refused.
+- Backends: Rust `T: Shape` (and `T: Clone + Shape` on class impls); Python `bound="Shape"`; non-interface bounds refused.
+- Evidence: Node/Python/Rust behavior tests (`bounded`) and IR round-trip/tamper tests.
+- Still open: bounds on generic-class receivers (`this.item.area()` needs member-chain method calls), multiple bounds in TS, union/primitive constraints.

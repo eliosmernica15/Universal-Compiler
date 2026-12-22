@@ -181,11 +181,16 @@ fn type_definition_json(definition: &TypeDefinition) -> serde_json::Value {
 }
 
 fn type_parameter_json(parameter: &TypeParameter) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "id": parameter.id,
         "name": parameter.name,
         "span": span_json(&parameter.span),
-    })
+    });
+    // Emitted only when present so unbounded parameters serialize as before.
+    if !parameter.bounds.is_empty() {
+        value["bounds"] = serde_json::json!(parameter.bounds);
+    }
+    value
 }
 
 fn parameter_json(parameter: &Parameter) -> serde_json::Value {
@@ -614,6 +619,8 @@ pub struct FunctionDeclaration {
 pub struct TypeParameter {
     pub id: String,
     pub name: String,
+    /// Interface declaration IDs the argument must implement (`T extends Shape`).
+    pub bounds: Vec<String>,
     pub span: SourceSpan,
 }
 
@@ -1072,8 +1079,7 @@ impl<'a> Validator<'a> {
             DeclarationKind::Function(function) => {
                 let scope_start = self.scoped_type_parameters.len();
                 for type_parameter in &function.type_parameters {
-                    self.register_id(&type_parameter.id, Some(&type_parameter.span));
-                    self.scoped_type_parameters.push(&type_parameter.id);
+                    self.collect_type_parameter(type_parameter);
                 }
                 for parameter in &function.parameters {
                     self.register_id(&parameter.id, Some(&parameter.span));
@@ -1135,8 +1141,7 @@ impl<'a> Validator<'a> {
             DeclarationKind::Class(class) => {
                 let class_scope_start = self.scoped_type_parameters.len();
                 for type_parameter in &class.type_parameters {
-                    self.register_id(&type_parameter.id, Some(&type_parameter.span));
-                    self.scoped_type_parameters.push(&type_parameter.id);
+                    self.collect_type_parameter(type_parameter);
                 }
                 for reference in class.extends.iter().chain(class.implements.iter()) {
                     self.references.push((reference, "type", None));
@@ -1161,6 +1166,15 @@ impl<'a> Validator<'a> {
                 }
                 self.scoped_type_parameters.truncate(class_scope_start);
             }
+        }
+    }
+
+    fn collect_type_parameter(&mut self, type_parameter: &'a TypeParameter) {
+        self.register_id(&type_parameter.id, Some(&type_parameter.span));
+        self.scoped_type_parameters.push(&type_parameter.id);
+        for bound in &type_parameter.bounds {
+            self.references
+                .push((bound, "type", Some(type_parameter.span.clone())));
         }
     }
 
@@ -1708,10 +1722,15 @@ fn ir_type_parameters(
             .map(|(index, value)| {
                 let at = format!("{path}.type_parameters[{index}]");
                 let object = ir_object(value, &at)?;
-                ir_reject_unknown(object, &["id", "name", "span"], &at)?;
+                ir_reject_unknown(object, &["id", "name", "bounds", "span"], &at)?;
                 Ok(TypeParameter {
                     id: ir_string(object, "id", &at)?,
                     name: ir_string(object, "name", &at)?,
+                    bounds: if object.contains_key("bounds") {
+                        ir_string_array(object, "bounds", &at)?
+                    } else {
+                        Vec::new()
+                    },
                     span: ir_span(object, &at)?,
                 })
             })
