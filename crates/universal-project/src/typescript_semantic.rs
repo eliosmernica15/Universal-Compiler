@@ -234,9 +234,14 @@ fn parse_source_file(path: String, source: Vec<u8>) -> Result<Option<ParsedFile>
     let extension = std::path::Path::new(&path)
         .extension()
         .and_then(|value| value.to_str());
-    let grammar = match extension {
-        Some("ts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX,
+    let (grammar, source) = match extension {
+        Some("ts") => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT, source),
+        Some("tsx") => (tree_sitter_typescript::LANGUAGE_TSX, source),
+        // JSDoc-typed JavaScript is normalized to TypeScript text first.
+        Some("js" | "mjs") => (
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            crate::javascript_jsdoc::jsdoc_to_typescript(&path, &source)?,
+        ),
         _ => return Ok(None),
     };
     let mut parser = tree_sitter::Parser::new();
@@ -1153,6 +1158,9 @@ impl<'a> FunctionLowering<'a> {
                 let mut statements = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
+                    if child.kind() == "comment" {
+                        continue;
+                    }
                     statements.push(self.lower_statement(child)?);
                 }
                 StatementKind::Block { statements }
@@ -1784,6 +1792,17 @@ fn lower_function(
         }
         None => return Err(location(file, node, "function has no body")),
     };
+    if node.child_by_field_name("return_type").is_none()
+        && body
+            .as_ref()
+            .is_some_and(universal_core::statement_returns_value)
+    {
+        return Err(location(
+            file,
+            node,
+            "function returns a value but has no return type annotation",
+        ));
+    }
     Ok(FunctionDeclaration {
         type_parameters,
         async_: node
@@ -2017,6 +2036,7 @@ fn lower_class(
                     kind: ClassMemberKind::Field { ty, optional },
                 });
             }
+            "comment" => {}
             other if member.is_named() => {
                 return Err(location(
                     file,
@@ -2129,7 +2149,7 @@ pub fn read_typescript_sources(
             continue;
         }
         let extension = entry.path().extension().and_then(|value| value.to_str());
-        if !matches!(extension, Some("ts" | "tsx")) {
+        if !matches!(extension, Some("ts" | "tsx" | "js" | "mjs")) {
             continue;
         }
         let relative = entry

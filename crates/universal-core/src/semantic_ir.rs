@@ -2552,6 +2552,53 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
     })
 }
 
+/// True if the statement tree contains a `return <value>`. Frontends use it to refuse a
+/// function that has no return annotation yet returns a value (it would be typed as unit).
+pub fn statement_returns_value(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::Return { value } => value.as_ref().is_some_and(|value| {
+            !matches!(
+                value.kind,
+                ExpressionKind::Literal {
+                    value: LiteralValue::Unit
+                }
+            )
+        }),
+        StatementKind::Block { statements } => statements.iter().any(statement_returns_value),
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            statement_returns_value(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| statement_returns_value(branch))
+        }
+        StatementKind::While { body, .. }
+        | StatementKind::For { body, .. }
+        | StatementKind::ForEach { body, .. } => statement_returns_value(body),
+        StatementKind::Switch { cases, .. } => cases
+            .iter()
+            .flat_map(|case| &case.statements)
+            .any(statement_returns_value),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            statement_returns_value(body)
+                || catch
+                    .as_ref()
+                    .is_some_and(|catch| statement_returns_value(&catch.body))
+                || finally
+                    .as_ref()
+                    .is_some_and(|finally| statement_returns_value(finally))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -550,3 +550,9 @@ output reuse, release artifacts/attestation, independent security review, review
   (`remove_dir_all` -> `DirectoryNotEmpty` on the job-state directory) while the finished job's background threads were still writing.
   Cause is hypothesized (late progress persistence), not proven; product behavior (status/results) was unaffected in the observed failure.
   Mitigation: teardown retries (`remove_dir_all_retrying`). If it recurs, investigate whether progress persistence can land after terminal status.
+
+## Checkpoint: JavaScript (JSDoc) frontend + frontend fixes (2026-12-22)
+
+- NEW `javascript_jsdoc.rs`: JSDoc -> TypeScript normalization feeding the TS lowering; Node = Python = Rust = Go on the JS fixture; untyped JS refused.
+- BUGS FIXED (both frontends): comments in blocks/class bodies were refused; functions that return a value without a return annotation were typed as unit.
+- Not done: IR spans map to normalized text, arrow-function/`@typedef`/nullable JSDoc, CommonJS `require`.

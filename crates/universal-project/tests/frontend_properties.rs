@@ -451,3 +451,34 @@ fn call_result_receivers_need_a_known_class_return_type() {
         extract_python_semantic_ir(&[("m.py".to_string(), py_bad.as_bytes().to_vec())]).is_err()
     );
 }
+
+#[test]
+fn comments_inside_blocks_and_classes_are_ignored() {
+    let ts = "export class C {\n  // a comment in a class\n  constructor(public n: number) {}\n  /* block */\n  get(): number {\n    // inside a body\n    return this.n; // trailing\n  }\n}\n";
+    let ir =
+        extract_typescript_semantic_ir(&[("m.ts".to_string(), ts.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    let py = "class C:\n    # in class\n    n: int\n\n    def __init__(self, n: int) -> None:\n        # in init\n        self.n = n\n\n    # before method\n    def get(self) -> int:\n        # in body\n        return self.n\n";
+    let ir = extract_python_semantic_ir(&[("m.py".to_string(), py.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+}
+
+#[test]
+fn value_returning_function_requires_a_return_annotation() {
+    assert!(extract_typescript_semantic_ir(&[(
+        "m.ts".to_string(),
+        b"export function f(a: number) { return a; }\n".to_vec()
+    )])
+    .is_err());
+    assert!(extract_python_semantic_ir(&[(
+        "m.py".to_string(),
+        b"def f(a: int):\n    return a\n".to_vec()
+    )])
+    .is_err());
+    // A genuinely value-less function needs none.
+    assert!(extract_typescript_semantic_ir(&[(
+        "m.ts".to_string(),
+        b"export function g(a: number) { let b: number = a; b = 1; }\n".to_vec()
+    )])
+    .is_ok());
+}

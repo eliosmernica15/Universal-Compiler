@@ -134,3 +134,17 @@ return types; a function returning a primitive or an unknown type is refused as 
 Python target exceptions: `throw v` raises `_UniversalThrown(v)` (defined at the end of each module that throws) because Python cannot raise arbitrary
 values; `catch` handles only source-level throws (duck-typed on `universal_value`, so cross-module throws work) and re-raises everything else; the catch binding is
 the thrown value. Verified against Node alongside Go (`go_backend.rs::go_try_catch_finally_matches_node`).
+
+## JavaScript (JSDoc-typed) source
+
+`.js`/`.mjs` files are accepted only when their types are written as JSDoc: `@param {T} name`, `@returns {T}` on functions and methods, `/** @type {T} */`
+before `let`/`const`/`var`, and constructors of the form `constructor(a, b) { this.a = a; this.b = b; }` with `@param` types (rewritten to parameter
+properties; bare field declarations that the constructor re-declares are dropped). The text is normalized to TypeScript and goes through the normal
+lowering, so every TypeScript refusal applies: missing `@param`/`@returns`/`@type` is refused, never guessed. Verified against Node executing the original
+`.js` (`js_frontend.rs`: Python, Rust and Go agree). Limits: spans in the IR refer to the normalized text, not the `.js` bytes; imports resolve `./x`, `./x.js`,
+`./x.mjs`; no arrow-function declarations, optional/nullable JSDoc types or `@typedef`.
+
+## Frontend fixes in this round
+
+- Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).
+- A function with no return annotation that returns a value is refused (it used to be silently typed as unit).

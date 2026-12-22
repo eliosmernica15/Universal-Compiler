@@ -1098,6 +1098,7 @@ impl<'a> PythonLowering<'a> {
         let span = source_span(&self.file.path, node);
         let id = format!("{span:?}::{}::stmt", node.kind());
         let kind = match node.kind() {
+            "comment" => return Ok(None),
             "expression_statement" => {
                 let Some(child) = node.named_child(0) else {
                     return Ok(None);
@@ -1850,6 +1851,17 @@ fn lower_function_inner(
             },
         }),
     };
+    if node.child_by_field_name("return_type").is_none()
+        && body
+            .as_ref()
+            .is_some_and(universal_core::statement_returns_value)
+    {
+        return Err(python_location(
+            file,
+            node,
+            "function returns a value but has no return type annotation",
+        ));
+    }
     Ok(FunctionDeclaration {
         type_parameters,
         async_,
@@ -2288,6 +2300,7 @@ fn lower_class(
                     });
                 }
             }
+            "comment" => {}
             other if member.is_named() => {
                 return Err(python_location(
                     file,

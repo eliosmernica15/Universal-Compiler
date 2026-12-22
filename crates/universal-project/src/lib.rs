@@ -12,6 +12,7 @@ use universal_core::{
 };
 use walkdir::WalkDir;
 
+mod javascript_jsdoc;
 mod typescript_semantic;
 pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
 
@@ -1440,13 +1441,16 @@ pub fn extract_typescript_dtos_from_sources(
             .extension()
             .and_then(|value| value.to_str())
         {
-            Some("ts" | "tsx") => vec![base],
+            Some("ts" | "tsx" | "js" | "mjs") => vec![base],
             Some(_) => return None,
             None => vec![
                 format!("{base}.ts"),
                 format!("{base}.tsx"),
+                format!("{base}.js"),
+                format!("{base}.mjs"),
                 format!("{base}/index.ts"),
                 format!("{base}/index.tsx"),
+                format!("{base}/index.js"),
             ],
         };
         let mut matches = candidates
