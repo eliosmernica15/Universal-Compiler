@@ -123,5 +123,5 @@ with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
 variable/parameter or `this`, and each field is found in a pre-scanned class-field table (declared fields and constructor parameter
 properties). The final receiver must be a user class/interface/bounded type parameter. Unknown fields and primitive-typed receivers are
 refused. This makes bounded generic classes (`class Holder<T extends Shape>`) usable end to end; verified Node = Python = Rust = Go
-(`ts_behavior.rs`: `pair_total`, `holder_twice`). Not covered: Python source chains, chains through optional/union fields, call results
+(`ts_behavior.rs`: `pair_total`, `holder_twice`). Python sources get the same treatment (annotated fields and `self.x = x` constructor folds feed the table; verified vs real Python in Rust and Go via `pair_total`). Not covered: chains through optional/union fields, call results
 as receivers (`f().m()`), `new Holder<Square>(...)` explicit type arguments.

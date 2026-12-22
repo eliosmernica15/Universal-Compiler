@@ -512,3 +512,8 @@ output reuse, release artifacts/attestation, independent security review, review
   type-check instead of being refused. Bounded generic classes now work with real behavior (four-way agreement incl. Go).
 - Refusal evidence: `frontend_properties.rs::member_chain_method_calls_are_typed_through_class_fields`.
 - Not done: Python-source chains, call-result receivers, explicit generic `new` type arguments.
+
+## Checkpoint: Python member chains (2026-12-22)
+
+- Python frontend: `PyClassTable` + `scan_class_fields` (class annotations and folded `__init__`) + `receiver_type`; `self.a.area()` / `p.a.area()` accepted,
+  untyped chains refused. `pair_total` matches real Python in Rust and Go.

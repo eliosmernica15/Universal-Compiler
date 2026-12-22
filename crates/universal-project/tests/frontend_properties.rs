@@ -380,3 +380,21 @@ fn member_chain_method_calls_are_typed_through_class_fields() {
         assert!(result.is_err(), "accepted untyped chain: {bad}");
     }
 }
+
+#[test]
+fn python_attribute_chain_calls_are_typed_through_class_fields() {
+    let ok = "class Sq:\n    s: int\n    def __init__(self, s: int) -> None:\n        self.s = s\n    def area(self) -> int:\n        return self.s * self.s\n\n\
+              class Pair:\n    a: Sq\n    def __init__(self, a: Sq) -> None:\n        self.a = a\n    def go(self) -> int:\n        return self.a.area()\n\n\
+              def f(p: Pair) -> int:\n    return p.a.area()\n";
+    let ir = extract_python_semantic_ir(&[("m.py".to_string(), ok.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    for bad in [
+        "class P:\n    n: int\n    def go(self) -> int:\n        return self.n.area()\n",
+        "class P:\n    n: int\n    def go(self) -> int:\n        return self.missing.area()\n",
+    ] {
+        assert!(
+            extract_python_semantic_ir(&[("m.py".to_string(), bad.as_bytes().to_vec())]).is_err(),
+            "accepted untyped chain: {bad}"
+        );
+    }
+}

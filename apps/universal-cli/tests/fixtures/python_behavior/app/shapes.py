@@ -46,3 +46,20 @@ def total_area(s: S) -> int:
 def bounded(side: int) -> int:
     sq: Square = Square(side)
     return total_area(sq)
+
+
+class Pair:
+    left: Square
+    right: Square
+
+    def __init__(self, left: Square, right: Square) -> None:
+        self.left = left
+        self.right = right
+
+    def total(self) -> int:
+        return self.left.area() + self.right.area()
+
+
+def pair_total(a: int, b: int) -> int:
+    p: Pair = Pair(Square(a), Square(b))
+    return p.total() + p.left.area()

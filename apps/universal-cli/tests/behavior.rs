@@ -516,12 +516,14 @@ fn python_protocol_dispatch_matches_in_rust() {
     );
     std::fs::copy(fixture.join("app/shapes.py"), root.join("shapes.py")).unwrap();
     let inputs = [0, 3, -4, 10];
-    let mut py = String::from("from shapes import run, bounded\n");
-    let mut rs = String::from("use backend::shapes::{bounded, run};\nfn main() {\n");
+    let mut py = String::from("from shapes import run, bounded, pair_total\n");
+    let mut rs = String::from("use backend::shapes::{bounded, pair_total, run};\nfn main() {\n");
     for input in inputs {
-        py.push_str(&format!("print(run({input}))\nprint(bounded({input}))\n"));
+        py.push_str(&format!(
+            "print(run({input}))\nprint(bounded({input}))\nprint(pair_total({input}, 3))\n"
+        ));
         rs.push_str(&format!(
-            "    println!(\"{{}}\", run({input}));\n    println!(\"{{}}\", bounded({input}));\n"
+            "    println!(\"{{}}\", run({input}));\n    println!(\"{{}}\", bounded({input}));\n    println!(\"{{}}\", pair_total({input}, 3));\n"
         ));
     }
     rs.push_str("}\n");

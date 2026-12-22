@@ -569,7 +569,14 @@ fn union_kind(
     })
 }
 
+/// Field types per class declaration id, for typing `a.b.method()` receivers.
+#[derive(Default)]
+struct PyClassTable {
+    fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+}
+
 struct PythonLowering<'a> {
+    classes: &'a PyClassTable,
     file: &'a PythonFile,
     function_id: &'a str,
     types: &'a BTreeMap<String, TypeSymbol>,
@@ -605,6 +612,34 @@ impl<'a> PythonLowering<'a> {
     /// `receiver.method(args)` where the receiver is a local, parameter or `self`
     /// whose declared type is a user class. Calls on builtin objects (`list.append`,
     /// `str.upper`, ...) have different semantics in every target and are refused.
+    /// Static type of a method-call receiver: a variable, `self`, or an attribute
+    /// chain resolved through the class field table.
+    fn receiver_type(&self, node: tree_sitter::Node<'_>) -> Option<TypeRef> {
+        match node.kind() {
+            "identifier" => self
+                .resolve_value(text(self.file, node).trim())
+                .map(|(_, ty)| ty),
+            "attribute" => {
+                let owner = self.receiver_type(node.child_by_field_name("object")?)?;
+                let class_id = match owner.kind {
+                    TypeRefKind::Named(id) => id,
+                    TypeRefKind::Generic { base, .. } => match base.kind {
+                        TypeRefKind::Named(id) => id,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let attribute = node.child_by_field_name("attribute")?;
+                self.classes
+                    .fields
+                    .get(&class_id)?
+                    .get(text(self.file, attribute).trim())
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
     fn lower_method_call(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -617,16 +652,11 @@ impl<'a> PythonLowering<'a> {
         let attribute = function
             .child_by_field_name("attribute")
             .ok_or_else(|| python_location(self.file, function, "method call has no name"))?;
-        let receiver_is_user_class = object.kind() == "identifier"
-            && self
-                .resolve_value(text(self.file, object).trim())
-                .is_some_and(|(_, ty)| match ty.kind {
-                    TypeRefKind::Named(_) => true,
-                    TypeRefKind::Generic { base, .. } => {
-                        matches!(base.kind, TypeRefKind::Named(_))
-                    }
-                    _ => false,
-                });
+        let receiver_is_user_class = self.receiver_type(object).is_some_and(|ty| match ty.kind {
+            TypeRefKind::Named(_) => true,
+            TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
+            _ => false,
+        });
         if !receiver_is_user_class {
             return Err(python_location(
                 self.file,
@@ -1635,6 +1665,7 @@ fn parse_python_string(source: &str) -> Option<String> {
 
 #[derive(Clone, Copy)]
 struct PythonContext<'a> {
+    classes: &'a PyClassTable,
     types: &'a BTreeMap<String, TypeSymbol>,
     imports: &'a BTreeMap<String, ImportSymbol>,
     global_types: &'a BTreeMap<(String, String), TypeSymbol>,
@@ -1688,6 +1719,7 @@ fn lower_function_inner(
         .any(|child| child.kind() == "async");
 
     let mut lowering = PythonLowering {
+        classes: context.classes,
         file,
         function_id: declaration_id,
         types,
@@ -2045,11 +2077,15 @@ fn lower_class(
     file: &PythonFile,
     node: tree_sitter::Node<'_>,
     declaration_id: &str,
-    types: &BTreeMap<String, TypeSymbol>,
-    imports: &BTreeMap<String, ImportSymbol>,
-    global_types: &BTreeMap<(String, String), TypeSymbol>,
-    functions: &BTreeMap<String, FunctionSymbol>,
+    context: PythonContext<'_>,
 ) -> Result<DeclarationKind, ProjectError> {
+    let PythonContext {
+        classes,
+        types,
+        imports,
+        global_types,
+        functions,
+    } = context;
     let module = module_id(&file.path);
     let this_type = TypeRef {
         span: source_span(&file.path, node),
@@ -2122,6 +2158,7 @@ fn lower_class(
             declaration_id,
             bases,
             PythonContext {
+                classes,
                 types,
                 imports,
                 global_types,
@@ -2205,6 +2242,7 @@ fn lower_class(
                     member,
                     &member_id,
                     PythonContext {
+                        classes,
                         types,
                         imports,
                         global_types,
@@ -2258,6 +2296,95 @@ fn lower_class(
         implements,
         members,
     })))
+}
+
+/// Field types of a class (annotated fields plus `self.x = x` constructor folds)
+/// without lowering other method bodies.
+fn scan_class_fields(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    types: &BTreeMap<String, TypeSymbol>,
+    imports: &BTreeMap<String, ImportSymbol>,
+    global_types: &BTreeMap<(String, String), TypeSymbol>,
+    functions: &BTreeMap<String, FunctionSymbol>,
+) -> BTreeMap<String, TypeRef> {
+    let mut fields = BTreeMap::new();
+    let mut class_type_vars = Vec::new();
+    if let Some(superclasses) = node.child_by_field_name("superclasses") {
+        let mut cursor = superclasses.walk();
+        for base in superclasses.named_children(&mut cursor) {
+            if matches!(base.kind(), "subscript" | "generic_type")
+                && text(file, base).trim_start().starts_with("Generic[")
+            {
+                type_vars_under(file, base, types, &mut class_type_vars);
+            }
+        }
+    }
+    let (_, class_types) = scope_type_vars(file, node, declaration_id, &class_type_vars, types);
+    let Some(body) = node.child_by_field_name("body") else {
+        return fields;
+    };
+    let empty = PyClassTable::default();
+    let this_type = TypeRef {
+        span: source_span(&file.path, node),
+        kind: TypeRefKind::Named(declaration_id.to_string()),
+    };
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "expression_statement" => {
+                let Some(child) = member.named_child(0) else {
+                    continue;
+                };
+                if child.kind() != "assignment" {
+                    continue;
+                }
+                let (Some(left), Some(ty_node)) = (
+                    child.child_by_field_name("left"),
+                    child.child_by_field_name("type"),
+                ) else {
+                    continue;
+                };
+                if let Ok(ty) = lower_type(file, ty_node, &class_types, imports, global_types) {
+                    fields.insert(text(file, left).trim().to_string(), ty);
+                }
+            }
+            "function_definition" => {
+                let is_init = member
+                    .child_by_field_name("name")
+                    .is_some_and(|name| text(file, name).trim() == "__init__");
+                if !is_init {
+                    continue;
+                }
+                let member_id = format!("{declaration_id}::member::__init__");
+                let Ok(function) = lower_function(
+                    file,
+                    member,
+                    &member_id,
+                    PythonContext {
+                        classes: &empty,
+                        types: &class_types,
+                        imports,
+                        global_types,
+                        functions,
+                    },
+                    Some(&this_type),
+                ) else {
+                    continue;
+                };
+                if let Ok((_, derived)) = fold_constructor(function, &member_id) {
+                    for field in derived {
+                        if let ClassMemberKind::Field { ty, .. } = field.kind {
+                            fields.insert(field.name, ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fields
 }
 
 fn fold_constructor(
@@ -2550,6 +2677,45 @@ pub fn extract_python_semantic_ir(
         })
         .collect::<BTreeMap<_, _>>();
 
+    // Pre-pass: field types of every class so attribute chains can be typed.
+    let mut class_table = PyClassTable::default();
+    for file in &files {
+        let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
+        let file_imports = imports.get(&file.path).cloned().unwrap_or_default();
+        let file_functions = function_symbols
+            .get(&file.path)
+            .cloned()
+            .unwrap_or_default();
+        let module = module_id(&file.path);
+        let mut cursor = file.tree.root_node().walk();
+        for statement in file.tree.root_node().children(&mut cursor) {
+            let definition = match statement.kind() {
+                "class_definition" => Some(statement),
+                "decorated_definition" => statement
+                    .named_children(&mut statement.walk())
+                    .find(|child| child.kind() == "class_definition"),
+                _ => None,
+            };
+            let Some(definition) = definition else {
+                continue;
+            };
+            let Some(name) = declared_name(file, definition) else {
+                continue;
+            };
+            let id = declaration_id(&module, "type", &name);
+            let fields = scan_class_fields(
+                file,
+                definition,
+                &id,
+                &file_types,
+                &file_imports,
+                &global_types,
+                &file_functions,
+            );
+            class_table.fields.insert(id, fields);
+        }
+    }
+
     let mut modules = Vec::new();
     for file in &files {
         let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
@@ -2581,6 +2747,7 @@ pub fn extract_python_semantic_ir(
                         statement,
                         &id,
                         PythonContext {
+                            classes: &class_table,
                             types: &file_types,
                             imports: &file_imports,
                             global_types: &global_types,
@@ -2603,10 +2770,13 @@ pub fn extract_python_semantic_ir(
                         file,
                         statement,
                         &id,
-                        &file_types,
-                        &file_imports,
-                        &global_types,
-                        &file_functions,
+                        PythonContext {
+                            classes: &class_table,
+                            types: &file_types,
+                            imports: &file_imports,
+                            global_types: &global_types,
+                            functions: &file_functions,
+                        },
                     )?;
                     declarations.push(Declaration {
                         id,
@@ -2654,10 +2824,13 @@ pub fn extract_python_semantic_ir(
                         file,
                         definition,
                         &id,
-                        &file_types,
-                        &file_imports,
-                        &global_types,
-                        &file_functions,
+                        PythonContext {
+                            classes: &class_table,
+                            types: &file_types,
+                            imports: &file_imports,
+                            global_types: &global_types,
+                            functions: &file_functions,
+                        },
                     )?;
                     declarations.push(Declaration {
                         id,
@@ -2717,6 +2890,7 @@ pub fn extract_python_semantic_ir(
                         let initializer = match child.child_by_field_name("right") {
                             Some(right) => {
                                 let mut lowering = PythonLowering {
+                                    classes: &class_table,
                                     file,
                                     function_id: &format!("{module}::module"),
                                     types: &file_types,
