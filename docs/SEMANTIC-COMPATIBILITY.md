@@ -116,3 +116,12 @@ with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
 | Generics and bounds | Go type parameters; an interface bound becomes the constraint. |
 | Enums | `type E int64` with `iota` constants named `E_Variant`; variants with data refused. |
 | Refused | async, exceptions (`try`/`throw`), `switch`, `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
+
+## Method calls through member chains (TypeScript source)
+
+`this.item.area()`, `p.left.area()` and deeper `a.b.c()` chains are accepted when every link resolves statically: the root is a typed
+variable/parameter or `this`, and each field is found in a pre-scanned class-field table (declared fields and constructor parameter
+properties). The final receiver must be a user class/interface/bounded type parameter. Unknown fields and primitive-typed receivers are
+refused. This makes bounded generic classes (`class Holder<T extends Shape>`) usable end to end; verified Node = Python = Rust = Go
+(`ts_behavior.rs`: `pair_total`, `holder_twice`). Not covered: Python source chains, chains through optional/union fields, call results
+as receivers (`f().m()`), `new Holder<Square>(...)` explicit type arguments.

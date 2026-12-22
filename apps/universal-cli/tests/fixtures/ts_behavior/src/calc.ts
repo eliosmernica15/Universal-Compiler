@@ -131,3 +131,27 @@ export function bounded(side: number): number {
   const sq: Square = new Square(side);
   return total_area(sq);
 }
+
+export class Holder<T extends Shape> {
+  constructor(public item: T) {}
+  twice(): number {
+    return this.item.area() + this.item.area();
+  }
+}
+
+export class Pair {
+  constructor(public left: Square, public right: Square) {}
+  total(): number {
+    return this.left.area() + this.right.area();
+  }
+}
+
+export function pair_total(a: number, b: number): number {
+  const p: Pair = new Pair(new Square(a), new Square(b));
+  return p.total() + p.left.area();
+}
+
+export function holder_twice(s: number): number {
+  const h: Holder<Square> = new Holder(new Square(s));
+  return h.twice();
+}

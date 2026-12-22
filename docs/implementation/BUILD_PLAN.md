@@ -505,3 +505,10 @@ output reuse, release artifacts/attestation, independent security review, review
   are refused with nothing published (`tests/go_backend.rs`, `tests/ts_behavior.rs`).
 - Not done: Go for `for`/`switch`/exceptions/async/maps/optionals/inheritance, multi-package output, `gofmt` normalization of output,
   Go as a *source* language, cross-platform runs (Linux only).
+
+## Checkpoint: member-chain method calls (2026-12-22)
+
+- TypeScript frontend gained a pre-pass class-field table (`ClassTable`, `scan_class_fields`) and `receiver_type`, so `this.item.m()` / `a.b.m()`
+  type-check instead of being refused. Bounded generic classes now work with real behavior (four-way agreement incl. Go).
+- Refusal evidence: `frontend_properties.rs::member_chain_method_calls_are_typed_through_class_fields`.
+- Not done: Python-source chains, call-result receivers, explicit generic `new` type arguments.

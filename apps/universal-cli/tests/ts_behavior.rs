@@ -48,6 +48,10 @@ fn cases() -> Vec<Case> {
         c("boxed_str", vec![Str("")]),
         c("bounded", vec![Num(2.0)]),
         c("bounded", vec![Num(-3.0)]),
+        c("pair_total", vec![Num(3.0), Num(4.0)]),
+        c("pair_total", vec![Num(-2.0), Num(0.5)]),
+        c("holder_twice", vec![Num(2.5)]),
+        c("holder_twice", vec![Num(-1.0)]),
         c("join2", vec![Str("a"), Str("b")]),
         c("join2", vec![Str(""), Str("z")]),
     ]

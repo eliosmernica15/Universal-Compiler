@@ -486,8 +486,16 @@ fn resolve_type_symbol(
     types.get(name).cloned()
 }
 
+/// Field types per class (declaration id), and the type-parameter ids that carry an
+/// interface bound. Lets `this.item.method()` and `a.b.method()` be type-checked.
+#[derive(Default)]
+struct ClassTable {
+    fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+}
+
 #[derive(Clone, Copy)]
 struct LoweringContext<'a> {
+    classes: &'a ClassTable,
     types: &'a BTreeMap<String, TypeSymbol>,
     imports: &'a BTreeMap<String, ImportSymbol>,
     global_types: &'a BTreeMap<(String, String), TypeSymbol>,
@@ -495,6 +503,7 @@ struct LoweringContext<'a> {
 }
 
 struct FunctionLowering<'a> {
+    classes: &'a ClassTable,
     file: &'a ParsedFile,
     function_id: &'a str,
     types: &'a BTreeMap<String, TypeSymbol>,
@@ -563,6 +572,40 @@ impl<'a> FunctionLowering<'a> {
 
     /// `receiver.method(args)` where `receiver` is a variable (or `this`) typed as a
     /// user class or interface. Anything else (builtin methods, chained receivers) is refused.
+    /// Static type of a method-call receiver: a variable, `this`, or a field chain
+    /// (`this.item`, `a.b.c`) resolved through the class field table.
+    fn receiver_type(&self, node: tree_sitter::Node<'_>) -> Option<TypeRef> {
+        match node.kind() {
+            "identifier" | "this" => {
+                let name = if node.kind() == "this" {
+                    "this".to_string()
+                } else {
+                    text(self.file, node).trim().to_string()
+                };
+                self.resolve_value(&name).map(|(_, ty)| ty)
+            }
+            "member_expression" => {
+                let object = node.child_by_field_name("object")?;
+                let property = node.child_by_field_name("property")?;
+                let owner = self.receiver_type(object)?;
+                let class_id = match owner.kind {
+                    TypeRefKind::Named(id) => id,
+                    TypeRefKind::Generic { base, .. } => match base.kind {
+                        TypeRefKind::Named(id) => id,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                self.classes
+                    .fields
+                    .get(&class_id)?
+                    .get(text(self.file, property).trim())
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
     fn lower_method_call(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -575,24 +618,12 @@ impl<'a> FunctionLowering<'a> {
         let method = callee
             .child_by_field_name("property")
             .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
-        let receiver_name = match target.kind() {
-            "identifier" => text(self.file, target).trim().to_string(),
-            "this" => "this".to_string(),
-            _ => {
-                return Err(location(
-                    self.file,
-                    callee,
-                    "method calls require a variable or `this` receiver",
-                ))
-            }
-        };
-        let is_user_type =
-            self.resolve_value(&receiver_name)
-                .is_some_and(|(_, ty)| match ty.kind {
-                    TypeRefKind::Named(_) => true,
-                    TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
-                    _ => false,
-                });
+        let receiver_name = text(self.file, target).trim().to_string();
+        let is_user_type = self.receiver_type(target).is_some_and(|ty| match ty.kind {
+            TypeRefKind::Named(_) => true,
+            TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
+            _ => false,
+        });
         if !is_user_type {
             return Err(location(
                 self.file,
@@ -1624,6 +1655,7 @@ fn lower_function(
     let body = node.child_by_field_name("body");
 
     let mut lowering = FunctionLowering {
+        classes: context.classes,
         file,
         function_id: declaration_id,
         types: &local_types,
@@ -1968,6 +2000,71 @@ fn lower_class(
     })
 }
 
+/// Field types of a class without lowering method bodies (for member-chain typing).
+fn scan_class_fields(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+) -> Result<BTreeMap<String, TypeRef>, ProjectError> {
+    let (_, class_types) = lower_type_parameters(file, node, declaration_id, context)?;
+    let mut fields = BTreeMap::new();
+    let Some(body) = node.child_by_field_name("body") else {
+        return Ok(fields);
+    };
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "public_field_definition" => {
+                let (Some(name), Some(ty)) = (
+                    member.child_by_field_name("name"),
+                    member.child_by_field_name("type"),
+                ) else {
+                    continue;
+                };
+                let ty = lower_type(
+                    file,
+                    ty,
+                    &class_types,
+                    context.imports,
+                    context.global_types,
+                )?;
+                fields.insert(text(file, name).trim().to_string(), ty);
+            }
+            "method_definition" => {
+                let is_constructor = member
+                    .child_by_field_name("name")
+                    .is_some_and(|name| text(file, name).trim() == "constructor");
+                let Some(parameters) = member.child_by_field_name("parameters") else {
+                    continue;
+                };
+                if !is_constructor {
+                    continue;
+                }
+                let mut parameter_cursor = parameters.walk();
+                for parameter in parameters.named_children(&mut parameter_cursor) {
+                    let (Some(pattern), Some(ty)) = (
+                        parameter.child_by_field_name("pattern"),
+                        parameter.child_by_field_name("type"),
+                    ) else {
+                        continue;
+                    };
+                    let ty = lower_type(
+                        file,
+                        ty,
+                        &class_types,
+                        context.imports,
+                        context.global_types,
+                    )?;
+                    fields.insert(text(file, pattern).trim().to_string(), ty);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(fields)
+}
+
 /// Read TypeScript/TSX sources under `path` for the semantic frontend.
 pub fn read_typescript_sources(
     path: &std::path::Path,
@@ -2091,6 +2188,39 @@ pub fn extract_typescript_semantic_ir(
         })
         .collect::<BTreeMap<_, _>>();
 
+    // Pre-pass: field types of every class, so member chains can be typed.
+    let mut class_table = ClassTable::default();
+    for file in &files {
+        let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
+        let imports = file_symbols
+            .get(&file.path)
+            .map(|symbols| &symbols.imports)
+            .cloned()
+            .unwrap_or_default();
+        let empty_functions = BTreeMap::new();
+        let empty_table = ClassTable::default();
+        if let Some(entries) = planned.get(&file.path) {
+            for (name, plan) in entries {
+                if let DeclarationPlan::Class(node) = plan {
+                    let id = declaration_id(&module_id(&file.path), "class", name);
+                    let fields = scan_class_fields(
+                        file,
+                        *node,
+                        &id,
+                        LoweringContext {
+                            classes: &empty_table,
+                            types: &file_types,
+                            imports: &imports,
+                            global_types: &global_types,
+                            functions: &empty_functions,
+                        },
+                    )?;
+                    class_table.fields.insert(id, fields);
+                }
+            }
+        }
+    }
+
     let mut modules = Vec::new();
     for file in &files {
         let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
@@ -2123,6 +2253,7 @@ pub fn extract_typescript_semantic_ir(
                             *node,
                             &id,
                             LoweringContext {
+                                classes: &class_table,
                                 types: &file_types,
                                 imports: &imports,
                                 global_types: &global_types,
@@ -2189,6 +2320,7 @@ pub fn extract_typescript_semantic_ir(
                             *node,
                             &id,
                             LoweringContext {
+                                classes: &class_table,
                                 types: &file_types,
                                 imports: &imports,
                                 global_types: &global_types,
@@ -2210,6 +2342,7 @@ pub fn extract_typescript_semantic_ir(
                             *node,
                             &id,
                             LoweringContext {
+                                classes: &class_table,
                                 types: &file_types,
                                 imports: &imports,
                                 global_types: &global_types,

@@ -360,3 +360,23 @@ export function total<T extends Shape>(s: T): number { return s.area(); }\n";
             .is_err()
     );
 }
+
+#[test]
+fn member_chain_method_calls_are_typed_through_class_fields() {
+    let ok = "export interface Shape { area(): number; }\n\
+              export class Sq implements Shape { constructor(public s: number) {} area(): number { return this.s * this.s; } }\n\
+              export class Pair { constructor(public a: Sq) {} go(): number { return this.a.area(); } }\n\
+              export function f(p: Pair): number { return p.a.area(); }\n";
+    let ir =
+        extract_typescript_semantic_ir(&[("m.ts".to_string(), ok.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    // A chain through a primitive-typed field, or an unknown field, must be refused.
+    for bad in [
+        "export class P { constructor(public n: number) {} go(): number { return this.n.area(); } }\n",
+        "export class P { constructor(public n: number) {} go(): number { return this.missing.area(); } }\n",
+        "export function f(x: number): number { return x.y.area(); }\n",
+    ] {
+        let result = extract_typescript_semantic_ir(&[("m.ts".to_string(), bad.as_bytes().to_vec())]);
+        assert!(result.is_err(), "accepted untyped chain: {bad}");
+    }
+}
