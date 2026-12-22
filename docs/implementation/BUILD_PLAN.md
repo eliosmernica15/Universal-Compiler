@@ -568,3 +568,12 @@ output reuse, release artifacts/attestation, independent security review, review
 - CI SHA-pinning remains BLOCKED: the session's GitHub access is scoped to this repository, so third-party action commit SHAs cannot be resolved here, and hashes are
   not invented. Owner action: pin `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `actions/upload-artifact`, `actions/download-artifact`
   to full commit SHAs (e.g. with `pin-github-action`/Dependabot) and fix Actions billing/settings so jobs start.
+
+## Checkpoint: Go as a source language (2026-12-22)
+
+IMPLEMENTED: `crates/universal-project/src/go_semantic.rs` (Tree-sitter Go; new dependency
+`tree-sitter-go` 0.25, `cargo deny`/`cargo audit` clean), `SourceLanguage::Go` routing, and
+backend support for boolean `and`/`or` and grouped switch cases (Python/Rust). TESTED:
+real `go run` of the original source equals generated Python, Rust and Go on 15 calls;
+8 refusal cases publish nothing. NOT DONE: Go maps/interfaces/generics/multi-value returns,
+multiple packages, imports, integer division/modulo, wrapping overflow semantics.

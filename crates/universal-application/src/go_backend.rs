@@ -7,7 +7,7 @@
 //! * arithmetic goes through generic helpers that panic on `int64` overflow (Python
 //!   integers are unbounded; silently wrapping would change behavior),
 //! * conditions must be provably boolean (Go has no truthiness),
-//! * `and`/`or` (operand-returning in the source languages), exceptions, async, inheritance,
+//! * `and`/`or` unless both operands are provably boolean (operand-returning in the source languages), exceptions, async, inheritance,
 //!   optional/map/set/union/tuple types and `switch` are refused.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -343,6 +343,11 @@ fn is_bool_expression(expression: &Expression, ctx: &Ctx) -> bool {
             operator: UnaryOperator::Not,
             operand,
         } => is_bool_expression(operand, ctx),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::And | BinaryOperator::Or,
+            left,
+            right,
+        } => is_bool_expression(left, ctx) && is_bool_expression(right, ctx),
         ExpressionKind::Binary { operator, .. } => matches!(
             operator,
             BinaryOperator::Equal
@@ -433,9 +438,12 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
             left,
             right,
         } => {
-            if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+            let boolean_logic = matches!(operator, BinaryOperator::And | BinaryOperator::Or);
+            // `and`/`or` return an operand in Python/TypeScript; with two provably boolean
+            // operands that is exactly Go's `&&`/`||`.
+            if boolean_logic && !(is_bool_expression(left, ctx) && is_bool_expression(right, ctx)) {
                 return unsupported(
-                    "`and`/`or` return an operand in the source languages; Go's `&&`/`||` are boolean-only",
+                    "`and`/`or` return an operand in the source languages; Go's `&&`/`||` are boolean-only (operands must be provably boolean)",
                 );
             }
             if matches!(operator, BinaryOperator::Divide)
@@ -461,7 +469,8 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                 BinaryOperator::LessThanOrEqual => format!("({left} <= {right})"),
                 BinaryOperator::GreaterThan => format!("({left} > {right})"),
                 BinaryOperator::GreaterThanOrEqual => format!("({left} >= {right})"),
-                BinaryOperator::And | BinaryOperator::Or => unreachable!("refused above"),
+                BinaryOperator::And => format!("({left} && {right})"),
+                BinaryOperator::Or => format!("({left} || {right})"),
             }
         }
         ExpressionKind::Array { elements } => {

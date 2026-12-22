@@ -12,7 +12,9 @@ use universal_core::{
 };
 use walkdir::WalkDir;
 
+mod go_semantic;
 mod javascript_jsdoc;
+pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
 mod typescript_semantic;
 pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
 
@@ -70,6 +72,7 @@ pub fn read_project_sources(path: &Path) -> Result<Vec<(String, Vec<u8>)>, Proje
 pub enum SourceLanguage {
     TypeScript,
     Python,
+    Go,
 }
 
 impl SourceLanguage {
@@ -77,6 +80,7 @@ impl SourceLanguage {
         match self {
             Self::TypeScript => "typescript",
             Self::Python => "python",
+            Self::Go => "go",
         }
     }
 }
@@ -88,15 +92,24 @@ pub type ProjectSources = (SourceLanguage, Vec<(String, Vec<u8>)>);
 pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, ProjectError> {
     let typescript = read_typescript_sources(path)?;
     let python = read_python_sources(path)?;
-    match (typescript.is_empty(), python.is_empty()) {
-        (false, true) => Ok((SourceLanguage::TypeScript, typescript)),
-        (true, false) => Ok((SourceLanguage::Python, python)),
-        (false, false) => Err(ProjectError::Unsupported(
-            "a project containing both TypeScript and Python sources needs an explicit source language"
-                .to_string(),
+    let go = read_go_sources(path)?;
+    let present = [
+        (SourceLanguage::TypeScript, typescript),
+        (SourceLanguage::Python, python),
+        (SourceLanguage::Go, go),
+    ]
+    .into_iter()
+    .filter(|(_, sources)| !sources.is_empty())
+    .collect::<Vec<_>>();
+    let mut present = present;
+    match present.len() {
+        0 => Err(ProjectError::Scan(
+            "no TypeScript, Python or Go source files were found".to_string(),
         )),
-        (true, true) => Err(ProjectError::Scan(
-            "no TypeScript or Python source files were found".to_string(),
+        1 => Ok(present.remove(0)),
+        _ => Err(ProjectError::Unsupported(
+            "a project containing several source languages needs an explicit source language"
+                .to_string(),
         )),
     }
 }

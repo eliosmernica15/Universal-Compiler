@@ -2008,10 +2008,16 @@ impl UniversalApplication {
             if module_conversion {
                 match universal_project::read_module_sources(source) {
                     Ok((language, sources)) => {
-                        let extracted = if language == universal_project::SourceLanguage::Python {
-                            universal_project::extract_python_semantic_ir(&sources)
-                        } else {
-                            extract_typescript_semantic_ir(&sources)
+                        let extracted = match language {
+                            universal_project::SourceLanguage::Python => {
+                                universal_project::extract_python_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Go => {
+                                universal_project::extract_go_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::TypeScript => {
+                                extract_typescript_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),

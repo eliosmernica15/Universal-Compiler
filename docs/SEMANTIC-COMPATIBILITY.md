@@ -144,6 +144,27 @@ lowering, so every TypeScript refusal applies: missing `@param`/`@returns`/`@typ
 `.js` (`js_frontend.rs`: Python, Rust and Go agree). Limits: spans in the IR refer to the normalized text, not the `.js` bytes; imports resolve `./x`, `./x.js`,
 `./x.mjs`; `export const f = (a, b) => ...` / `x => ...` (non-async, single-declarator `const`) is rewritten to a function declaration so the JSDoc above it applies (verified vs Node); no optional/nullable JSDoc types or `@typedef`.
 
+## Go source language
+
+Go is parsed with Tree-sitter Go (no toolchain is invoked) and lowered to the same IR, so
+Go converts to Python, Rust and Go. Accepted: one package; package-level functions, typed
+`const`, struct types and **pointer-receiver** methods; `int`/`int64`, `float64`, `string`,
+`bool`, `[]T`, `*Struct`; `var`, `:=` (types inferred statically, never guessed), `=`, `op=`,
+`++`/`--`, tuple assignment (right-hand sides evaluated first), `if`/`else`, `for` (condition,
+three-clause, `range` over a slice as `_, v := range xs`), tag `switch` on int/string (cases
+never fall through; `case 1, 2:` groups), arithmetic, comparisons, `&&`/`||`/`!`, calls,
+field access, indexing, `&T{field: v}` literals and same-type `int64(x)`/`float64(x)`.
+
+Refused with file:line:column (nothing is published): imports, goroutines/`defer`/`select`,
+multiple results, maps, interfaces, generics, integer `/` (Go truncates), mixed-type
+operands, value-typed structs and value receivers (Go copies; IR classes are references),
+`continue` inside a three-clause `for` (the update clause would be skipped), `fallthrough`,
+labels, package-level `var`, untyped constants. Go integers wrap on overflow while the
+backends fail loudly; programs that stay in range behave identically. Verified against the
+real Go toolchain in `apps/universal-cli/tests/go_frontend.rs`. The Python, Rust and Go
+backends now also accept `and`/`or` when both operands are provably boolean, and grouped
+empty `switch` cases (Python and Rust).
+
 ## Frontend fixes in this round
 
 - Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).

@@ -199,7 +199,7 @@ fn go_backend_refuses_unpreservable_code_without_publishing() {
         ),
         (
             "operand-returning and",
-            "def f(a: bool, b: bool) -> bool:\n    return a and b\n",
+            "def f(a: int, b: int) -> int:\n    return a and b\n",
         ),
     ] {
         let src = root.join(format!("src-{label}"));

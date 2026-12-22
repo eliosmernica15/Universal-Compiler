@@ -112,6 +112,7 @@ fn extract_module_ir_cached(
 
     let ir = match language {
         "python" => universal_project::extract_python_semantic_ir(sources)?,
+        "go" => universal_project::extract_go_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
     // Memory bound for the cache. Serializing the whole IR just to measure it cost more
@@ -816,6 +817,21 @@ fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> 
             operator: universal_core::UnaryOperator::Not,
             operand,
         } => Some(format!("!({})", rust_condition(operand, names)?)),
+        // With two provably boolean operands `and`/`or` equal Rust's `&&`/`||`.
+        ExpressionKind::Binary {
+            operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
+            left,
+            right,
+        } => Some(format!(
+            "({} {} {})",
+            rust_condition(left, names)?,
+            if matches!(operator, BinaryOperator::And) {
+                "&&"
+            } else {
+                "||"
+            },
+            rust_condition(right, names)?
+        )),
         ExpressionKind::Identifier { declaration_id }
             if names.contains_key(&boolean_marker(declaration_id)) =>
         {
@@ -900,7 +916,7 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             // return an operand. Without element types, refuse rather than emit
             // code that cannot compile for non-boolean operands.
             if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
-                return None;
+                return rust_condition(expression, names);
             }
             // Python raises on division by zero; Rust float division returns
             // infinity. A literal zero divisor is always unsafe.
@@ -1194,10 +1210,22 @@ fn python_block(
                 }
                 let discriminant = python_expression(discriminant, names)?;
                 let mut first = true;
+                // Empty cases group with the next non-empty one (`case 1: case 2: body`).
+                let mut pending: Vec<String> = Vec::new();
                 for (index, case) in cases.iter().enumerate() {
                     let is_default = case.test.is_none();
                     if is_default && index + 1 != cases.len() {
                         return None;
+                    }
+                    if let Some(test) = &case.test {
+                        pending.push(format!(
+                            "{} == {}",
+                            discriminant,
+                            python_expression(test, names)?
+                        ));
+                        if case.statements.is_empty() {
+                            continue;
+                        }
                     }
                     let last = case.statements.last().map(|statement| &statement.kind);
                     let ends_with_break = matches!(last, Some(StatementKind::Break));
@@ -1206,20 +1234,16 @@ fn python_block(
                         return None;
                     }
                     if is_default {
+                        // A default reached through grouped labels is still `else`.
                         lines.push(format!("{prefix}else:"));
-                    } else if first {
-                        lines.push(format!(
-                            "{prefix}if {} == {}:",
-                            discriminant,
-                            python_expression(case.test.as_ref()?, names)?
-                        ));
                     } else {
+                        let condition = std::mem::take(&mut pending).join(" or ");
                         lines.push(format!(
-                            "{prefix}elif {} == {}:",
-                            discriminant,
-                            python_expression(case.test.as_ref()?, names)?
+                            "{prefix}{} {condition}:",
+                            if first { "if" } else { "elif" }
                         ));
                     }
+                    pending.clear();
                     first = false;
                     let count = if ends_with_break {
                         case.statements.len() - 1
@@ -1559,10 +1583,21 @@ fn rust_block(
                 }
                 let discriminant = rust_expression(discriminant, names)?;
                 let mut first = true;
+                let mut pending: Vec<String> = Vec::new();
                 for (index, case) in cases.iter().enumerate() {
                     let is_default = case.test.is_none();
                     if is_default && index + 1 != cases.len() {
                         return None;
+                    }
+                    if let Some(test) = &case.test {
+                        pending.push(format!(
+                            "{} == {}",
+                            discriminant,
+                            rust_expression(test, names)?
+                        ));
+                        if case.statements.is_empty() {
+                            continue;
+                        }
                     }
                     let last = case.statements.last().map(|statement| &statement.kind);
                     let ends_with_break = matches!(last, Some(StatementKind::Break));
@@ -1574,19 +1609,14 @@ fn rust_block(
                     }
                     if is_default {
                         lines.push(format!("{prefix}else {{"));
-                    } else if first {
-                        lines.push(format!(
-                            "{prefix}if {} == {} {{",
-                            discriminant,
-                            rust_expression(case.test.as_ref()?, names)?
-                        ));
                     } else {
+                        let condition = std::mem::take(&mut pending).join(" || ");
                         lines.push(format!(
-                            "{prefix}else if {} == {} {{",
-                            discriminant,
-                            rust_expression(case.test.as_ref()?, names)?
+                            "{prefix}{}if {condition} {{",
+                            if first { "" } else { "else " }
                         ));
                     }
+                    pending.clear();
                     first = false;
                     let count = if ends_with_break {
                         case.statements.len() - 1
