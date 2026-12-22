@@ -152,7 +152,7 @@ export function pair_total(a: number, b: number): number {
 }
 
 export function holder_twice(s: number): number {
-  const h: Holder<Square> = new Holder(new Square(s));
+  const h: Holder<Square> = new Holder<Square>(new Square(s));
   return h.twice();
 }
 
@@ -170,4 +170,8 @@ export function sw(n: number): number {
       break;
   }
   return r;
+}
+
+export function fresh_area(s: number): number {
+  return new Square(s).area();
 }

@@ -525,3 +525,10 @@ output reuse, release artifacts/attestation, independent security review, review
   Regression: `frontend_properties.rs::switch_case_keeps_every_statement`; behavior: `sw` in `ts_behavior.rs` (Node = Python = Rust = Go).
 - Go backend: `switch` with grouped empty cases; fall-through refused.
 - Flaky-test hunt: one unexplained failure in a full run was not reproduced in 11 further full runs (3 under CPU load). Unresolved, not diagnosed.
+
+## Checkpoint: Go exceptions, `new C<T>()`, `new C().m()` (2026-12-22)
+
+- Go: `throw`/`try`/`catch`/`finally` via panic/recover (nested try verified against Node); control flow escaping a try closure refused.
+- TypeScript: explicit `new X<T>(...)` type arguments are validated (must resolve); `new C(...).m()` and parenthesized receivers typed.
+- Not done: call-result receivers (`f().m()`; needs function return-type table), JavaScript frontend (needs JSDoc typing design; plain JS has no types and the
+  frontend refuses untyped declarations), Go maps/optionals/async, Python/Rust exception targets.

@@ -410,3 +410,17 @@ fn switch_case_keeps_every_statement() {
     assert_eq!(text.matches("\"kind\":\"break\"").count(), 2, "{text}");
     assert_eq!(text.matches("\"kind\":\"assignment\"").count(), 3, "{text}");
 }
+
+#[test]
+fn explicit_new_type_arguments_must_resolve() {
+    let ok = "export class Box<T> { constructor(public v: T) {} }\n\
+              export function f(): number { const b: Box<number> = new Box<number>(1); return b.v; }\n";
+    let ir =
+        extract_typescript_semantic_ir(&[("m.ts".to_string(), ok.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    let bad = "export class Box<T> { constructor(public v: T) {} }\n\
+               export function f(): number { const b: Box<number> = new Box<Nope>(1); return b.v; }\n";
+    assert!(
+        extract_typescript_semantic_ir(&[("m.ts".to_string(), bad.as_bytes().to_vec())]).is_err()
+    );
+}

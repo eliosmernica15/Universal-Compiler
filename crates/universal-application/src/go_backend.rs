@@ -137,6 +137,29 @@ fn register_statement(statement: &Statement, ctx: &mut Ctx) {
             }
         }
         StatementKind::While { body, .. } => register_statement(body, ctx),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            register_statement(body, ctx);
+            if let Some(catch) = catch {
+                if let Some(binding) = &catch.binding {
+                    ctx.names.insert(binding.id.clone(), ident(&binding.name));
+                }
+                register_statement(&catch.body, ctx);
+            }
+            if let Some(finally) = finally {
+                register_statement(finally, ctx);
+            }
+        }
+        StatementKind::Switch { cases, .. } => {
+            for case in cases {
+                for statement in &case.statements {
+                    register_statement(statement, ctx);
+                }
+            }
+        }
         StatementKind::For {
             initializer, body, ..
         } => {
@@ -645,13 +668,137 @@ fn block(
             }
             out.push(format!("{pad}}}"));
         }
-        StatementKind::For { .. } | StatementKind::Throw { .. } | StatementKind::Try { .. } => {
+        StatementKind::Throw { value } => {
+            out.push(format!(
+                "{pad}panic(uniThrown{{value: any({})}})",
+                expression(value, ctx)?
+            ));
+        }
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            if catch.is_none() && finally.is_none() {
+                return unsupported("`try` without `catch` or `finally`");
+            }
+            if has_escaping_control_flow(body) {
+                return unsupported(
+                    "`return`/`break`/`continue` inside a `try` body would change meaning when the body runs in a closure",
+                );
+            }
+            out.push(format!("{pad}{{"));
+            let inner = format!("{pad}\t");
+            out.push(format!("{inner}uniValue, uniCaught := uniTry(func() {{"));
+            block(body, indent + 2, out, ctx)?;
+            out.push(format!("{inner}}})"));
+            out.push(format!("{inner}_ = uniValue"));
+            match (catch, finally) {
+                (Some(catch), None) => {
+                    out.push(format!("{inner}if uniCaught {{"));
+                    bind_catch(catch, indent + 2, out, ctx)?;
+                    block(&catch.body, indent + 2, out, ctx)?;
+                    out.push(format!("{inner}}}"));
+                }
+                (catch, Some(finally)) => {
+                    if has_escaping_control_flow(finally)
+                        || catch
+                            .as_ref()
+                            .is_some_and(|c| has_escaping_control_flow(&c.body))
+                    {
+                        return unsupported(
+                            "`return`/`break`/`continue` inside `catch`/`finally` of a `try ... finally`",
+                        );
+                    }
+                    out.push(format!("{inner}uniValue2, uniCaught2 := uniTry(func() {{"));
+                    out.push(format!("{inner}\tif uniCaught {{"));
+                    match catch {
+                        Some(catch) => {
+                            bind_catch(catch, indent + 3, out, ctx)?;
+                            block(&catch.body, indent + 3, out, ctx)?;
+                        }
+                        None => out.push(format!("{inner}\t\tpanic(uniThrown{{value: uniValue}})")),
+                    }
+                    out.push(format!("{inner}\t}}"));
+                    out.push(format!("{inner}}})"));
+                    block(finally, indent + 1, out, ctx)?;
+                    out.push(format!("{inner}if uniCaught2 {{"));
+                    out.push(format!("{inner}\tpanic(uniThrown{{value: uniValue2}})"));
+                    out.push(format!("{inner}}}"));
+                }
+                (None, None) => unreachable!("rejected above"),
+            }
+            out.push(format!("{pad}}}"));
+        }
+        StatementKind::For { .. } => {
             return unsupported(
                 "`for` with an update clause, `throw` and `try` have no verified Go mapping yet",
             )
         }
     }
     Ok(())
+}
+
+fn bind_catch(
+    catch: &universal_core::CatchClause,
+    indent: usize,
+    out: &mut Vec<String>,
+    ctx: &Ctx,
+) -> Result<(), PluginError> {
+    if let Some(binding) = &catch.binding {
+        let name = ctx.names.get(&binding.id).expect("registered");
+        let pad = "\t".repeat(indent);
+        out.push(format!("{pad}var {name} any = uniValue"));
+        out.push(format!("{pad}_ = {name}"));
+    }
+    Ok(())
+}
+
+/// True if a statement contains `return`/`break`/`continue` that would leave a closure.
+/// `break`/`continue` inside a nested loop or switch stay inside it and are fine.
+fn has_escaping_control_flow(statement: &Statement) -> bool {
+    fn walk(statement: &Statement, in_loop: bool, in_switch: bool) -> bool {
+        match &statement.kind {
+            StatementKind::Return { .. } => true,
+            StatementKind::Break => !(in_loop || in_switch),
+            StatementKind::Continue => !in_loop,
+            StatementKind::Block { statements } => {
+                statements.iter().any(|s| walk(s, in_loop, in_switch))
+            }
+            StatementKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk(then_branch, in_loop, in_switch)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|branch| walk(branch, in_loop, in_switch))
+            }
+            StatementKind::While { body, .. }
+            | StatementKind::ForEach { body, .. }
+            | StatementKind::For { body, .. } => walk(body, true, in_switch),
+            StatementKind::Switch { cases, .. } => cases
+                .iter()
+                .flat_map(|case| &case.statements)
+                .any(|s| walk(s, in_loop, true)),
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                walk(body, in_loop, in_switch)
+                    || catch
+                        .as_ref()
+                        .is_some_and(|c| walk(&c.body, in_loop, in_switch))
+                    || finally
+                        .as_ref()
+                        .is_some_and(|f| walk(f, in_loop, in_switch))
+            }
+            _ => false,
+        }
+    }
+    walk(statement, false, false)
 }
 
 fn constraint(parameter: &TypeParameter, ctx: &Ctx) -> Result<String, PluginError> {
@@ -1046,6 +1193,24 @@ func uniAdd[T int64 | float64 | string](a, b T) T {
 	default:
 		return any(x.(string) + any(b).(string)).(T)
 	}
+}
+
+// uniThrown carries a thrown value through panic so only source-level throws are catchable;
+// runtime failures such as integer overflow keep propagating.
+type uniThrown struct{ value any }
+
+func uniTry(f func()) (value any, caught bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if t, ok := r.(uniThrown); ok {
+				value, caught = t.value, true
+				return
+			}
+			panic(r)
+		}
+	}()
+	f()
+	return nil, false
 }
 
 func uniSub[T int64 | float64](a, b T) T {

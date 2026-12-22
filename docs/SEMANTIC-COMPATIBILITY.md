@@ -116,7 +116,8 @@ with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
 | Generics and bounds | Go type parameters; an interface bound becomes the constraint. |
 | Enums | `type E int64` with `iota` constants named `E_Variant`; variants with data refused. |
 | `switch` | `switch`/`case`; empty cases group into `case a, b:`. Each non-empty case must end in `break`/`return`/`continue` (fall-through is refused because Go has none). |
-| Refused | async, exceptions (`try`/`throw`), `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
+| Exceptions | `throw` -> `panic(uniThrown{...})`; `try/catch/finally` -> `uniTry` closures with `recover`, so function signatures are unchanged. Only source-level throws are catchable (runtime panics such as integer overflow still propagate). `return`/`break`/`continue` inside a closure-wrapped body are refused. Catch bindings are `any`. Verified against Node (`go_backend.rs`). Python/Rust targets still refuse exceptions. |
+| Refused | async, `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
 
 ## Method calls through member chains (TypeScript source)
 

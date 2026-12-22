@@ -584,6 +584,20 @@ impl<'a> FunctionLowering<'a> {
                 };
                 self.resolve_value(&name).map(|(_, ty)| ty)
             }
+            "new_expression" => {
+                let constructor = node.child_by_field_name("constructor")?;
+                if constructor.kind() != "identifier" {
+                    return None;
+                }
+                let name = text(self.file, constructor).trim();
+                let symbol =
+                    resolve_type_symbol(name, self.types, self.imports, self.global_types)?;
+                (!symbol.is_enum).then(|| TypeRef {
+                    span: source_span(&self.file.path, node),
+                    kind: TypeRefKind::Named(symbol.declaration_id),
+                })
+            }
+            "parenthesized_expression" => self.receiver_type(node.named_child(0)?),
             "member_expression" => {
                 let object = node.child_by_field_name("object")?;
                 let property = node.child_by_field_name("property")?;
@@ -968,6 +982,20 @@ impl<'a> FunctionLowering<'a> {
                             format!("unresolved constructor `{name}`"),
                         )
                     })?;
+                // Explicit type arguments must at least resolve; the declared type of the
+                // binding carries the instantiation in the IR.
+                if let Some(type_arguments) = node.child_by_field_name("type_arguments") {
+                    let mut type_cursor = type_arguments.walk();
+                    for argument in type_arguments.named_children(&mut type_cursor) {
+                        lower_type(
+                            self.file,
+                            argument,
+                            self.types,
+                            self.imports,
+                            self.global_types,
+                        )?;
+                    }
+                }
                 let arguments_node = node
                     .child_by_field_name("arguments")
                     .ok_or_else(|| location(self.file, node, "new expression has no arguments"))?;

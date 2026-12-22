@@ -255,3 +255,129 @@ fn go_switch_groups_empty_cases_and_refuses_fallthrough() {
     assert!(!out2.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+const THROW_SOURCE: &str = r#"export function safe_div(a: number, b: number): number {
+  let r: number = 0;
+  try {
+    if (b == 0) {
+      throw "div0";
+    }
+    r = a / b;
+  } catch (e) {
+    r = -1;
+  }
+  return r;
+}
+
+export function cleanup(n: number): number {
+  let log: number = 0;
+  try {
+    if (n > 5) {
+      throw "big";
+    }
+    log = log + 1;
+  } catch (e) {
+    log = log + 10;
+  } finally {
+    log = log + 100;
+  }
+  return log;
+}
+
+export function nested(n: number): number {
+  let r: number = 0;
+  try {
+    try {
+      if (n == 1) {
+        throw "inner";
+      }
+      r = r + 1;
+    } finally {
+      r = r + 100;
+    }
+  } catch (e) {
+    r = r + 1000;
+  }
+  return r;
+}
+"#;
+
+#[test]
+fn go_try_catch_finally_matches_node() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("m.ts"), THROW_SOURCE).unwrap();
+    let calls = [
+        ("safe_div", 6.0, Some(3.0)),
+        ("safe_div", 6.0, Some(0.0)),
+        ("cleanup", 1.0, None),
+        ("cleanup", 9.0, None),
+        ("nested", 0.0, None),
+        ("nested", 1.0, None),
+    ];
+    let render = |name: &str, a: f64, b: Option<f64>| match b {
+        Some(b) => format!("{name}({a:?}, {b:?})"),
+        None => format!("{name}({a:?})"),
+    };
+    let mut ts = THROW_SOURCE.to_string();
+    let mut go = String::new();
+    for (name, a, b) in calls {
+        ts.push_str(&format!("\nconsole.log({});", render(name, a, b)));
+        let go_args = match b {
+            Some(b) => format!("float64({a:?}), float64({b:?})"),
+            None => format!("float64({a:?})"),
+        };
+        go.push_str(&format!("\tfmt.Println({name}({go_args}))\n"));
+    }
+    std::fs::write(root.join("oracle.ts"), ts).unwrap();
+    let node = Command::new("node")
+        .args(["--experimental-transform-types", "--no-warnings"])
+        .arg(root.join("oracle.ts"))
+        .output()
+        .unwrap();
+    assert!(
+        node.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let binary = build_driver(&root, &out, &go);
+    let run = Command::new(binary).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&run.stdout)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_refuses_return_inside_try_body() {
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.ts"),
+        "export function f(n: number): number {\n  try {\n    return n;\n  } catch (e) {\n    return 0;\n  }\n}\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    assert!(!result.status.success());
+    assert!(!out.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
