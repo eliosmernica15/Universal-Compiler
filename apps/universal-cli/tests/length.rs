@@ -402,3 +402,99 @@ fn go_index_assignment_aliases_the_callers_slice_like_python() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn typescript_for_loops_and_compound_assignment_match_node() {
+    let root = tmp("for-ts");
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.ts"),
+        "export function loop(n: number): number {\n  let t: number = 0;\n  for (let i: number = 0; i < n; i++) {\n    t += i;\n  }\n  return t;\n}\nexport function down(n: number): number {\n  let t: number = 1;\n  for (let i: number = n; i > 0; i -= 2) {\n    t = t * 2;\n  }\n  return t;\n}\nexport function prod(n: number): number {\n  let t: number = 1;\n  let k: number = n;\n  while (k > 0) {\n    t *= k;\n    k--;\n  }\n  return t;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("oracle.ts"),
+        format!(
+            "import {{ loop, down, prod }} from {:?};\nconsole.log(loop(10));\nconsole.log(loop(0));\nconsole.log(down(7));\nconsole.log(down(0));\nconsole.log(prod(5));\n",
+            src.join("m.ts").display().to_string()
+        ),
+    )
+    .unwrap();
+    let expected = lines(
+        Command::new("node")
+            .args(["--experimental-transform-types", "--no-warnings"])
+            .arg(root.join("oracle.ts"))
+            .output()
+            .unwrap(),
+        "node",
+    );
+    let py = root.join("py");
+    convert(&src, "python", &py);
+    assert_eq!(
+        expected,
+        python_run(&py, "from m import *\nprint(loop(10.0))\nprint(loop(0.0))\nprint(down(7.0))\nprint(down(0.0))\nprint(prod(5.0))\n")
+    );
+    let rs = root.join("rs");
+    convert(&src, "rust", &rs);
+    assert_eq!(
+        expected,
+        rust_run(&root, &rs, "m", "println!(\"{}\", r#loop(10.0));\nprintln!(\"{}\", r#loop(0.0));\nprintln!(\"{}\", down(7.0));\nprintln!(\"{}\", down(0.0));\nprintln!(\"{}\", prod(5.0));\n")
+    );
+    if Command::new("go").arg("version").output().is_ok() {
+        let go = root.join("go");
+        convert(&src, "go", &go);
+        assert_eq!(
+            expected,
+            go_run(&root, &go, "\tfmt.Println(loop(10))\n\tfmt.Println(loop(0))\n\tfmt.Println(down(7))\n\tfmt.Println(down(0))\n\tfmt.Println(prod(5))\n")
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn identifiers_that_are_reserved_in_a_target_still_convert() {
+    let root = tmp("keywords");
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    // Valid TypeScript names that are keywords in Python (`pass`, `lambda`) or Rust (`match`, `type`).
+    std::fs::write(
+        src.join("m.ts"),
+        "export function pass(lambda: number): number {\n  let match: number = lambda + 1;\n  return match;\n}\nexport function type(fn: number): number {\n  return pass(fn) * 2;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("oracle.ts"),
+        format!(
+            "import {{ pass, type }} from {:?};\nconsole.log(pass(4));\nconsole.log(type(4));\n",
+            src.join("m.ts").display().to_string()
+        ),
+    )
+    .unwrap();
+    let expected = lines(
+        Command::new("node")
+            .args(["--experimental-transform-types", "--no-warnings"])
+            .arg(root.join("oracle.ts"))
+            .output()
+            .unwrap(),
+        "node",
+    );
+    let py = root.join("py");
+    convert(&src, "python", &py);
+    assert_eq!(
+        expected,
+        python_run(&py, "import m\nprint(m.pass_(4.0))\nprint(m.type(4.0))\n")
+    );
+    let rs = root.join("rs");
+    convert(&src, "rust", &rs);
+    assert_eq!(
+        expected,
+        rust_run(
+            &root,
+            &rs,
+            "m",
+            "println!(\"{}\", pass(4.0));\nprintln!(\"{}\", r#type(4.0));\n"
+        )
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

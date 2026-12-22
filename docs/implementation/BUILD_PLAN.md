@@ -648,3 +648,9 @@ assignment refused. NOT DONE: verified Go index assignment, string indexing, neg
 
 CORRECTION: the previous checkpoint's doc said the Go backend emitted index assignment; it actually refused it. It now
 emits it and aliasing with the caller's slice is verified against Python (`length.rs`). Rust still refuses (owned `Vec`).
+
+## Checkpoint: loops, compound assignment, reserved words (2026-12-22)
+
+IMPLEMENTED/TESTED: TS C-style `for`, `++/--/+=/-=/*=`, IR identifier-renaming pass for Python/Rust reserved words
+(found by a probe program: a function named `loop` generated invalid Rust). NOT DONE: Go ternary (`?:`) mapping, `%`
+operator (no IR operator yet), `continue` in three-clause loops, reserved-word handling for DTO paths and Go beyond its table.

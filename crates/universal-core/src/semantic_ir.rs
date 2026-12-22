@@ -2577,6 +2577,263 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
     })
 }
 
+/// Renames every user-chosen identifier (declarations, parameters, locals, fields, enum
+/// variants, class members and `.member` accesses) through `rename`, consistently, so a
+/// backend can avoid its target language's reserved words. Ids and spans are untouched.
+pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) {
+    fn function(function: &mut FunctionDeclaration, rename: &dyn Fn(&str) -> String) {
+        for type_parameter in &mut function.type_parameters {
+            type_parameter.name = rename(&type_parameter.name);
+        }
+        for parameter in &mut function.parameters {
+            parameter.name = rename(&parameter.name);
+        }
+        if let Some(body) = &mut function.body {
+            stmt(body, rename);
+        }
+    }
+    fn fields(fields: &mut [Field], rename: &dyn Fn(&str) -> String) {
+        for field in fields {
+            field.name = rename(&field.name);
+        }
+    }
+    fn members(members: &mut [ClassMember], rename: &dyn Fn(&str) -> String) {
+        for member in members {
+            member.name = rename(&member.name);
+            match &mut member.kind {
+                ClassMemberKind::Field { .. } => {}
+                ClassMemberKind::Method(f) | ClassMemberKind::Constructor(f) => function(f, rename),
+            }
+        }
+    }
+    fn binding(binding: &mut LocalBinding, rename: &dyn Fn(&str) -> String) {
+        binding.name = rename(&binding.name);
+    }
+    fn expr(expression: &mut Expression, rename: &dyn Fn(&str) -> String) {
+        match &mut expression.kind {
+            ExpressionKind::Literal { .. } | ExpressionKind::Identifier { .. } => {}
+            ExpressionKind::Call { callee, arguments }
+            | ExpressionKind::New { callee, arguments } => {
+                expr(callee, rename);
+                for argument in arguments {
+                    expr(argument, rename);
+                }
+            }
+            ExpressionKind::Binary { left, right, .. } => {
+                expr(left, rename);
+                expr(right, rename);
+            }
+            ExpressionKind::Member { target, member } => {
+                expr(target, rename);
+                *member = rename(member);
+            }
+            ExpressionKind::Unary { operand, .. } => expr(operand, rename),
+            ExpressionKind::Index { target, index } => {
+                expr(target, rename);
+                expr(index, rename);
+            }
+            ExpressionKind::Await { value } | ExpressionKind::Length { value, .. } => {
+                expr(value, rename)
+            }
+            ExpressionKind::Array { elements } => {
+                for element in elements {
+                    expr(element, rename);
+                }
+            }
+            ExpressionKind::Object { entries } => {
+                for entry in entries {
+                    entry.key = rename(&entry.key);
+                    expr(&mut entry.value, rename);
+                }
+            }
+            ExpressionKind::Conditional {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                expr(condition, rename);
+                expr(then_value, rename);
+                expr(else_value, rename);
+            }
+            ExpressionKind::Lambda { parameters, body } => {
+                for parameter in parameters {
+                    parameter.name = rename(&parameter.name);
+                }
+                expr(body, rename);
+            }
+        }
+    }
+    fn stmt(statement: &mut Statement, rename: &dyn Fn(&str) -> String) {
+        match &mut statement.kind {
+            StatementKind::Block { statements } => {
+                for statement in statements {
+                    stmt(statement, rename);
+                }
+            }
+            StatementKind::Let {
+                binding: b,
+                initializer,
+            } => {
+                binding(b, rename);
+                if let Some(initializer) = initializer {
+                    expr(initializer, rename);
+                }
+            }
+            StatementKind::Expression { expression: e } => expr(e, rename),
+            StatementKind::Return { value } => {
+                if let Some(value) = value {
+                    expr(value, rename);
+                }
+            }
+            StatementKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                expr(condition, rename);
+                stmt(then_branch, rename);
+                if let Some(branch) = else_branch {
+                    stmt(branch, rename);
+                }
+            }
+            StatementKind::While { condition, body } => {
+                expr(condition, rename);
+                stmt(body, rename);
+            }
+            StatementKind::Assignment { target, value } => {
+                expr(target, rename);
+                expr(value, rename);
+            }
+            StatementKind::For {
+                initializer,
+                condition,
+                update,
+                body,
+            } => {
+                if let Some(initializer) = initializer {
+                    stmt(initializer, rename);
+                }
+                if let Some(condition) = condition {
+                    expr(condition, rename);
+                }
+                if let Some(update) = update {
+                    expr(update, rename);
+                }
+                stmt(body, rename);
+            }
+            StatementKind::ForEach {
+                binding: b,
+                iterable,
+                body,
+            } => {
+                binding(b, rename);
+                expr(iterable, rename);
+                stmt(body, rename);
+            }
+            StatementKind::Break | StatementKind::Continue => {}
+            StatementKind::Throw { value } => expr(value, rename),
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                stmt(body, rename);
+                if let Some(catch) = catch {
+                    if let Some(b) = &mut catch.binding {
+                        binding(b, rename);
+                    }
+                    stmt(&mut catch.body, rename);
+                }
+                if let Some(finally) = finally {
+                    stmt(finally, rename);
+                }
+            }
+            StatementKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                expr(discriminant, rename);
+                for case in cases {
+                    if let Some(test) = &mut case.test {
+                        expr(test, rename);
+                    }
+                    for statement in &mut case.statements {
+                        stmt(statement, rename);
+                    }
+                }
+            }
+        }
+    }
+    for module in &mut ir.modules {
+        for declaration in &mut module.declarations {
+            declaration.name = rename(&declaration.name);
+            match &mut declaration.kind {
+                DeclarationKind::Function(f) => function(f, rename),
+                DeclarationKind::Variable(v) => {
+                    if let Some(initializer) = &mut v.initializer {
+                        expr(initializer, rename);
+                    }
+                }
+                DeclarationKind::Type(t) => match &mut t.definition {
+                    TypeDefinition::Alias { .. } => {}
+                    TypeDefinition::Struct { fields: f } => fields(f, rename),
+                    TypeDefinition::Enum { variants } => {
+                        for variant in variants {
+                            variant.name = rename(&variant.name);
+                            fields(&mut variant.fields, rename);
+                        }
+                    }
+                },
+                DeclarationKind::Class(c) => {
+                    for type_parameter in &mut c.type_parameters {
+                        type_parameter.name = rename(&type_parameter.name);
+                    }
+                    members(&mut c.members, rename);
+                }
+                DeclarationKind::Interface(i) => members(&mut i.members, rename),
+            }
+        }
+    }
+}
+
+/// True if a `continue` targets this loop (not one nested inside a deeper loop).
+pub fn statement_contains_loop_continue(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::Continue => true,
+        StatementKind::Block { statements } => {
+            statements.iter().any(statement_contains_loop_continue)
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            statement_contains_loop_continue(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| statement_contains_loop_continue(branch))
+        }
+        StatementKind::Switch { cases, .. } => cases
+            .iter()
+            .flat_map(|case| &case.statements)
+            .any(statement_contains_loop_continue),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            statement_contains_loop_continue(body)
+                || catch
+                    .as_ref()
+                    .is_some_and(|catch| statement_contains_loop_continue(&catch.body))
+                || finally
+                    .as_ref()
+                    .is_some_and(|finally| statement_contains_loop_continue(finally))
+        }
+        _ => false,
+    }
+}
+
 /// True if the statement tree contains a `return <value>`. Frontends use it to refuse a
 /// function that has no return annotation yet returns a value (it would be typed as unit).
 pub fn statement_returns_value(statement: &Statement) -> bool {

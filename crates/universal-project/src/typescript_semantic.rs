@@ -1175,6 +1175,173 @@ impl<'a> FunctionLowering<'a> {
         Ok(Expression { id, span, kind })
     }
 
+    /// `x++`, `x--`, `x += e`, `x -= e`, `x *= e` as a plain assignment.
+    fn lower_update(&mut self, node: tree_sitter::Node<'_>) -> Result<StatementKind, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let (target_node, operator, value_node) = if node.kind() == "update_expression" {
+            let argument = node
+                .child_by_field_name("argument")
+                .ok_or_else(|| location(self.file, node, "update has no operand"))?;
+            let operator = node
+                .child_by_field_name("operator")
+                .map(|operator| text(self.file, operator).trim().to_string())
+                .unwrap_or_default();
+            (argument, operator, None)
+        } else {
+            let left = node
+                .child_by_field_name("left")
+                .ok_or_else(|| location(self.file, node, "assignment has no target"))?;
+            let operator = node
+                .child_by_field_name("operator")
+                .map(|operator| text(self.file, operator).trim().to_string())
+                .unwrap_or_default();
+            (left, operator, node.child_by_field_name("right"))
+        };
+        let operator = match operator.as_str() {
+            "++" | "+=" => BinaryOperator::Add,
+            "--" | "-=" => BinaryOperator::Subtract,
+            "*=" => BinaryOperator::Multiply,
+            other => {
+                return Err(location(
+                    self.file,
+                    node,
+                    format!("unsupported update operator `{other}`"),
+                ))
+            }
+        };
+        let target = self.lower_expression(target_node)?;
+        let current = reid(self.lower_expression(target_node)?, "::read")
+            .ok_or_else(|| location(self.file, target_node, "unsupported assignment target"))?;
+        let operand = match value_node {
+            Some(value) => self.lower_expression(value)?,
+            None => Expression {
+                id: format!("{span:?}::one"),
+                span: span.clone(),
+                kind: ExpressionKind::Literal {
+                    value: LiteralValue::Float("1".to_string()),
+                },
+            },
+        };
+        Ok(StatementKind::Assignment {
+            target,
+            value: Expression {
+                id: format!("{span:?}::update"),
+                span,
+                kind: ExpressionKind::Binary {
+                    operator,
+                    left: Box::new(current),
+                    right: Box::new(operand),
+                },
+            },
+        })
+    }
+
+    fn lower_for_statement(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        id: &str,
+    ) -> Result<StatementKind, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let mut statements = Vec::new();
+        if let Some(initializer) = node.child_by_field_name("initializer") {
+            if initializer.kind() != "empty_statement" {
+                statements.push(self.lower_statement(initializer)?);
+            }
+        }
+        let condition = match node.child_by_field_name("condition") {
+            Some(condition) if condition.kind() != "empty_statement" => {
+                let expression = if condition.kind() == "expression_statement" {
+                    condition.named_child(0)
+                } else {
+                    Some(condition)
+                };
+                let expression = expression
+                    .ok_or_else(|| location(self.file, condition, "empty for condition"))?;
+                self.lower_expression(expression)?
+            }
+            _ => Expression {
+                id: format!("{span:?}::true"),
+                span: span.clone(),
+                kind: ExpressionKind::Literal {
+                    value: LiteralValue::Boolean(true),
+                },
+            },
+        };
+        let body_node = node
+            .child_by_field_name("body")
+            .ok_or_else(|| location(self.file, node, "for has no body"))?;
+        let mut body = self.lower_statement(body_node)?;
+        if let Some(increment) = node.child_by_field_name("increment") {
+            if universal_core::statement_contains_loop_continue(&body) {
+                return Err(location(
+                    self.file,
+                    node,
+                    "`continue` in a three-clause `for` would skip the update clause in the targets",
+                ));
+            }
+            let update = self.lower_update_or_assignment(increment, id)?;
+            let mut inner = match body.kind {
+                StatementKind::Block { statements } => statements,
+                other => vec![Statement {
+                    id: format!("{id}::body"),
+                    span: body.span.clone(),
+                    kind: other,
+                }],
+            };
+            inner.push(update);
+            body = Statement {
+                id: format!("{id}::body-with-update"),
+                span: body.span.clone(),
+                kind: StatementKind::Block { statements: inner },
+            };
+        }
+        statements.push(Statement {
+            id: format!("{id}::while"),
+            span: span.clone(),
+            kind: StatementKind::While {
+                condition,
+                body: Box::new(body),
+            },
+        });
+        Ok(StatementKind::Block { statements })
+    }
+
+    fn lower_update_or_assignment(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        id: &str,
+    ) -> Result<Statement, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let kind = if node.kind() == "assignment_expression" {
+            let target = node
+                .child_by_field_name("left")
+                .ok_or_else(|| location(self.file, node, "assignment has no target"))?;
+            let value = node
+                .child_by_field_name("right")
+                .ok_or_else(|| location(self.file, node, "assignment has no value"))?;
+            StatementKind::Assignment {
+                target: self.lower_expression(target)?,
+                value: self.lower_expression(value)?,
+            }
+        } else if matches!(
+            node.kind(),
+            "update_expression" | "augmented_assignment_expression"
+        ) {
+            self.lower_update(node)?
+        } else {
+            return Err(location(
+                self.file,
+                node,
+                "the `for` update clause must be `i++`, `i--`, `i += n` or an assignment",
+            ));
+        };
+        Ok(Statement {
+            id: format!("{id}::update"),
+            span,
+            kind,
+        })
+    }
+
     fn lower_statement(&mut self, node: tree_sitter::Node<'_>) -> Result<Statement, ProjectError> {
         let span = source_span(&self.file.path, node);
         let id = format!("{span:?}::stmt");
@@ -1415,6 +1582,11 @@ impl<'a> FunctionLowering<'a> {
                     StatementKind::Expression {
                         expression: self.lower_expression(child)?,
                     }
+                } else if matches!(
+                    child.kind(),
+                    "update_expression" | "augmented_assignment_expression"
+                ) {
+                    self.lower_update(child)?
                 } else {
                     return Err(location(
                         self.file,
@@ -1422,6 +1594,14 @@ impl<'a> FunctionLowering<'a> {
                         "only call or assignment expression statements are supported",
                     ));
                 }
+            }
+            "for_statement" => {
+                // `for (init; cond; update) body` becomes `{ init; while (cond) { body; update } }`.
+                // A `continue` in the body would skip the update in the targets, so it is refused.
+                self.scopes.push(BTreeMap::new());
+                let result = self.lower_for_statement(node, &id);
+                self.scopes.pop();
+                result?
             }
             "throw_statement" => {
                 let value = node
@@ -2736,6 +2916,48 @@ fn lower_enum_variants(
     Ok(variants)
 }
 
+/// Re-labels every node id with `suffix` so a second lowering of the same source node
+/// (a compound assignment reads its target) keeps IR ids unique. Only the plain
+/// place/value shapes a target can take are supported.
+fn reid(mut expression: Expression, suffix: &str) -> Option<Expression> {
+    expression.id.push_str(suffix);
+    match &mut expression.kind {
+        ExpressionKind::Identifier { .. } | ExpressionKind::Literal { .. } => {}
+        ExpressionKind::Member { target, .. } => {
+            let inner = std::mem::replace(&mut **target, placeholder());
+            **target = reid(inner, suffix)?;
+        }
+        ExpressionKind::Index { target, index } => {
+            let inner = std::mem::replace(&mut **target, placeholder());
+            **target = reid(inner, suffix)?;
+            let inner = std::mem::replace(&mut **index, placeholder());
+            **index = reid(inner, suffix)?;
+        }
+        ExpressionKind::Binary { left, right, .. } => {
+            let inner = std::mem::replace(&mut **left, placeholder());
+            **left = reid(inner, suffix)?;
+            let inner = std::mem::replace(&mut **right, placeholder());
+            **right = reid(inner, suffix)?;
+        }
+        _ => return None,
+    }
+    Some(expression)
+}
+
+fn placeholder() -> Expression {
+    Expression {
+        id: String::new(),
+        span: SourceSpan {
+            source_id: String::new(),
+            start_byte: 0,
+            end_byte: 0,
+        },
+        kind: ExpressionKind::Literal {
+            value: LiteralValue::Unit,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2870,7 +3092,7 @@ export function greet(user: User, times: number): string {
 
         let error = extract_typescript_semantic_ir(&sources(&[(
             "loop.ts",
-            "export function f(value: string): string {\n  for (;;) {}\n  return value;\n}\n",
+            "export function f(value: string): string {\n  do {} while (false);\n  return value;\n}\n",
         )]))
         .unwrap_err()
         .to_string();

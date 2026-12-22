@@ -2967,7 +2967,45 @@ fn emit_python_declaration(
     Ok(())
 }
 
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+const RUST_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "union", "unsafe", "unsized",
+    "use", "virtual", "where", "while", "yield",
+];
+
+/// Source identifiers that are reserved words in the target get a spelling the target
+/// accepts (TypeScript allows `loop`, `from`, `type`, ... as names; Rust and Python do not).
+fn python_safe_name(name: &str) -> String {
+    if PYTHON_KEYWORDS.contains(&name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
+fn rust_safe_name(name: &str) -> String {
+    if matches!(name, "self" | "Self" | "super" | "crate" | "_") {
+        format!("{name}_")
+    } else if RUST_KEYWORDS.contains(&name) {
+        format!("r#{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let mut renamed = ir.clone();
+    universal_core::rename_identifiers(&mut renamed, &python_safe_name);
+    let ir = &renamed;
     let names = declaration_names(ir);
     let symbols = module_symbols(ir);
     let mut paths = BTreeMap::new();
@@ -3207,6 +3245,9 @@ fn emit_rust_declaration(
 }
 
 fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let mut renamed = ir.clone();
+    universal_core::rename_identifiers(&mut renamed, &rust_safe_name);
+    let ir = &renamed;
     let names = declaration_names(ir);
     let symbols = module_symbols(ir);
     let mut module_names = BTreeMap::new();
@@ -4345,7 +4386,7 @@ export function sum(values: number[]): number {
         fs::create_dir(&source).unwrap();
         fs::write(
             source.join("models.ts"),
-            "export function loop(value: string): string {\n  for (;;) {}\n  return value;\n}\n",
+            "export function loop(value: string): string {\n  do {} while (false);\n  return value;\n}\n",
         )
         .unwrap();
         let output = root.join("generated");

@@ -190,6 +190,16 @@ or out-of-range index panics in Rust/Go (Python raises `IndexError`; Python nega
 Rust and fails to compile in Go (byte vs string). Assignment through an index is refused in Rust (`Vec` parameters are
 owned, so the caller would not see the mutation). The Go backend emits it; slices alias like Python lists, verified against Python in `length.rs`.
 
+## Loops, compound assignment, reserved words
+
+TypeScript `for (init; cond; update)` lowers to `{ init; while (cond) { body; update } }`; `x++`, `x--`, `x += e`, `x -= e`,
+`x *= e` lower to plain assignments (as statements and as the `for` update clause). A `continue` inside a three-clause
+`for` is refused (the targets would skip the update). TypeScript numbers are floats, so the implicit `1` of `++` is a
+float literal. Identifiers that are reserved in a target are renamed consistently by an IR pass before generation
+(`universal_core::rename_identifiers`): Python appends `_` (`pass` -> `pass_`), Rust uses raw identifiers (`loop` ->
+`r#loop`; `self`/`Self`/`super`/`crate`/`_` get `_`). The Go backend already had its own reserved-word table.
+Found when a TypeScript function named `loop` produced uncompilable Rust. Verified against Node in `length.rs`.
+
 ## Frontend fixes in this round
 
 - Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).

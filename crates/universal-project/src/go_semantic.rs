@@ -1454,7 +1454,7 @@ impl<'a> Lowering<'a> {
         };
         let mut loop_body = self.block(body)?;
         if let Some(update) = clause.child_by_field_name("update") {
-            if contains_loop_continue(&loop_body) {
+            if universal_core::statement_contains_loop_continue(&loop_body) {
                 return refuse(
                     file,
                     node,
@@ -1571,29 +1571,6 @@ impl<'a> Lowering<'a> {
                 cases,
             },
         )])
-    }
-}
-
-/// True if a `continue` targets this loop (not one nested inside a deeper loop).
-fn contains_loop_continue(statement: &Statement) -> bool {
-    match &statement.kind {
-        StatementKind::Continue => true,
-        StatementKind::Block { statements } => statements.iter().any(contains_loop_continue),
-        StatementKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            contains_loop_continue(then_branch)
-                || else_branch
-                    .as_ref()
-                    .is_some_and(|branch| contains_loop_continue(branch))
-        }
-        StatementKind::Switch { cases, .. } => cases
-            .iter()
-            .flat_map(|case| &case.statements)
-            .any(contains_loop_continue),
-        _ => false,
     }
 }
 
