@@ -718,6 +718,9 @@ impl<'a> FunctionLowering<'a> {
             "true" | "false" => ExpressionKind::Literal {
                 value: LiteralValue::Boolean(node.kind() == "true"),
             },
+            "null" => ExpressionKind::Literal {
+                value: LiteralValue::Unit,
+            },
             "identifier" => {
                 let name = text(self.file, node).trim();
                 let (declaration_id, _) = self.resolve_value(name).ok_or_else(|| {

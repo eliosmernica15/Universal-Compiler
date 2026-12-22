@@ -1,0 +1,133 @@
+//! `T | null` parameters: Node is the oracle; Python and Rust must agree. The Rust output
+//! unwraps an optional that is read after a null guard. Go has no optional mapping yet and
+//! must refuse without publishing.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SOURCE: &str = "export function pick(a: number, b: number | null): number {\n  if (b === null) {\n    return a;\n  }\n  return a + b;\n}\n\nexport function has(b: number | null): boolean {\n  return b !== null;\n}\n";
+
+fn spec(target: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ts_behavior/specs")
+        .join(format!("{target}.toml"))
+}
+
+fn convert(src: &Path, target: &str, out: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(src)
+        .arg("--spec")
+        .arg(spec(target))
+        .arg("--output")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+
+fn text(output: std::process::Output, who: &str) -> Vec<String> {
+    assert!(
+        output.status.success(),
+        "{who}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim_end_matches(".0").to_lowercase())
+        .collect()
+}
+
+#[test]
+fn nullable_parameters_match_node_in_python_and_rust() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(".universal-null-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("m.ts"), SOURCE).unwrap();
+
+    // Node oracle.
+    std::fs::write(
+        root.join("oracle.ts"),
+        format!(
+            "import {{ pick, has }} from {:?};\nconsole.log(pick(1, 2));\nconsole.log(pick(1, null));\nconsole.log(has(null));\nconsole.log(has(0));\n",
+            src.join("m.ts").display().to_string()
+        ),
+    )
+    .unwrap();
+    let node = Command::new("node")
+        .args(["--experimental-transform-types", "--no-warnings"])
+        .arg(root.join("oracle.ts"))
+        .output()
+        .unwrap();
+    let expected = text(node, "node");
+
+    // Python.
+    let py = root.join("py");
+    let r = convert(&src, "python", &py);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    std::fs::write(
+        py.join("backend/driver.py"),
+        "from m import *\nprint(pick(1.0, 2.0))\nprint(pick(1.0, None))\nprint(has(None))\nprint(has(0.0))\n",
+    )
+    .unwrap();
+    let out = Command::new("python3")
+        .arg("-B")
+        .arg("driver.py")
+        .current_dir(py.join("backend"))
+        .output()
+        .unwrap();
+    assert_eq!(expected, text(out, "python"));
+
+    // Rust.
+    let rs = root.join("rs");
+    let r = convert(&src, "rust", &rs);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let lib = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--crate-name=backend",
+            "-A",
+            "warnings",
+        ])
+        .arg("--out-dir")
+        .arg(&root)
+        .arg(rs.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        lib.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lib.stderr)
+    );
+    std::fs::write(
+        root.join("driver.rs"),
+        "use backend::m::*;\nfn main() {\n println!(\"{}\", pick(1.0, Some(2.0)));\n println!(\"{}\", pick(1.0, None));\n println!(\"{}\", has(None));\n println!(\"{}\", has(Some(0.0)));\n}\n",
+    )
+    .unwrap();
+    let c = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(root.join("driver_bin"))
+        .arg("--extern")
+        .arg(format!(
+            "backend={}",
+            root.join("libbackend.rlib").display()
+        ))
+        .arg(root.join("driver.rs"))
+        .output()
+        .unwrap();
+    assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+    let out = Command::new(root.join("driver_bin")).output().unwrap();
+    assert_eq!(expected, text(out, "rust"));
+
+    // Go cannot represent the optional yet: refuse, publish nothing.
+    let go = root.join("go");
+    let r = convert(&src, "go", &go);
+    assert!(!r.status.success());
+    assert!(!go.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

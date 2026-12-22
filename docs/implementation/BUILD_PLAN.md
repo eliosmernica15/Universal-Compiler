@@ -584,3 +584,10 @@ multiple packages, imports, integer division/modulo, wrapping overflow semantics
 teardown-retry change: 0 failures. The original failure rate was ~1 in 15-25 full-suite runs,
 so this is encouraging but not proof (isolated runs, not under full-suite load); root cause
 remains unproven.
+
+## Checkpoint: nullable values (2026-12-22)
+
+IMPLEMENTED/TESTED: TS `null` literal, `T | null` params, `x is None` in Python, Option handling in
+Rust (unwrap on guarded reads; see SEMANTIC-COMPATIBILITY). Before this, Rust emitted
+uncompilable code for an optional used in arithmetic. NOT DONE: flow-sensitive narrowing proof,
+optional assignment in Rust, Go optionals, `undefined` distinct from `null`.

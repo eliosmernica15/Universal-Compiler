@@ -249,6 +249,15 @@ fn is_boolean_type(ty: &TypeRef) -> bool {
     matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Boolean))
 }
 
+fn is_unit_literal(expression: &Expression) -> bool {
+    matches!(
+        expression.kind,
+        ExpressionKind::Literal {
+            value: LiteralValue::Unit
+        }
+    )
+}
+
 fn record_boolean(names: &mut BTreeMap<String, String>, id: &str) {
     names.insert(boolean_marker(id), String::new());
 }
@@ -259,6 +268,9 @@ fn record_boolean(names: &mut BTreeMap<String, String>, id: &str) {
 fn record_value_kind(names: &mut BTreeMap<String, String>, id: &str, ty: &TypeRef) {
     if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String)) {
         names.insert(format!("@str:{id}"), String::new());
+    }
+    if matches!(ty.kind, TypeRefKind::Optional(_)) {
+        names.insert(format!("@opt:{id}"), String::new());
     }
     if !is_rust_copy_field(ty, names) {
         names.insert(format!("@nc:{id}"), String::new());
@@ -642,6 +654,22 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 .join(", ")
         ),
         ExpressionKind::Binary {
+            operator: operator @ (BinaryOperator::Equal | BinaryOperator::NotEqual),
+            left,
+            right,
+        } if is_unit_literal(left) != is_unit_literal(right) => {
+            let operand = if is_unit_literal(right) { left } else { right };
+            format!(
+                "({} {} None)",
+                python_expression(operand, names)?,
+                if matches!(operator, BinaryOperator::Equal) {
+                    "is"
+                } else {
+                    "is not"
+                }
+            )
+        }
+        ExpressionKind::Binary {
             operator,
             left,
             right,
@@ -897,6 +925,14 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 format!("String::from({})", serde_json::to_string(value).ok()?)
             }
         },
+        // Reading an optional outside a null comparison assumes the source narrowed it
+        // (`if (x === null) return ...;`); a `None` here panics instead of silently
+        // computing with `null`. Comparisons render the bare `Option` below.
+        ExpressionKind::Identifier { declaration_id }
+            if names.contains_key(&format!("@opt:{declaration_id}")) =>
+        {
+            format!("{}.clone().unwrap()", names.get(declaration_id)?)
+        }
         ExpressionKind::Identifier { declaration_id } => names.get(declaration_id)?.clone(),
         ExpressionKind::Call { callee, arguments } => format!(
             "{}({})",
@@ -940,7 +976,14 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 && unit_on_right != unit_on_left
             {
                 let operand = if unit_on_right { left } else { right };
-                let rendered = rust_expression(operand, names)?;
+                let rendered = match &operand.kind {
+                    ExpressionKind::Identifier { declaration_id }
+                        if names.contains_key(&format!("@opt:{declaration_id}")) =>
+                    {
+                        names.get(declaration_id)?.clone()
+                    }
+                    _ => rust_expression(operand, names)?,
+                };
                 return Some(if matches!(operator, BinaryOperator::Equal) {
                     format!("({rendered}).is_none()")
                 } else {
@@ -1438,11 +1481,18 @@ fn rust_block(
                 push_lines(body, indent + 1, lines, names, assigned, return_ty)?;
                 lines.push(format!("{prefix}}}"));
             }
-            StatementKind::Assignment { target, value } => lines.push(format!(
-                "{prefix}{} = {};",
-                rust_expression(target, names)?,
-                rust_value_expression(value, names)?
-            )),
+            StatementKind::Assignment { target, value } => {
+                if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+                    if names.contains_key(&format!("@opt:{declaration_id}")) {
+                        return None; // would need `Some(..)`/`None` wrapping of the value
+                    }
+                }
+                lines.push(format!(
+                    "{prefix}{} = {};",
+                    rust_expression(target, names)?,
+                    rust_value_expression(value, names)?
+                ))
+            }
             StatementKind::For {
                 initializer,
                 condition,

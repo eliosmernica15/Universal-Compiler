@@ -165,6 +165,16 @@ real Go toolchain in `apps/universal-cli/tests/go_frontend.rs`. The Python, Rust
 backends now also accept `and`/`or` when both operands are provably boolean, and grouped
 empty `switch` cases (Python and Rust).
 
+## Nullable values (TypeScript `T | null`)
+
+`null` lowers to the IR unit literal and `T | null` to an optional type. Python emits
+`x is None` / `x is not None`; Rust uses `Option<T>` with `.is_none()`/`.is_some()`. A read of an
+optional outside a null comparison is emitted as `.clone().unwrap()` (the source is assumed to
+have narrowed it with a guard such as `if (x === null) return ...;`), so a `None` there panics
+rather than computing with `null`. Assigning to an optional variable and returning a non-literal
+optional are refused in Rust. The Go target refuses optionals. Verified against Node in
+`apps/universal-cli/tests/ts_nullable.rs`.
+
 ## Frontend fixes in this round
 
 - Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).
