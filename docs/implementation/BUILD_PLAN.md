@@ -632,3 +632,9 @@ unsafe fails the build. Dependencies' unsafe (e.g. Tree-sitter C code) is out of
 FOUND AND FIXED: quadratic method collection in the Go frontend (2.5x faster at 100 modules). TESTED: scaling-ratio gate
 for all three frontends. NOT DONE: absolute-time baselines/regression gating in CI (CI does not run), backend/transaction/
 plugin benchmarks.
+
+## Checkpoint: array length (2026-12-22)
+
+IMPLEMENTED/TESTED: IR `Length` node, three frontends, three backends, strict (de)serialization, behavior tests against
+Node/Python/Go. Found while probing: `len` was unsupported everywhere. NOT DONE: indexing in Rust/Go, string length,
+Go `int` vs `int64` are conflated by the Go frontend (it accepts some programs real Go would reject).

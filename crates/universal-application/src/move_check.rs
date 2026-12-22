@@ -210,7 +210,9 @@ impl Checker<'_> {
                 self.expression(target)?;
                 self.expression(index)?;
             }
-            ExpressionKind::Await { value } => self.expression(value)?,
+            ExpressionKind::Await { value } | ExpressionKind::Length { value, .. } => {
+                self.expression(value)?
+            }
             ExpressionKind::Array { elements } => self.arguments(elements)?,
             ExpressionKind::Object { entries } => {
                 for entry in entries {

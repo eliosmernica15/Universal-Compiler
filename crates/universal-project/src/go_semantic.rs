@@ -815,6 +815,31 @@ impl<'a> Lowering<'a> {
         match function.kind() {
             "identifier" => {
                 let name = text(file, function);
+                if name == "len" && !self.package.functions.contains_key("len") {
+                    let list = node
+                        .child_by_field_name("arguments")
+                        .ok_or_else(|| ProjectError::Scan("call has no arguments".to_string()))?;
+                    let mut cursor = list.walk();
+                    let arguments = list.named_children(&mut cursor).collect::<Vec<_>>();
+                    let [argument] = arguments.as_slice() else {
+                        return refuse(file, node, "`len` takes one argument");
+                    };
+                    let (value, ty) = self.lower_expr(*argument, None)?;
+                    if !matches!(ty.kind, TypeRefKind::Array(_)) {
+                        return refuse(file, node, "`len` is only supported on slices");
+                    }
+                    let result = primitive(file, node, PrimitiveType::Integer);
+                    return Ok((
+                        self.expr(
+                            node,
+                            ExpressionKind::Length {
+                                value: Box::new(value),
+                                float: false,
+                            },
+                        ),
+                        result,
+                    ));
+                }
                 if matches!(name, "int" | "int64" | "float64") {
                     return self.lower_conversion(node, name);
                 }

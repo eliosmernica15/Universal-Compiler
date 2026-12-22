@@ -809,6 +809,22 @@ impl<'a> FunctionLowering<'a> {
                 let member = node.child_by_field_name("property").ok_or_else(|| {
                     location(self.file, node, "member expression has no property")
                 })?;
+                // `xs.length` on a value statically typed as an array.
+                if text(self.file, member).trim() == "length"
+                    && self
+                        .receiver_type(target)
+                        .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Array(_)))
+                {
+                    let value = self.lower_expression(target)?;
+                    return Ok(Expression {
+                        id: format!("{:?}::length", source_span(&self.file.path, node)),
+                        span: source_span(&self.file.path, node),
+                        kind: ExpressionKind::Length {
+                            value: Box::new(value),
+                            float: true,
+                        },
+                    });
+                }
                 // `Color.Red`: the object names an enum type, not a value.
                 let enum_type = (target.kind() == "identifier")
                     .then(|| text(self.file, target).trim().to_string())

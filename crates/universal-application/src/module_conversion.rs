@@ -708,6 +708,14 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
             python_expression(target, names)?,
             python_expression(index, names)?
         ),
+        ExpressionKind::Length { value, float } => {
+            let length = format!("len({})", python_expression(value, names)?);
+            if *float {
+                format!("float({length})")
+            } else {
+                length
+            }
+        }
         ExpressionKind::Await { value } => {
             format!("(await {})", python_expression(value, names)?)
         }
@@ -1052,6 +1060,11 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
         // faithful Rust equivalent. Element types are not tracked here, so
         // refuse instead of emitting uncompilable or lossy code.
         ExpressionKind::Index { .. } => return None,
+        ExpressionKind::Length { value, float } => format!(
+            "({}.len() as {})",
+            rust_expression(value, names)?,
+            if *float { "f64" } else { "i64" }
+        ),
         ExpressionKind::Await { value } => {
             format!("{}.await", rust_expression(value, names)?)
         }
@@ -2602,7 +2615,9 @@ fn collect_expression_references(
             collect_expression_references(target, references);
             collect_expression_references(index, references);
         }
-        ExpressionKind::Await { value } => collect_expression_references(value, references),
+        ExpressionKind::Await { value } | ExpressionKind::Length { value, .. } => {
+            collect_expression_references(value, references)
+        }
         ExpressionKind::Array { elements } => {
             for element in elements {
                 collect_expression_references(element, references);

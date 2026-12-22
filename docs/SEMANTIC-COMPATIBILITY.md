@@ -177,6 +177,14 @@ optional are refused in Rust. Go maps optional primitive parameters (`int`, `flo
 
 JSDoc nullable types `{number|null}` and `{?number}` (rewritten to `number | null`) take the same path, verified against Node in `ts_nullable.rs`. JSDoc `@typedef` and optional `[param]` syntax remain unsupported.
 
+## Array length
+
+New IR expression `Length { value, float }` (IR JSON kind `length`). Frontends: TypeScript `xs.length`, Python `len(xs)`,
+Go `len(xs)`, each only on values statically typed as arrays (`T[]`, `list[T]`, `[]T`); strings, dicts and maps are
+refused because their length differs per language/encoding. `float` is true for TypeScript (`number`). Backends: Python
+`len(x)` (`float(len(x))`), Rust `(x.len() as i64|f64)`, Go `int64|float64(len(x))`. Verified against Node, Python and
+Go in `apps/universal-cli/tests/length.rs`. Indexing (`xs[i]`) is still refused by the Rust and Go backends.
+
 ## Frontend fixes in this round
 
 - Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).

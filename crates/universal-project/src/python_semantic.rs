@@ -820,6 +820,39 @@ impl<'a> PythonLowering<'a> {
                     ));
                 }
                 let name = text(self.file, function).trim();
+                if name == "len" && self.resolve_value("len").is_none() {
+                    // `len(xs)` on a list-typed value; strings/dicts differ per target.
+                    let arguments_node = node
+                        .child_by_field_name("arguments")
+                        .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+                    let mut cursor = arguments_node.walk();
+                    let arguments = arguments_node
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() != "comment")
+                        .collect::<Vec<_>>();
+                    let [argument] = arguments.as_slice() else {
+                        return Err(python_location(self.file, node, "`len` takes one argument"));
+                    };
+                    let is_list = self
+                        .receiver_type(*argument)
+                        .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Array(_)));
+                    if !is_list {
+                        return Err(python_location(
+                            self.file,
+                            node,
+                            "`len` is only supported on values statically typed as `list[T]`",
+                        ));
+                    }
+                    let value = self.lower_expression(*argument)?;
+                    return Ok(Expression {
+                        id: format!("{:?}::length", source_span(&self.file.path, node)),
+                        span: source_span(&self.file.path, node),
+                        kind: ExpressionKind::Length {
+                            value: Box::new(value),
+                            float: false,
+                        },
+                    });
+                }
                 let constructed = if self.resolve_value(name).is_none() {
                     resolve_type_symbol(name, self.types, self.imports, self.global_types)
                         .filter(|symbol| symbol.constructible)

@@ -356,6 +356,11 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "kind": "await",
             "value": expression_json(value),
         }),
+        ExpressionKind::Length { value, float } => serde_json::json!({
+            "kind": "length",
+            "value": expression_json(value),
+            "float": float,
+        }),
         ExpressionKind::Array { elements } => serde_json::json!({
             "kind": "array",
             "elements": elements.iter().map(expression_json).collect::<Vec<_>>(),
@@ -746,6 +751,12 @@ pub enum ExpressionKind {
     },
     Await {
         value: Box<Expression>,
+    },
+    /// Number of elements of an array value. `float` selects the numeric type of the
+    /// result (TypeScript's `number` is a float, Python/Go lengths are integers).
+    Length {
+        value: Box<Expression>,
+        float: bool,
     },
     Array {
         elements: Vec<Expression>,
@@ -1249,7 +1260,9 @@ impl<'a> Validator<'a> {
                 self.collect_expression(target);
                 self.collect_expression(index);
             }
-            ExpressionKind::Await { value } => self.collect_expression(value),
+            ExpressionKind::Await { value } | ExpressionKind::Length { value, .. } => {
+                self.collect_expression(value)
+            }
             ExpressionKind::Array { elements } => {
                 for element in elements {
                     self.collect_expression(element);
@@ -2164,6 +2177,18 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                     ir_required(kind_object, "value", &kind_path)?,
                     &format!("{kind_path}.value"),
                 )?),
+            }
+        }
+        "length" => {
+            ir_reject_unknown(kind_object, &["kind", "value", "float"], &kind_path)?;
+            ExpressionKind::Length {
+                value: Box::new(ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+                float: ir_required(kind_object, "float", &kind_path)?
+                    .as_bool()
+                    .ok_or_else(|| format!("{kind_path}.float must be a boolean"))?,
             }
         }
         "array" => {

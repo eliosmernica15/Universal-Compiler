@@ -555,6 +555,11 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                 .join(", ");
             format!("[]{element_type}{{{elements}}}")
         }
+        ExpressionKind::Length { value, float } => format!(
+            "{}(len({}))",
+            if *float { "float64" } else { "int64" },
+            self::expression(value, ctx)?
+        ),
         ExpressionKind::Index { .. }
         | ExpressionKind::Await { .. }
         | ExpressionKind::Object { .. }
