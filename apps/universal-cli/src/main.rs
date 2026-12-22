@@ -7530,8 +7530,21 @@ mod tests {
             }
         }
         let job_state = workspace_storage_root("jobs-v1", &root).unwrap();
-        std::fs::remove_dir_all(job_state).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        remove_dir_all_retrying(&job_state);
+        remove_dir_all_retrying(&root);
+    }
+
+    /// A finished job's background threads may still be persisting a record while a test
+    /// tears down; retry instead of failing on a transient `DirectoryNotEmpty`.
+    fn remove_dir_all_retrying(path: &std::path::Path) {
+        for attempt in 0..50 {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if attempt == 49 => panic!("could not remove {path:?}: {error}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
     }
 
     #[test]

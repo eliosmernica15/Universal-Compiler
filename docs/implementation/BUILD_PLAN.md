@@ -542,3 +542,11 @@ output reuse, release artifacts/attestation, independent security review, review
 - BUG FIXED (Python backend): `throw "x"` emitted `raise "x"`, invalid Python (TypeError); it only appeared to work because `except Exception` caught the TypeError,
   and the catch binding held the TypeError instead of the thrown value. Now raises `_UniversalThrown(value)`; catch re-raises non-source exceptions and binds the value.
 - Rust target still refuses `throw`/`try`.
+
+## Checkpoint: flaky test identified (2026-12-22)
+
+- Captured by looping the workspace suite (failed on run 25 of a 25-run loop; roughly 1 failure per ~15-25 full runs):
+  `apps/universal-cli/src/main.rs::mcp_conversion_job_runs_to_a_pollable_result` panicked in *test teardown*
+  (`remove_dir_all` -> `DirectoryNotEmpty` on the job-state directory) while the finished job's background threads were still writing.
+  Cause is hypothesized (late progress persistence), not proven; product behavior (status/results) was unaffected in the observed failure.
+  Mitigation: teardown retries (`remove_dir_all_retrying`). If it recurs, investigate whether progress persistence can land after terminal status.
