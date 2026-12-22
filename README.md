@@ -9,11 +9,12 @@ It does not contain an AI model and does not send source code to hosted services
 > module trees (interfaces, aliases, enums, classes, typed functions), an rmcp-based MCP stdio
 > server with SEP-2663 tasks, progress, elicitation, external-client acceptance tests and
 > workspace-scoped authorization, journaled transactions with recovery, and a process-isolated
-> dynamic plugin runtime that can participate in conversion are implemented. A Python semantic
-> frontend (partial) parses Python into the shared IR, and Python → Rust conversion is verified
-> by executing both the source and the generated program. General, semantics-preserving
-> project-wide conversion across all languages is not implemented. Languages other than
-> TypeScript and Python are identified from manifests and extensions only.
+> dynamic plugin runtime that can participate in conversion are implemented. Partial semantic
+> frontends for TypeScript, Python, JSDoc-typed JavaScript and Go lower a typed subset into the
+> shared IR, and Python, Rust and Go backends are verified by executing the original source and
+> the generated program side by side. General, semantics-preserving project-wide conversion
+> across all languages is not implemented. Other languages are identified from manifests and
+> extensions only. GitHub Actions CI has not yet run on `main` (repository settings blocker).
 
 ## Build and run
 
