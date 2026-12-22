@@ -464,3 +464,11 @@ output reuse, release artifacts/attestation, independent security review, review
 - Lesson recorded: Rust output is only trustworthy where the three-way behavior test compiles it; ownership analysis is still
   heuristic (no real borrow/move analysis). Reusing a moved non-String, non-Copy value (e.g. a class instance passed by value then used)
   can still produce rustc errors.
+
+## Checkpoint: use-after-move analysis for the Rust backend (2026-12-22)
+
+- New `move_check.rs`: source-order analysis (loops run twice, `if` branches merged, returning/throwing branches discarded, `let`/assignment
+  revive). A non-`Copy`, non-String identifier passed as a call/`new`/array argument is moved; any later use makes conversion fail with
+  a clear message and nothing published. Strings are cloned instead (see previous checkpoint).
+- Evidence: `tests/ownership.rs` (reuse after move, reuse in loop refused; early return / fresh-per-iteration / reassignment compiled with rustc).
+- Limits: still no borrow checking (`&mut` aliasing), no field-level moves, lambdas ignored, refusal can be conservative for exotic flows.

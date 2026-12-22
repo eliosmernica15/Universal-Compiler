@@ -1510,6 +1510,9 @@ fn rust_function(
     let body = function.body.as_ref().ok_or_else(|| {
         PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
     })?;
+    crate::move_check::check_moves(body, names).map_err(|message| {
+        PluginError::Unsupported(format!("in `{}`: {message}", declaration.name))
+    })?;
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
     let parameters = function
@@ -1959,6 +1962,8 @@ fn rust_method(
         .body
         .as_ref()
         .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
+    crate::move_check::check_moves(body, names)
+        .map_err(|message| PluginError::Unsupported(format!("in method `{name}`: {message}")))?;
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
     rust_block(

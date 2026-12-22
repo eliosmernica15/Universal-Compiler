@@ -24,6 +24,7 @@ use universal_project::{
 };
 
 mod module_conversion;
+mod move_check;
 pub use module_conversion::{
     is_module_spec, module_targets, ExternalBackend, ExternalFrontend, ModuleConversionResult,
     ModulePluginSet, ModuleTarget,
