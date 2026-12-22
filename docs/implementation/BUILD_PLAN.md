@@ -577,3 +577,10 @@ backend support for boolean `and`/`or` and grouped switch cases (Python/Rust). T
 real `go run` of the original source equals generated Python, Rust and Go on 15 calls;
 8 refusal cases publish nothing. NOT DONE: Go maps/interfaces/generics/multi-value returns,
 multiple packages, imports, integer division/modulo, wrapping overflow semantics.
+
+## Checkpoint: flaky MCP test re-looped (2026-12-22)
+
+`mcp_conversion_job_runs_to_a_pollable_result` was run 30 times in isolation after the
+teardown-retry change: 0 failures. The original failure rate was ~1 in 15-25 full-suite runs,
+so this is encouraging but not proof (isolated runs, not under full-suite load); root cause
+remains unproven.
