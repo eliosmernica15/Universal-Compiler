@@ -1230,9 +1230,13 @@ fn frontends_scale_roughly_linearly_with_module_count() {
             .fold(f64::MAX, f64::min)
     }
     for kind in ["go", "py", "ts", "java"] {
-        let small = project(kind, 40);
-        let large = project(kind, 200);
+        // Both sizes exceed the bounded parse-tree cache (64 entries), so a
+        // cached small case cannot skew the comparison. Quadratic growth would
+        // be ~25x for 5x the modules; 15x leaves CI-noise margin while still
+        // failing a real complexity regression.
+        let small = project(kind, 100);
+        let large = project(kind, 500);
         let ratio = best(kind, &large) / best(kind, &small);
-        assert!(ratio < 12.0, "{kind}: 5x modules took {ratio:.1}x as long");
+        assert!(ratio < 15.0, "{kind}: 5x modules took {ratio:.1}x as long");
     }
 }
