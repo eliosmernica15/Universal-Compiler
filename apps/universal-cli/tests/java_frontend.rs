@@ -233,34 +233,37 @@ fn java_source_matches_real_java_in_python_rust_and_go() {
     let rust = Command::new(root.join("driver_bin")).output().unwrap();
     assert_eq!(expected, lines(rust, "rust"));
 
-    // Go round trip through the IR.
-    let go_out = root.join("go");
-    convert(&source, "go", &go_out).expect("Java to Go conversion");
-    let dir = root.join("gopkg");
-    std::fs::create_dir(&dir).unwrap();
-    for entry in std::fs::read_dir(go_out.join("backend")).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(
-            dir.join(name),
-            text.replace("package backend", "package main"),
-        )
-        .unwrap();
+    // Go round trip through the IR. Go is not installed on every CI runner
+    // (notably macOS), so this oracle is optional like in the other suites.
+    if Command::new("go").arg("version").output().is_ok() {
+        let go_out = root.join("go");
+        convert(&source, "go", &go_out).expect("Java to Go conversion");
+        let dir = root.join("gopkg");
+        std::fs::create_dir(&dir).unwrap();
+        for entry in std::fs::read_dir(go_out.join("backend")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(
+                dir.join(name),
+                text.replace("package backend", "package main"),
+            )
+            .unwrap();
+        }
+        let mut main = String::from("package main\n\nimport \"fmt\"\n\nfunc main() {\n");
+        for (name, args) in &calls {
+            main.push_str(&format!("\tfmt.Println({name}({args}))\n"));
+        }
+        main.push_str("}\n");
+        std::fs::write(dir.join("driver.go"), main).unwrap();
+        let go = Command::new("go")
+            .args(["run", "."])
+            .current_dir(&dir)
+            .env("GOCACHE", root.join("gocache"))
+            .output()
+            .unwrap();
+        assert_eq!(expected, lines(go, "go"));
     }
-    let mut main = String::from("package main\n\nimport \"fmt\"\n\nfunc main() {\n");
-    for (name, args) in &calls {
-        main.push_str(&format!("\tfmt.Println({name}({args}))\n"));
-    }
-    main.push_str("}\n");
-    std::fs::write(dir.join("driver.go"), main).unwrap();
-    let go = Command::new("go")
-        .args(["run", "."])
-        .current_dir(&dir)
-        .env("GOCACHE", root.join("gocache"))
-        .output()
-        .unwrap();
-    assert_eq!(expected, lines(go, "go"));
 
     std::fs::remove_dir_all(root).unwrap();
 }
