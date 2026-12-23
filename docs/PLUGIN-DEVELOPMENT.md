@@ -54,6 +54,9 @@ Rules enforced by the host:
 - `permissions.filesystem` must be `"none"`; `network` and `process` must be
   false or absent. The manifest cannot grant capabilities the runtime does not
   implement.
+- `signature` is optional. When present it is a detached Ed25519 signature
+  object (see [1.1](#11-bundle-signatures-and-trust-policy)). Omitting it keeps
+  the manifest valid under the permissive default.
 - Bundles may not contain symlinks, are capped at 64 MiB and 4096 files, and
   `plugin.json` is capped at 64 KiB.
 
@@ -71,6 +74,98 @@ Replacement requires `--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CON
 Installation is atomic: the bundle is copied into a staging directory and renamed
 into the user-scoped store. The MCP server can list plugins but cannot install,
 remove or run conformance.
+
+### 1.1 Bundle signatures and trust policy
+
+A bundle may carry a detached Ed25519 signature in `plugin.json`:
+
+```json
+"signature": {
+  "algorithm": "ed25519",
+  "key_id": "<64 hex: sha256 of the public key>",
+  "public_key": "<64 hex: 32-byte Ed25519 public key>",
+  "signature": "<128 hex: 64-byte Ed25519 signature>"
+}
+```
+
+The signature covers the **bundle signing digest**, not the raw bundle digest:
+`bundle_signing_digest` hashes every file's relative path, length and contents,
+but replaces `plugin.json` with its canonical manifest after removing the
+`signature` field. A signature cannot cover itself, and adding or changing one
+does not change the digest it signs. The exact signed message is
+`plugin_signature_payload(digest)`:
+
+```text
+"UNIVERSAL-PLUGIN-BUNDLE-SIGNATURE-V1" + NUL byte + <64 lowercase hex digest chars>
+```
+
+Signing workflow (publisher side; any Ed25519 tool works):
+
+1. Finish the bundle and write `plugin.json` without `signature`.
+2. `let digest = bundle_signing_digest(&bundle)?;`
+3. `let message = plugin_signature_payload(&digest)?;`
+4. Sign `message` with your release key.
+5. Set `key_id` to the SHA-256 of the raw public key (`signature_key_id`),
+   `public_key` to its lowercase hex, and `signature` to the lowercase hex of
+   the 64-byte signature.
+6. Write the updated `plugin.json` and distribute the bundle together with a
+   trust policy that lists your key.
+
+The host verifies signatures at four points: installation (before staging),
+`PluginStore::discover` (used by every load and dispatch path), the explicit
+`PluginStore::verify_installed` check, and rollback before a retained bundle is
+restored.
+
+Trust policy, `.trust.json` in the plugin store root:
+
+```json
+{
+  "schema_version": 1,
+  "require_signatures": true,
+  "trusted_keys": {
+    "<64-hex key id>": {
+      "public_key": "<64-hex Ed25519 public key>",
+      "label": "release key"
+    }
+  },
+  "plugins": {
+    "acme-python-frontend": {
+      "pinned": ["<64-hex sha256>"],
+      "keys": ["<64-hex key id>"]
+    }
+  }
+}
+```
+
+- `schema_version` is required and must be `1`. Every other field is optional,
+  so digest-only policies written before signing existed still parse.
+- `require_signatures = true` fails closed: an unsigned bundle is refused. A
+  policy that sets it without any `trusted_keys` is rejected when the store
+  opens.
+- `trusted_keys` maps `key_id` to `public_key`. The key id must equal the
+  SHA-256 of the public key. When the map is non-empty, a signature by an
+  unlisted key is refused.
+- `plugins.<id>.pinned` keeps the original digest pinning: once any plugin entry
+  exists, every plugin must be listed and match a pinned digest.
+- `plugins.<id>.keys` narrows one plugin to specific keys and makes a signature
+  mandatory for it even without `require_signatures`.
+- With no policy file the default is permissive: unsigned bundles install, and
+  a present signature is checked cryptographically but its key is not
+  authenticated. That default is a documented residual risk, not a security
+  guarantee.
+- The policy is loaded when the plugin store is opened. A long-running process
+  keeps that snapshot until it reopens the store.
+
+What a signature proves: the private key matching `public_key` signed exactly
+this bundle's signing digest, and `key_id` correctly names that key. What it
+does not prove: that the key is one you intended to trust (the policy's
+`trusted_keys` makes that decision), that the plugin is safe, sandboxed or
+confined, or that the key was never compromised. There is no revocation or
+transparency log; removing a key from the policy only affects future loads.
+
+A digest is **not** a signature. A pinned digest matching the installed bytes
+never makes an untrusted or invalid signature acceptable, and a valid signature
+does not bypass digest pinning.
 
 ## 2. Wire protocol
 
@@ -381,6 +476,10 @@ The `universal-plugin-conformance` crate provides fixture runners:
 - `check_backend(&plugin, cases)` with `BackendExpectation::{Generated, Error}`.
 - `check_framework_frontend`, `check_dependency_mapper`, `check_validator`,
   `check_build_provider`, `check_formatter_provider` with `ExpectedOutput`.
+- `check_signature(signature, trusted_key_ids, require_signature)` checks the
+  signature encoding and key identity against a trusted key list. It cannot do
+  Ed25519 verification without the bundle digest; the host runtime does that at
+  install and load time.
 
 Each runner validates the manifest, rejects an empty suite, compares exact
 results, and checks generated paths. Provider commands are asserted as data and
@@ -429,9 +528,16 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
   fingerprints, manifests, provenance and reports.
 - Digest pinning: an optional `.trust.json` in the plugin store pins allowed
   bundle digests per plugin id. Once present, installs of unlisted plugins or
-  unpinned digests are refused, and `PluginStore::verify_installed` re-checks an
-  installed bundle. Pin only digests you reviewed; this is integrity pinning, not
-  publisher authentication.
+  unpinned digests are refused, and the policy is re-checked at load time and by
+  `PluginStore::verify_installed`.
+- Publisher signatures: the manifest may carry an Ed25519 signature over the
+  bundle signing digest, and `.trust.json` may list `trusted_keys` and set
+  `require_signatures`. A signature authenticates the publisher key only when
+  the policy trusts it; it does not make the native plugin sandboxed, and the
+  permissive default remains a residual risk.
+- Pin only digests and keys you reviewed. A digest match never substitutes for
+  signature verification, and a signature never substitutes for a pinned
+  digest.
 - Upgrade/rollback: replacing a plugin retains up to three previous bundles under
   `.versions/<id>/` in the store. `PluginStore::history` and
   `PluginStore::rollback` expose them, and `universal plugins rollback <id>` runs
@@ -444,7 +550,9 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
 - A host accepts only the exact versions it implements and reports a mismatch as
   an unsupported operation; it never silently negotiates a different schema.
 - Additive optional fields are preferred. Removing fields, changing meanings, or
-  tightening required fields requires a version bump.
+  tightening required fields requires a version bump. The manifest `signature`
+  object and the trust-policy `trusted_keys`/`require_signatures`/`keys` fields
+  are additive and optional.
 - Dynamic manifests and plugin responses use `deny_unknown_fields`, so extra
   fields are a protocol error rather than being ignored.
 - The semantic IR has its own `SEMANTIC_IR_VERSION` and strict deserialization;
@@ -463,6 +571,10 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
 | `plugin returned invalid semantic IR` | Emit the versioned IR schema and validate it before responding. |
 | `validator referenced a path outside the staged output` | Report only paths the host sent in the request. |
 | `dependency resolver reported duplicate mappings` | One mapping per source dependency per request. |
+| `plugin ... has no signature but the trust policy requires one` | Sign the bundle or remove `require_signatures`/`keys` from the policy. |
+| `signed by key ... which is not listed in trusted_keys` | Add the publisher key to the policy, or sign with a trusted key. |
+| `Ed25519 signature ... does not verify` | The bundle changed after signing or the signature/key pair is wrong; re-sign the final bundle. |
+| `trust policy trusted key ... does not match the SHA-256 of its public key` | Fix the key id so it is the SHA-256 of the public key. |
 
 Run `universal plugins conformance <id>` and the repository test suite
 (`cargo test --workspace --locked`) before publishing a plugin.

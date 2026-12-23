@@ -32,14 +32,18 @@ command. Extension-based identification is never presented as parsing or convers
 | Rust | Yes (`.rs`) | No | No (target only) | No | Module target backend only. |
 | C / C++ | Yes (C: `.c`, `.h`; C++: `.cpp`, `.cc`, `.cxx`, `.hpp`) | No | No | No | IDENTIFIED ONLY. |
 | C# | Yes (`.cs`) | No | No | No | IDENTIFIED ONLY. |
-| Java / Kotlin | Yes (`.java`, `.kt`) | No | No | No | IDENTIFIED ONLY. |
+| Java | Yes (`.java`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes through the module-conversion API (the CLI source-language selection does not list Java yet) | `apps/universal-cli/tests/java_frontend.rs::java_source_matches_real_java_in_python_rust_and_go`; `frontend_properties.rs::java_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md`. |
+| Kotlin | Yes (`.kt`) | No | No | No | IDENTIFIED ONLY. |
 | Swift | Yes (`.swift`) | No | No | No | IDENTIFIED ONLY. |
 
 One source language per conversion: a project containing several source languages is
 refused by default (`read_module_sources` in `crates/universal-project/src/lib.rs`). The CLI
 `convert --source-language <typescript|javascript|python|go>` option selects one built-in
 frontend and parses only files of that language, so a mixed-language project can be converted
-one language at a time; the MCP server has no source-language override.
+one language at a time; the MCP server has no source-language override. Java is registered as
+a source language in `universal-project` (and in plan analysis), but the CLI's
+`--source-language` list and the CLI conversion dispatch do not include it yet, so Java
+conversion is exercised through the application API in `java_frontend.rs`.
 
 ## 2. Target backends
 
@@ -92,6 +96,9 @@ is a standalone `models.rs`; the product compiles it only through the explicit
 | Go modules → Python dataclasses | Go source section; `go_frontend.rs`. |
 | Go modules → Rust module | `go_frontend.rs`. |
 | Go modules → Go module | `go_frontend.rs` (round trip through the same IR). |
+| Java modules → Python dataclasses | Java source section; `java_frontend.rs`. |
+| Java modules → Rust module | Java source section; `java_frontend.rs`. |
+| Java modules → Go module | Java source section; `java_frontend.rs`. |
 
 The per-construct columns, restrictions (`R`), rejections (`X`) and missing support
 (`N`) are authoritative in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).
@@ -199,6 +206,7 @@ DTO evidence is golden-output plus compilation, not behavior comparison.
 | Python → Go | `go_backend.rs::python_app_converted_to_go_matches_python` | `go_backend.rs` refusal tests |
 | JavaScript (JSDoc) → Python / Rust / Go | `js_frontend.rs` | `js_frontend.rs::untyped_or_partially_typed_javascript_is_refused_without_output` |
 | Go → Python / Rust / Go | `go_frontend.rs` | `go_frontend.rs::go_constructs_with_different_meaning_are_refused_without_output` |
+| Java → Python / Rust / Go | `java_frontend.rs::java_source_matches_real_java_in_python_rust_and_go` | `java_frontend.rs::java_constructs_outside_the_subset_are_refused_without_output`, `refusals_report_file_line_and_column` |
 | DTO pairs | DTO golden tests; Rust DTO compile in `validate.rs` | DTO unsupported-block tests |
 | Checked-in fixture families A-F | `fixtures.rs` (A/B), plugin fixtures (D/E/F) | `fixtures.rs::unsupported_semantics_fixture_refuses_without_publishing` |
 

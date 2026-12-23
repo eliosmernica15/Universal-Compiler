@@ -29,9 +29,10 @@ mod go_backend;
 mod module_conversion;
 mod move_check;
 pub use module_conversion::{
-    is_module_spec, module_output_disk_entries, module_output_disk_snapshot, module_targets,
-    ExternalBackend, ExternalFrontend, ModuleConversionResult, ModuleOutputDiskEntryInfo,
-    ModuleOutputDiskSnapshot, ModulePluginSet, ModuleTarget, PluginBundleIdentity,
+    is_module_spec, module_file_disk_entries, module_file_disk_snapshot,
+    module_output_disk_entries, module_output_disk_snapshot, module_targets, ExternalBackend,
+    ExternalFrontend, ModuleConversionResult, ModuleOutputDiskEntryInfo, ModuleOutputDiskSnapshot,
+    ModulePluginSet, ModuleTarget, PluginBundleIdentity,
 };
 
 mod dependency_mapping;
@@ -2589,6 +2590,9 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::TypeScript => {
                                 extract_typescript_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::Java => {
+                                universal_project::extract_java_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),
@@ -4901,7 +4905,7 @@ mod tests {
         let _ = DTO_EXTRACTION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
         let _ = DTO_GENERATION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
         let snapshots = cache_snapshots();
-        assert_eq!(snapshots.len(), 6);
+        assert_eq!(snapshots.len(), 8);
         let extraction = snapshots
             .iter()
             .find(|snapshot| snapshot.name == "typescript-dto-extraction")
@@ -4930,6 +4934,17 @@ mod tests {
         assert_eq!(module_output_disk.max_entries, 64);
         assert_eq!(module_output_disk.max_bytes, 64 * 1024 * 1024);
         assert!(module_output_disk.persistent);
+        let module_files = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "module-files")
+            .unwrap();
+        assert!(!module_files.persistent);
+        assert!(module_files.max_entries > 0);
+        let module_files_disk = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "module-files-disk")
+            .unwrap();
+        assert!(module_files_disk.persistent);
         let plan = snapshots
             .iter()
             .find(|snapshot| snapshot.name == "plan")

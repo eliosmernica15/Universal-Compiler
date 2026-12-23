@@ -9,7 +9,9 @@
 //! user who launched UNIVERSAL, which is why installation is explicit and
 //! trust is recorded in the manifest.
 
+use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub use universal_plugin_api::PluginSignature;
 
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -27,6 +30,15 @@ pub const MAX_PLUGIN_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PLUGIN_BUNDLE_FILES: usize = 4096;
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Domain separator prepended to the bundle signing digest before it is
+/// signed or verified. A signature made for another purpose cannot be replayed
+/// as a plugin signature.
+pub const PLUGIN_SIGNATURE_DOMAIN: &[u8] = b"UNIVERSAL-PLUGIN-BUNDLE-SIGNATURE-V1\0";
+
+/// Domain separator for the signing digest itself, which hashes the bundle
+/// with the manifest `signature` field excluded.
+const PLUGIN_SIGNING_DIGEST_DOMAIN: &[u8] = b"UNIVERSAL-PLUGIN-SIGNING-DIGEST-V1\0";
 
 const PLUGIN_MANIFEST_FILE: &str = "plugin.json";
 
@@ -40,6 +52,7 @@ pub enum PluginRuntimeError {
     Plugin { kind: String, message: String },
     AlreadyInstalled(String),
     NotFound(String),
+    Untrusted(String),
 }
 
 impl std::fmt::Display for PluginRuntimeError {
@@ -65,6 +78,7 @@ impl std::fmt::Display for PluginRuntimeError {
                 write!(formatter, "plugin `{id}` is already installed")
             }
             Self::NotFound(id) => write!(formatter, "plugin `{id}` is not installed"),
+            Self::Untrusted(message) => write!(formatter, "untrusted plugin: {message}"),
         }
     }
 }
@@ -120,6 +134,11 @@ pub struct DynamicPluginManifest {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub permissions: PluginPermissions,
+    /// Optional detached Ed25519 signature over the bundle signing digest.
+    /// Older manifests without it remain valid: signatures are enforced only
+    /// when present or when the trust policy requires them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<PluginSignature>,
 }
 
 impl DynamicPluginManifest {
@@ -218,8 +237,87 @@ impl DynamicPluginManifest {
                 "network and process permissions are not supported".to_string(),
             ));
         }
+        if let Some(signature) = &self.signature {
+            validate_signature(signature)?;
+        }
         Ok(())
     }
+}
+
+/// Structural validation of a manifest signature. Cryptographic verification
+/// needs the bundle and happens at install and load time.
+fn validate_signature(signature: &PluginSignature) -> Result<(), PluginRuntimeError> {
+    signature
+        .validate_format()
+        .map_err(|error| PluginRuntimeError::InvalidManifest(error.to_string()))?;
+    let public_key = decode_hex_exact::<32>(&signature.public_key, "public key")?;
+    let key_id = hex::encode(Sha256::digest(public_key));
+    if key_id != signature.key_id {
+        return Err(PluginRuntimeError::InvalidManifest(
+            "signature key_id does not match the SHA-256 of its public key".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_hex_exact<const N: usize>(
+    value: &str,
+    what: &str,
+) -> Result<[u8; N], PluginRuntimeError> {
+    let bytes = hex::decode(value).map_err(|error| {
+        PluginRuntimeError::InvalidManifest(format!("signature {what} is not valid hex: {error}"))
+    })?;
+    bytes.try_into().map_err(|_| {
+        PluginRuntimeError::InvalidManifest(format!("signature {what} must be {N} bytes"))
+    })
+}
+
+/// Hex SHA-256 identity of an Ed25519 public key. This is the `key_id` used in
+/// manifests and trust policies.
+pub fn signature_key_id(public_key_hex: &str) -> Result<String, PluginRuntimeError> {
+    let public_key = decode_hex_exact::<32>(public_key_hex, "public key")?;
+    Ok(hex::encode(Sha256::digest(public_key)))
+}
+
+/// Exact message bytes an Ed25519 plugin signature covers for a signing digest:
+/// [`PLUGIN_SIGNATURE_DOMAIN`] followed by the 64 lowercase hex characters of
+/// the digest.
+pub fn plugin_signature_payload(signing_digest: &str) -> Result<Vec<u8>, PluginRuntimeError> {
+    if !is_lowercase_hex(signing_digest, 64) {
+        return Err(PluginRuntimeError::InvalidManifest(
+            "signing digest must be 64 lowercase hex characters".to_string(),
+        ));
+    }
+    let mut payload = PLUGIN_SIGNATURE_DOMAIN.to_vec();
+    payload.extend_from_slice(signing_digest.as_bytes());
+    Ok(payload)
+}
+
+/// Cryptographic check of one Ed25519 signature over a bundle signing digest.
+///
+/// Success proves that the holder of the matching private key produced the
+/// signature over exactly this digest. It does not prove that the key is
+/// trusted; that decision belongs to the caller or the trust policy.
+pub fn verify_plugin_signature(
+    signature: &PluginSignature,
+    signing_digest: &str,
+) -> Result<(), PluginRuntimeError> {
+    validate_signature(signature)?;
+    let public_key = decode_hex_exact::<32>(&signature.public_key, "public key")?;
+    let verifying_key = VerifyingKey::from_bytes(&public_key).map_err(|error| {
+        PluginRuntimeError::InvalidManifest(format!("signature public key is invalid: {error}"))
+    })?;
+    let signature_bytes = decode_hex_exact::<64>(&signature.signature, "signature")?;
+    let ed25519_signature = Ed25519Signature::from_bytes(&signature_bytes);
+    let payload = plugin_signature_payload(signing_digest)?;
+    verifying_key
+        .verify_strict(&payload, &ed25519_signature)
+        .map_err(|_| {
+            PluginRuntimeError::Untrusted(format!(
+                "Ed25519 signature by key `{}` does not verify over the bundle signing digest",
+                signature.key_id
+            ))
+        })
 }
 
 fn validate_relative_path(path: &str) -> Result<(), PluginRuntimeError> {
@@ -387,32 +485,89 @@ pub struct RetainedPluginVersion {
     sequence: u128,
 }
 
-/// Digest-pinned trust policy for dynamic plugin bundles.
+/// One trusted publisher key in the plugin trust policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPluginKey {
+    public_key: String,
+    label: Option<String>,
+}
+
+impl TrustedPluginKey {
+    /// Lowercase hex Ed25519 public key (32 bytes).
+    pub fn public_key(&self) -> &str {
+        &self.public_key
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginTrustEntry {
+    pinned: Vec<String>,
+    keys: Option<Vec<String>>,
+}
+
+/// Trust policy for dynamic plugin bundles: optional digest pinning and
+/// optional Ed25519 publisher authentication.
 ///
-/// This is integrity pinning, not publisher authentication: a SHA-256 digest
-/// proves that a bundle is byte-identical to the reviewed artifact, not who
-/// built it. An empty policy is permissive (the default); a present policy
-/// requires every installed plugin to be listed with a matching digest.
+/// The two checks are independent. Digest pinning answers "is this the
+/// reviewed byte sequence?"; a signature answers "was it signed by a key this
+/// policy trusts?". A matching digest never makes a signature valid, and a
+/// valid signature never exempts a bundle from a pinned digest.
+///
+/// An empty policy is permissive (the default) and is a recorded residual
+/// risk. `require_signatures` makes missing signatures fail closed, and any
+/// listed `trusted_keys` make a signature by an unlisted key fail closed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginTrustPolicy {
-    entries: BTreeMap<String, Vec<String>>,
+    entries: BTreeMap<String, PluginTrustEntry>,
+    trusted_keys: BTreeMap<String, TrustedPluginKey>,
+    require_signatures: bool,
+}
+
+fn policy_error(message: impl Into<String>) -> PluginRuntimeError {
+    PluginRuntimeError::InvalidManifest(message.into())
+}
+
+fn is_lowercase_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 impl PluginTrustPolicy {
     /// Parse the JSON policy:
-    /// `{"schema_version": 1, "plugins": {"<id>": {"pinned": ["<sha256>"]}}}`
+    ///
+    /// ```json
+    /// {
+    ///   "schema_version": 1,
+    ///   "require_signatures": true,
+    ///   "trusted_keys": {
+    ///     "<key id>": {"public_key": "<64 hex>", "label": "release key"}
+    ///   },
+    ///   "plugins": {
+    ///     "<id>": {"pinned": ["<sha256>"], "keys": ["<key id>"]}
+    ///   }
+    /// }
+    /// ```
+    ///
+    /// All fields except `schema_version` are optional, so a digest-only
+    /// policy from an earlier version keeps working.
     pub fn from_json(text: &str) -> Result<Self, PluginRuntimeError> {
-        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
-            PluginRuntimeError::InvalidManifest(format!("trust policy is invalid JSON: {error}"))
-        })?;
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| policy_error(format!("trust policy is invalid JSON: {error}")))?;
         let Some(object) = value.as_object() else {
-            return Err(PluginRuntimeError::InvalidManifest(
-                "trust policy must be a JSON object".to_string(),
-            ));
+            return Err(policy_error("trust policy must be a JSON object"));
         };
         for key in object.keys() {
-            if !matches!(key.as_str(), "schema_version" | "plugins") {
-                return Err(PluginRuntimeError::InvalidManifest(format!(
+            if !matches!(
+                key.as_str(),
+                "schema_version" | "plugins" | "trusted_keys" | "require_signatures"
+            ) {
+                return Err(policy_error(format!(
                     "trust policy has an unknown field `{key}`"
                 )));
             }
@@ -422,8 +577,87 @@ impl PluginTrustPolicy {
             .and_then(serde_json::Value::as_u64)
             != Some(1)
         {
-            return Err(PluginRuntimeError::InvalidManifest(
-                "trust policy schema_version must be 1".to_string(),
+            return Err(policy_error("trust policy schema_version must be 1"));
+        }
+        let require_signatures = match object.get("require_signatures") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                policy_error("trust policy `require_signatures` must be a boolean")
+            })?,
+        };
+        let mut trusted_keys = BTreeMap::new();
+        if let Some(keys) = object.get("trusted_keys") {
+            let Some(keys) = keys.as_object() else {
+                return Err(policy_error(
+                    "trust policy `trusted_keys` must be an object",
+                ));
+            };
+            for (key_id, entry) in keys {
+                if !is_lowercase_hex(key_id, 64) {
+                    return Err(policy_error(format!(
+                        "trust policy trusted key id `{key_id}` must be 64 lowercase hex characters"
+                    )));
+                }
+                let Some(entry) = entry.as_object() else {
+                    return Err(policy_error(format!(
+                        "trust policy trusted key `{key_id}` must be an object"
+                    )));
+                };
+                for key in entry.keys() {
+                    if !matches!(key.as_str(), "public_key" | "label") {
+                        return Err(policy_error(format!(
+                            "trust policy trusted key `{key_id}` has an unknown field `{key}`"
+                        )));
+                    }
+                }
+                let Some(public_key) = entry.get("public_key").and_then(serde_json::Value::as_str)
+                else {
+                    return Err(policy_error(format!(
+                        "trust policy trusted key `{key_id}` needs a string `public_key`"
+                    )));
+                };
+                if !is_lowercase_hex(public_key, 64) {
+                    return Err(policy_error(format!(
+                        "trust policy trusted key `{key_id}` has an invalid Ed25519 public key"
+                    )));
+                }
+                let public_key_bytes = hex::decode(public_key).expect("validated hex");
+                if hex::encode(Sha256::digest(public_key_bytes)) != *key_id {
+                    return Err(policy_error(format!(
+                        "trust policy trusted key `{key_id}` does not match the SHA-256 of its public key"
+                    )));
+                }
+                let label = match entry.get("label") {
+                    None => None,
+                    Some(label) => {
+                        let Some(label) = label.as_str() else {
+                            return Err(policy_error(format!(
+                                "trust policy trusted key `{key_id}` label must be a string"
+                            )));
+                        };
+                        if label.trim().is_empty()
+                            || label.chars().count() > 128
+                            || label.chars().any(char::is_control)
+                        {
+                            return Err(policy_error(format!(
+                                "trust policy trusted key `{key_id}` label must be 1-128 printable characters"
+                            )));
+                        }
+                        Some(label.to_string())
+                    }
+                };
+                trusted_keys.insert(
+                    key_id.clone(),
+                    TrustedPluginKey {
+                        public_key: public_key.to_string(),
+                        label,
+                    },
+                );
+            }
+        }
+        if require_signatures && trusted_keys.is_empty() {
+            return Err(policy_error(
+                "trust policy sets require_signatures but lists no trusted_keys",
             ));
         }
         let mut entries = BTreeMap::new();
@@ -445,44 +679,85 @@ impl PluginTrustPolicy {
                     )));
                 };
                 for key in entry.keys() {
-                    if key != "pinned" {
-                        return Err(PluginRuntimeError::InvalidManifest(format!(
+                    if !matches!(key.as_str(), "pinned" | "keys") {
+                        return Err(policy_error(format!(
                             "trust policy entry `{id}` has an unknown field `{key}`"
                         )));
                     }
                 }
                 let Some(pinned) = entry.get("pinned").and_then(serde_json::Value::as_array) else {
-                    return Err(PluginRuntimeError::InvalidManifest(format!(
+                    return Err(policy_error(format!(
                         "trust policy entry `{id}` needs a `pinned` array"
                     )));
                 };
                 if pinned.is_empty() {
-                    return Err(PluginRuntimeError::InvalidManifest(format!(
+                    return Err(policy_error(format!(
                         "trust policy entry `{id}` has no pinned digests"
                     )));
                 }
                 let mut digests = Vec::new();
                 for digest in pinned {
                     let Some(digest) = digest.as_str() else {
-                        return Err(PluginRuntimeError::InvalidManifest(format!(
+                        return Err(policy_error(format!(
                             "trust policy entry `{id}` has a non-string digest"
                         )));
                     };
-                    if digest.len() != 64
-                        || !digest
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    {
-                        return Err(PluginRuntimeError::InvalidManifest(format!(
+                    if !is_lowercase_hex(digest, 64) {
+                        return Err(policy_error(format!(
                             "trust policy entry `{id}` has an invalid SHA-256 digest `{digest}`"
                         )));
                     }
                     digests.push(digest.to_string());
                 }
-                entries.insert(id.clone(), digests);
+                let keys = match entry.get("keys") {
+                    None => None,
+                    Some(value) => {
+                        let Some(keys) = value.as_array() else {
+                            return Err(policy_error(format!(
+                                "trust policy entry `{id}` `keys` must be an array"
+                            )));
+                        };
+                        if keys.is_empty() {
+                            return Err(policy_error(format!(
+                                "trust policy entry `{id}` has an empty `keys` array"
+                            )));
+                        }
+                        let mut allowed = Vec::new();
+                        for key in keys {
+                            let Some(key) = key.as_str() else {
+                                return Err(policy_error(format!(
+                                    "trust policy entry `{id}` has a non-string key id"
+                                )));
+                            };
+                            if !is_lowercase_hex(key, 64) {
+                                return Err(policy_error(format!(
+                                    "trust policy entry `{id}` has an invalid key id `{key}`"
+                                )));
+                            }
+                            if !trusted_keys.contains_key(key) {
+                                return Err(policy_error(format!(
+                                    "trust policy entry `{id}` references key `{key}` which is not in trusted_keys"
+                                )));
+                            }
+                            allowed.push(key.to_string());
+                        }
+                        Some(allowed)
+                    }
+                };
+                entries.insert(
+                    id.clone(),
+                    PluginTrustEntry {
+                        pinned: digests,
+                        keys,
+                    },
+                );
             }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            trusted_keys,
+            require_signatures,
+        })
     }
 
     pub fn load(path: &Path) -> Result<Self, PluginRuntimeError> {
@@ -502,30 +777,95 @@ impl PluginTrustPolicy {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.trusted_keys.is_empty() && !self.require_signatures
     }
 
     pub fn pinned(&self, id: &str) -> Option<&[String]> {
-        self.entries.get(id).map(Vec::as_slice)
+        self.entries.get(id).map(|entry| entry.pinned.as_slice())
     }
 
-    /// Enforce the policy for one bundle digest. An empty policy accepts
-    /// everything; a non-empty policy accepts only listed ids with a pinned
-    /// digest.
+    pub fn trusted_key(&self, key_id: &str) -> Option<&TrustedPluginKey> {
+        self.trusted_keys.get(key_id)
+    }
+
+    pub fn require_signatures(&self) -> bool {
+        self.require_signatures
+    }
+
+    /// Enforce digest pinning for one bundle digest. An empty entry list
+    /// accepts everything; a non-empty one accepts only listed ids with a
+    /// pinned digest.
     pub fn verify(&self, id: &str, fingerprint: &str) -> Result<(), PluginRuntimeError> {
+        self.verify_digest(id, fingerprint)
+    }
+
+    fn verify_digest(&self, id: &str, fingerprint: &str) -> Result<(), PluginRuntimeError> {
         if self.entries.is_empty() {
             return Ok(());
         }
-        let Some(pinned) = self.entries.get(id) else {
+        let Some(entry) = self.entries.get(id) else {
             return Err(PluginRuntimeError::Unsupported(format!(
                 "plugin `{id}` is not listed in the trust policy; pin its bundle digest in {TRUST_POLICY_FILE} before installing"
             )));
         };
-        if !pinned.iter().any(|digest| digest == fingerprint) {
+        if !entry.pinned.iter().any(|digest| digest == fingerprint) {
             return Err(PluginRuntimeError::Unsupported(format!(
                 "plugin `{id}` bundle digest {fingerprint} does not match any pinned digest ({})",
-                pinned.join(", ")
+                entry.pinned.join(", ")
             )));
+        }
+        Ok(())
+    }
+
+    /// Enforce digest pinning and signature policy for one bundle.
+    ///
+    /// A signature is always cryptographically verified when present, even
+    /// under a permissive policy. It additionally has to be made by a trusted
+    /// key when the policy lists keys, and it is mandatory when
+    /// `require_signatures` is set or the plugin entry restricts `keys`.
+    pub fn verify_bundle(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        signing_digest: &str,
+        signature: Option<&PluginSignature>,
+    ) -> Result<(), PluginRuntimeError> {
+        self.verify_digest(id, fingerprint)?;
+        let entry = self.entries.get(id);
+        let restricted_keys = entry.and_then(|entry| entry.keys.as_deref());
+        let signature_required = self.require_signatures || restricted_keys.is_some();
+        let Some(signature) = signature else {
+            return if signature_required {
+                Err(PluginRuntimeError::Untrusted(format!(
+                    "plugin `{id}` has no signature but the trust policy requires one"
+                )))
+            } else {
+                Ok(())
+            };
+        };
+        verify_plugin_signature(signature, signing_digest)?;
+        if let Some(restricted) = restricted_keys {
+            if !restricted.iter().any(|key| key == &signature.key_id) {
+                return Err(PluginRuntimeError::Untrusted(format!(
+                    "plugin `{id}` is signed by key `{}` which is not allowed for this plugin",
+                    signature.key_id
+                )));
+            }
+            return Ok(());
+        }
+        if !self.trusted_keys.is_empty() {
+            let Some(trusted) = self.trusted_keys.get(&signature.key_id) else {
+                return Err(PluginRuntimeError::Untrusted(format!(
+                    "plugin `{id}` is signed by key `{}` which is not listed in trusted_keys",
+                    signature.key_id
+                )));
+            };
+            if trusted.public_key != signature.public_key {
+                return Err(PluginRuntimeError::Untrusted(format!(
+                    "plugin `{id}` signature public key does not match trusted key `{}`",
+                    signature.key_id
+                )));
+            }
         }
         Ok(())
     }
@@ -602,6 +942,17 @@ impl PluginStore {
                     manifest.id
                 )));
             }
+            // Loading a plugin is a trust decision: enforce digest pinning and
+            // the signature policy here, so every dispatch path that discovers
+            // plugins is protected without a separate call.
+            let files = collect_bundle_files(&path)?;
+            let identity = BundleIdentity::compute(&files, &manifest)?;
+            self.trust.verify_bundle(
+                &manifest.id,
+                &identity.fingerprint,
+                &identity.signing_digest,
+                manifest.signature.as_ref(),
+            )?;
             plugins.push(InstalledPlugin {
                 manifest,
                 directory: path,
@@ -637,8 +988,13 @@ impl PluginStore {
             )));
         }
         let files = collect_bundle_files(&bundle)?;
-        let source_fingerprint = fingerprint_files(&files)?;
-        self.trust.verify(&manifest.id, &source_fingerprint)?;
+        let source_identity = BundleIdentity::compute(&files, &manifest)?;
+        self.trust.verify_bundle(
+            &manifest.id,
+            &source_identity.fingerprint,
+            &source_identity.signing_digest,
+            manifest.signature.as_ref(),
+        )?;
         let destination = self.root.join(&manifest.id);
         if destination.exists() {
             let metadata = std::fs::symlink_metadata(&destination)?;
@@ -664,7 +1020,7 @@ impl PluginStore {
                 std::fs::copy(source, &target)?;
             }
             let staged_fingerprint = fingerprint_files(&collect_bundle_files(&staging)?)?;
-            if staged_fingerprint != source_fingerprint {
+            if staged_fingerprint != source_identity.fingerprint {
                 return Err(PluginRuntimeError::InvalidManifest(
                     "plugin bundle changed while it was being installed".to_string(),
                 ));
@@ -814,6 +1170,17 @@ impl PluginStore {
                 "{id} has no retained version to roll back to"
             )));
         };
+        // A retained bundle becomes installed code, so it has to satisfy the
+        // current trust policy before the rename, not after it.
+        let previous_manifest = read_manifest(&previous.directory.join(PLUGIN_MANIFEST_FILE))?;
+        let previous_files = collect_bundle_files(&previous.directory)?;
+        let previous_identity = BundleIdentity::compute(&previous_files, &previous_manifest)?;
+        self.trust.verify_bundle(
+            id,
+            &previous_identity.fingerprint,
+            &previous_identity.signing_digest,
+            previous_manifest.signature.as_ref(),
+        )?;
         let nonce = unique_suffix();
         let parked = self.root.join(format!(".rollback-{id}-{nonce}"));
         std::fs::rename(&destination, &parked)?;
@@ -1237,7 +1604,6 @@ impl Drop for PluginProcess {
 }
 
 fn fingerprint_files(files: &[(String, PathBuf, u64)]) -> Result<String, PluginRuntimeError> {
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     for (relative, path, size) in files {
         hasher.update(relative.as_bytes());
@@ -1246,6 +1612,63 @@ fn fingerprint_files(files: &[(String, PathBuf, u64)]) -> Result<String, PluginR
         hasher.update(std::fs::read(path)?);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Canonical bytes of a manifest with its `signature` field removed. The
+/// signature cannot cover itself, so it is excluded from the signing digest.
+fn canonical_manifest_for_signing(
+    manifest: &DynamicPluginManifest,
+) -> Result<Vec<u8>, PluginRuntimeError> {
+    let mut unsigned = manifest.clone();
+    unsigned.signature = None;
+    serde_json::to_vec(&unsigned).map_err(|error| {
+        PluginRuntimeError::InvalidManifest(format!(
+            "plugin manifest could not be canonicalized for signing: {error}"
+        ))
+    })
+}
+
+/// Integrity digest and signing digest of one bundle, computed from a single
+/// read of each file so both describe exactly the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleIdentity {
+    /// SHA-256 over the raw bundle files (the digest-pinning identity).
+    pub fingerprint: String,
+    /// SHA-256 over the bundle with `plugin.json` replaced by its canonical
+    /// unsigned manifest (the digest an Ed25519 signature covers).
+    pub signing_digest: String,
+}
+
+impl BundleIdentity {
+    fn compute(
+        files: &[(String, PathBuf, u64)],
+        manifest: &DynamicPluginManifest,
+    ) -> Result<Self, PluginRuntimeError> {
+        let canonical_manifest = canonical_manifest_for_signing(manifest)?;
+        let mut fingerprint = Sha256::new();
+        let mut signing = Sha256::new();
+        signing.update(PLUGIN_SIGNING_DIGEST_DOMAIN);
+        for (relative, path, size) in files {
+            let contents = std::fs::read(path)?;
+            fingerprint.update(relative.as_bytes());
+            fingerprint.update([0]);
+            fingerprint.update(size.to_le_bytes());
+            fingerprint.update(&contents);
+            signing.update(relative.as_bytes());
+            signing.update([0]);
+            if relative == PLUGIN_MANIFEST_FILE {
+                signing.update((canonical_manifest.len() as u64).to_le_bytes());
+                signing.update(&canonical_manifest);
+            } else {
+                signing.update(size.to_le_bytes());
+                signing.update(&contents);
+            }
+        }
+        Ok(Self {
+            fingerprint: hex::encode(fingerprint.finalize()),
+            signing_digest: hex::encode(signing.finalize()),
+        })
+    }
 }
 
 /// SHA-256 identity of an installed plugin bundle for provenance records.
@@ -1257,9 +1680,32 @@ pub fn bundle_fingerprint(plugin: &InstalledPlugin) -> Result<String, PluginRunt
     fingerprint_files(&files)
 }
 
+/// SHA-256 digest covered by a bundle signature.
+///
+/// It commits to every file in the bundle (path, length and contents) and to
+/// the canonical manifest with the `signature` field itself excluded. A
+/// matching digest never proves authenticity; it only proves which bytes a
+/// signature was checked against.
+pub fn bundle_signing_digest(bundle: &Path) -> Result<String, PluginRuntimeError> {
+    bundle_identity(bundle).map(|identity| identity.signing_digest)
+}
+
+/// Integrity digest and signing digest of a bundle directory.
+pub fn bundle_identity(bundle: &Path) -> Result<BundleIdentity, PluginRuntimeError> {
+    let manifest = read_manifest(&bundle.join(PLUGIN_MANIFEST_FILE))?;
+    let files = collect_bundle_files(bundle)?;
+    BundleIdentity::compute(&files, &manifest)
+}
+
 impl InstalledPlugin {
     /// SHA-256 identity of this installed bundle (integrity, not authenticity).
     pub fn fingerprint(&self) -> Result<String, PluginRuntimeError> {
         bundle_fingerprint(self)
+    }
+
+    /// SHA-256 digest covered by this bundle's Ed25519 signature.
+    pub fn signing_digest(&self) -> Result<String, PluginRuntimeError> {
+        let files = collect_bundle_files(&self.directory)?;
+        BundleIdentity::compute(&files, &self.manifest).map(|identity| identity.signing_digest)
     }
 }

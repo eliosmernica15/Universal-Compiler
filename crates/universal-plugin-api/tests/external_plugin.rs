@@ -2,15 +2,15 @@ use universal_plugin_api::{
     validate_generated_files, validate_manifest, BuildProvider, CommandPlan, CommandPurpose,
     Dependency, DependencyMapper, DependencyResolution, FormatterProvider, FrameworkDetection,
     FrameworkFrontend, GeneratedFile, LanguageFrontend, Plugin, PluginError, PluginKind,
-    PluginManifest, PluginTrust, ProjectSnapshot, SourceFile, StagedFile, TargetBackend,
-    ValidationDiagnostic, ValidationReport, ValidationSeverity, ValidationStatus, Validator,
-    PLUGIN_API_VERSION,
+    PluginManifest, PluginSignature, PluginTrust, ProjectSnapshot, SourceFile, StagedFile,
+    TargetBackend, ValidationDiagnostic, ValidationReport, ValidationSeverity, ValidationStatus,
+    Validator, PLUGIN_API_VERSION, PLUGIN_SIGNATURE_ALGORITHM,
 };
 use universal_plugin_conformance::{
     check_backend, check_build_provider, check_dependency_mapper, check_formatter_provider,
-    check_framework_frontend, check_frontend, check_validator, BackendCase, BackendExpectation,
-    BuildProviderCase, DependencyCase, ExpectedOutput, ExpectedPluginError, FormatterProviderCase,
-    FrameworkCase, FrontendCase, FrontendExpectation, ValidatorCase,
+    check_framework_frontend, check_frontend, check_signature, check_validator, BackendCase,
+    BackendExpectation, BuildProviderCase, DependencyCase, ExpectedOutput, ExpectedPluginError,
+    FormatterProviderCase, FrameworkCase, FrontendCase, FrontendExpectation, ValidatorCase,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -509,6 +509,25 @@ fn independent_validator_passes_the_public_contract_and_rejects_spoofed_paths() 
         }],
     };
     assert!(report.blocks_publication());
+}
+
+#[test]
+fn independent_plugin_signature_satisfies_the_public_signing_contract() {
+    let key_id = "a".repeat(64);
+    let signature = PluginSignature {
+        algorithm: PLUGIN_SIGNATURE_ALGORITHM.to_string(),
+        key_id: key_id.clone(),
+        public_key: "b".repeat(64),
+        signature: "c".repeat(128),
+    };
+    signature.validate_format().unwrap();
+    check_signature(Some(&signature), std::slice::from_ref(&key_id), true).unwrap();
+    assert!(check_signature(None, &[], true).is_err());
+    assert!(check_signature(Some(&signature), &["d".repeat(64)], false).is_err());
+
+    let serialized = serde_json::to_value(&signature).unwrap();
+    assert_eq!(serialized["algorithm"], "ed25519");
+    assert_eq!(serialized["key_id"], key_id);
 }
 
 #[test]

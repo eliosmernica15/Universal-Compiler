@@ -512,3 +512,168 @@ fn a_failed_job_can_be_retried_in_the_same_server_session() {
     server.shutdown();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+const MODULE_SPEC: &str = "schema_version = 1\n[project]\nname = \"mcp-module-dispatch\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"rust\"\nframework = \"module\"\nplatform = \"library\"\n[output]\nstrategy = \"new-directory\"\n";
+
+#[test]
+fn module_job_dispatches_an_explicit_source_language() {
+    let root = temporary_root();
+    let state_root = root.join(".test-user-state");
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("calc.py"),
+        "def double(value: int) -> int:\n    return value * 2\n",
+    )
+    .unwrap();
+
+    let mut server = spawn_server(&root, &state_root, true);
+    let started = call_tool(
+        &mut server.stdin,
+        &mut server.reader,
+        2,
+        "universal_start_conversion",
+        serde_json::json!({
+            "source":"source",
+            "output":"generated",
+            "toml":MODULE_SPEC,
+            "source_language":"python"
+        }),
+    );
+    let started = &started["result"]["structuredContent"];
+    assert_eq!(started["ok"], true, "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    let mut id = 2;
+    let terminal = wait_for_terminal_job(&mut server, &mut id, &job_id);
+    assert_eq!(terminal["job"]["status"], "succeeded", "{terminal}");
+
+    id += 1;
+    let result = call_tool(
+        &mut server.stdin,
+        &mut server.reader,
+        id,
+        "universal_get_job_result",
+        serde_json::json!({"job_id":job_id}),
+    );
+    let result = &result["result"]["structuredContent"]["result"];
+    assert_eq!(result["target"], "rust-module", "{result}");
+    assert!(
+        result["output_cache_status"].is_string(),
+        "per-file cache status must be reported: {result}"
+    );
+    assert!(
+        result["output_cache_files"]
+            .as_array()
+            .is_some_and(|files| !files.is_empty()),
+        "per-file cache decisions must be reported: {result}"
+    );
+    let output = root.join("generated");
+    assert!(output.join("backend/calc.rs").is_file());
+    assert!(output.join("backend/lib.rs").is_file());
+    server.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn module_job_rejects_undispatchable_plugin_arguments_with_structured_errors() {
+    let root = temporary_root();
+    let state_root = root.join(".test-user-state");
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("models.ts"),
+        "export interface Model { id: string; }\n",
+    )
+    .unwrap();
+    let mut server = spawn_server(&root, &state_root, true);
+    let mut id = 1;
+    let start = |server: &mut ServerHandle, id: &mut u64, arguments: serde_json::Value| {
+        *id += 1;
+        let response = call_tool(
+            &mut server.stdin,
+            &mut server.reader,
+            *id,
+            "universal_start_conversion",
+            arguments,
+        );
+        response["result"]["structuredContent"].clone()
+    };
+
+    // DTO conversion has no plugin stage.
+    let dto = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"dto-generated","toml":DTO_SPEC,
+            "validator_plugin":"missing-validator"
+        }),
+    );
+    assert_eq!(dto["code"], "unsupported_job", "{dto}");
+
+    // Unknown installed-plugin IDs are rejected before a job exists.
+    let unknown = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"module-generated","toml":MODULE_SPEC,
+            "frontend_plugin":"missing-frontend"
+        }),
+    );
+    assert_eq!(unknown["code"], "plugin_not_found", "{unknown}");
+
+    // Two arguments cannot both select the source frontend.
+    let conflicting = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"module-generated","toml":MODULE_SPEC,
+            "source_language":"python","frontend_plugin":"missing-frontend"
+        }),
+    );
+    assert_eq!(conflicting["code"], "invalid_arguments", "{conflicting}");
+
+    // A dynamic target without a matching backend_plugin cannot be dispatched.
+    let plugin_spec = MODULE_SPEC.replace(
+        "language = \"rust\"\nframework = \"module\"",
+        "language = \"python\"\nframework = \"plugin:missing-backend\"",
+    );
+    let unavailable = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"module-generated","toml":plugin_spec
+        }),
+    );
+    assert_eq!(
+        unavailable["code"], "plugin_dispatch_unavailable",
+        "{unavailable}"
+    );
+
+    // An unknown backend ID for that target is rejected as not installed.
+    let unknown_backend = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"module-generated","toml":plugin_spec,
+            "backend_plugin":"missing-backend"
+        }),
+    );
+    assert_eq!(
+        unknown_backend["code"], "plugin_not_found",
+        "{unknown_backend}"
+    );
+
+    // A backend ID that does not match the spec target is rejected.
+    let mismatched = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"module-generated","toml":plugin_spec,
+            "backend_plugin":"other-backend"
+        }),
+    );
+    assert_eq!(mismatched["code"], "invalid_arguments", "{mismatched}");
+
+    server.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
+}

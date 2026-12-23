@@ -205,6 +205,42 @@ pub(crate) fn module_cache_snapshots() -> Vec<crate::CacheSnapshot> {
             schema_version: disk.schema_version,
         });
     }
+    {
+        let entries = module_file_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshots.push(crate::CacheSnapshot {
+            name: "module-files".to_string(),
+            persistent: false,
+            entries: entries.len(),
+            bytes: entries.iter().map(|entry| entry.serialized_size).sum(),
+            max_entries: MAX_MODULE_FILE_CACHE_ENTRIES,
+            max_bytes: MAX_MODULE_FILE_CACHE_BYTES,
+            hits: crate::CacheCounters::value(&MODULE_FILE_COUNTERS.hits),
+            misses: crate::CacheCounters::value(&MODULE_FILE_COUNTERS.misses),
+            bypassed: crate::CacheCounters::value(&MODULE_FILE_COUNTERS.bypassed),
+            evicted: crate::CacheCounters::value(&MODULE_FILE_COUNTERS.evicted),
+            corrupted: crate::CacheCounters::value(&MODULE_FILE_COUNTERS.corrupted),
+            schema_version: MODULE_FILE_CACHE_SCHEMA_VERSION,
+        });
+    }
+    {
+        let disk = module_file_disk_snapshot();
+        snapshots.push(crate::CacheSnapshot {
+            name: "module-files-disk".to_string(),
+            persistent: true,
+            entries: disk.entries,
+            bytes: disk.bytes.min(usize::MAX as u64) as usize,
+            max_entries: disk.max_entries,
+            max_bytes: disk.max_bytes.min(usize::MAX as u64) as usize,
+            hits: crate::CacheCounters::value(&MODULE_FILE_DISK_COUNTERS.hits),
+            misses: crate::CacheCounters::value(&MODULE_FILE_DISK_COUNTERS.misses),
+            bypassed: crate::CacheCounters::value(&MODULE_FILE_DISK_COUNTERS.bypassed),
+            evicted: crate::CacheCounters::value(&MODULE_FILE_DISK_COUNTERS.evicted),
+            corrupted: crate::CacheCounters::value(&MODULE_FILE_DISK_COUNTERS.corrupted),
+            schema_version: disk.schema_version,
+        });
+    }
     snapshots
 }
 
@@ -220,6 +256,13 @@ pub(crate) fn clear_module_caches() -> usize {
     }
     {
         let mut entries = module_output_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        removed += entries.len();
+        entries.clear();
+    }
+    {
+        let mut entries = module_file_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         removed += entries.len();
@@ -300,6 +343,7 @@ fn extract_module_ir_cached(
     let ir = match language {
         "python" => universal_project::extract_python_semantic_ir(sources)?,
         "go" => universal_project::extract_go_semantic_ir(sources)?,
+        "java" => universal_project::extract_java_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
     let digest = ir_digest(&ir).map_err(|error| {
@@ -842,14 +886,42 @@ fn enforce_module_output_disk_bounds(entries_root: &Path) -> usize {
     removed
 }
 
-/// Key for one target's generated file set.
+/// Digest of the per-target key material shared by whole-target and per-file
+/// output keys.
 ///
 /// Material: cache-key schema, compiler/IR/plugin-API environment, project name,
-/// output strategy, the whole-IR digest (file contents and every transitive
-/// dependency), IR schema/version, target role and configuration, and the
+/// output strategy, IR schema/version, target role and configuration, and the
 /// identity/version/bundle digest of every plugin that can influence output.
-/// Toolchain identity is deliberately absent: generation is pure IR-to-text and
-/// never invokes a target toolchain, so the output cannot depend on it.
+/// Source content is bound by the caller: the whole-target key adds the source
+/// fingerprint and IR digest, while a per-file key adds that file's own
+/// dependency-aware module input digest. Toolchain identity is deliberately
+/// absent: generation is pure IR-to-text and never invokes a target toolchain,
+/// so the output cannot depend on it.
+fn module_output_base_digest(
+    spec: &ArchitectureSpec,
+    role: &str,
+    target: &ModuleTarget,
+    ir: &SemanticIr,
+    plugin_identity: &serde_json::Value,
+) -> Result<String, ApplicationError> {
+    let material = serde_json::json!({
+        "schema_version": MODULE_OUTPUT_CACHE_SCHEMA_VERSION,
+        "environment": crate::cache_environment(),
+        "project_name": spec.project_name,
+        "output_strategy": spec.output_strategy,
+        "ir_schema_version": ir.metadata.schema_version,
+        "ir_version": ir.metadata.ir_version,
+        "role": role,
+        "target": target.target_id(),
+        "target_spec": spec.targets.get(role),
+        "plugins": plugin_identity,
+    });
+    let bytes = serde_json::to_vec(&material)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Key for one target's complete generated file set.
 fn module_output_cache_key(
     spec: &ArchitectureSpec,
     role: &str,
@@ -859,26 +931,746 @@ fn module_output_cache_key(
     ir_digest: &str,
     plugin_identity: &serde_json::Value,
 ) -> Result<String, ApplicationError> {
-    let material = serde_json::json!({
-        "schema_version": MODULE_OUTPUT_CACHE_SCHEMA_VERSION,
-        "environment": crate::cache_environment(),
-        "project_name": spec.project_name,
-        "output_strategy": spec.output_strategy,
-        "source_fingerprint": source_fingerprint,
-        // The whole-IR digest covers every module's content, so it is also the
-        // aggregate of all relevant transitive dependency digests.
-        "dependency_digests": "covered by ir_digest",
-        "ir_schema_version": ir.metadata.schema_version,
-        "ir_version": ir.metadata.ir_version,
-        "ir_digest": ir_digest,
-        "role": role,
-        "target": target.target_id(),
-        "target_spec": spec.targets.get(role),
-        "plugins": plugin_identity,
+    let base = module_output_base_digest(spec, role, target, ir, plugin_identity)?;
+    Ok(sha256_hex(
+        format!("{base}\0{source_fingerprint}\0{ir_digest}").as_bytes(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Per-file incremental output reuse
+// ---------------------------------------------------------------------------
+
+/// In-memory per-file key layout. Bump when the material mixed into a key changes.
+const MODULE_FILE_CACHE_SCHEMA_VERSION: u32 = 1;
+const MAX_MODULE_FILE_CACHE_ENTRIES: usize = 512;
+const MAX_MODULE_FILE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// On-disk per-file entry layout. Bump when the stored entry shape changes.
+const MODULE_FILE_DISK_SCHEMA_VERSION: u32 = 1;
+const MAX_MODULE_FILE_DISK_ENTRIES: usize = 1024;
+const MAX_MODULE_FILE_DISK_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MODULE_FILE_DISK_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MODULE_FILE_DISK_SCAN_ENTRIES: usize = 20_000;
+
+/// One reused generated file plus the digest that must still match its
+/// contents before reuse.
+struct ModuleFileCacheEntry {
+    key: String,
+    relative_path: String,
+    contents: String,
+    contents_digest: String,
+    serialized_size: usize,
+}
+
+static MODULE_FILE_CACHE: OnceLock<Mutex<VecDeque<ModuleFileCacheEntry>>> = OnceLock::new();
+static MODULE_FILE_COUNTERS: crate::CacheCounters = crate::CacheCounters::new();
+/// Counters for the persistent level only; the in-memory row reports the rest.
+static MODULE_FILE_DISK_COUNTERS: crate::CacheCounters = crate::CacheCounters::new();
+
+fn module_file_cache() -> &'static Mutex<VecDeque<ModuleFileCacheEntry>> {
+    MODULE_FILE_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn module_file_entry_size(relative_path: &str, contents: &str) -> usize {
+    relative_path.len().saturating_add(contents.len())
+}
+
+/// Adds one verified file to the bounded in-memory deque without counting it as
+/// a cache miss (a disk hit or a corruption repair already counted its own).
+fn module_file_memory_insert(key: String, relative_path: String, contents: String) {
+    let serialized_size = module_file_entry_size(&relative_path, &contents);
+    if serialized_size > MAX_MODULE_FILE_CACHE_BYTES {
+        return;
+    }
+    let contents_digest = sha256_hex(contents.as_bytes());
+    let mut entries = module_file_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+        entries.remove(position);
+    }
+    let mut total_size = entries
+        .iter()
+        .map(|entry| entry.serialized_size)
+        .sum::<usize>();
+    while entries.len() >= MAX_MODULE_FILE_CACHE_ENTRIES
+        || total_size.saturating_add(serialized_size) > MAX_MODULE_FILE_CACHE_BYTES
+    {
+        let Some(evicted) = entries.pop_front() else {
+            break;
+        };
+        total_size = total_size.saturating_sub(evicted.serialized_size);
+        crate::CacheCounters::record(&MODULE_FILE_COUNTERS.evicted);
+    }
+    entries.push_back(ModuleFileCacheEntry {
+        key,
+        relative_path,
+        contents,
+        contents_digest,
+        serialized_size,
     });
-    let bytes = serde_json::to_vec(&material)
+}
+
+/// Looks up one generated file and verifies its path and content digest before
+/// reuse. A corrupted entry is discarded, never returned.
+fn module_file_cache_lookup(key: &str, relative_path: &str) -> Option<String> {
+    {
+        let mut entries = module_file_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+            let entry = entries.remove(position)?;
+            let intact = entry.relative_path == relative_path
+                && entry.contents_digest == sha256_hex(entry.contents.as_bytes());
+            if intact {
+                let contents = entry.contents.clone();
+                entries.push_back(entry);
+                crate::CacheCounters::record(&MODULE_FILE_COUNTERS.hits);
+                return Some(contents);
+            }
+            crate::CacheCounters::record(&MODULE_FILE_COUNTERS.corrupted);
+        }
+    }
+    let contents = module_file_disk_lookup(key, relative_path)?;
+    module_file_memory_insert(key.to_string(), relative_path.to_string(), contents.clone());
+    Some(contents)
+}
+
+fn module_file_cache_store(key: String, relative_path: String, contents: String) {
+    if module_file_entry_size(&relative_path, &contents) > MAX_MODULE_FILE_CACHE_BYTES {
+        crate::CacheCounters::record(&MODULE_FILE_COUNTERS.bypassed);
+        return;
+    }
+    module_file_disk_store(&key, &relative_path, &contents);
+    module_file_memory_insert(key, relative_path, contents);
+    crate::CacheCounters::record(&MODULE_FILE_COUNTERS.misses);
+}
+
+/// Removes one file entry from both levels. Used when a backend emits a file the
+/// incremental plan did not predict: the next run must regenerate the whole
+/// target instead of trusting the plan's file set.
+fn module_file_cache_invalidate(key: &str) {
+    let mut entries = module_file_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.retain(|entry| entry.key != key);
+    let path = module_file_disk_entry_path(key);
+    let _ = fs::remove_file(path);
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ModuleFileDiskEntry {
+    schema_version: u32,
+    key: String,
+    relative_path: String,
+    contents_digest: String,
+    contents: String,
+}
+
+fn module_file_disk_root() -> std::path::PathBuf {
+    module_output_disk_root().join("files")
+}
+
+fn module_file_disk_entries_root() -> std::path::PathBuf {
+    module_file_disk_root().join("v1")
+}
+
+fn module_file_disk_schema_path() -> std::path::PathBuf {
+    module_file_disk_root().join("schema.json")
+}
+
+fn module_file_disk_schema_status() -> &'static str {
+    match fs::read(module_file_disk_schema_path()) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64)
+            }) {
+            Some(version) if version == u64::from(MODULE_FILE_DISK_SCHEMA_VERSION) => "current",
+            Some(version) if version < u64::from(MODULE_FILE_DISK_SCHEMA_VERSION) => "stale",
+            Some(_) => "future",
+            None => "unreadable",
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(_) => "unreadable",
+    }
+}
+
+pub fn module_file_disk_snapshot() -> ModuleOutputDiskSnapshot {
+    let entries = scan_module_file_disk_entries(&module_file_disk_entries_root());
+    ModuleOutputDiskSnapshot {
+        root: module_file_disk_root().to_string_lossy().into_owned(),
+        schema_version: MODULE_FILE_DISK_SCHEMA_VERSION,
+        schema_status: module_file_disk_schema_status().to_string(),
+        entries: entries.len(),
+        bytes: entries.iter().map(|entry| entry.1).sum(),
+        max_entries: MAX_MODULE_FILE_DISK_ENTRIES,
+        max_bytes: MAX_MODULE_FILE_DISK_BYTES,
+    }
+}
+
+/// Persistent per-file entries in eviction order (oldest first).
+pub fn module_file_disk_entries() -> Vec<ModuleOutputDiskEntryInfo> {
+    scan_module_file_disk_entries(&module_file_disk_entries_root())
+        .into_iter()
+        .map(
+            |(path, bytes, modified_unix_seconds)| ModuleOutputDiskEntryInfo {
+                key: path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                bytes,
+                modified_unix_seconds,
+            },
+        )
+        .collect()
+}
+
+/// Applies the on-disk schema policy: missing initializes, stale discards,
+/// future/unreadable bypasses rather than guessing at an unknown layout.
+fn migrate_module_file_disk_schema() -> bool {
+    let root = module_file_disk_root();
+    let write_marker = || {
+        let _ = fs::create_dir_all(&root);
+        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": MODULE_FILE_DISK_SCHEMA_VERSION,
+            "description": "UNIVERSAL persistent per-file module output cache schema"
+        }))
+        .unwrap_or_default();
+        fs::write(module_file_disk_schema_path(), bytes).is_ok()
+    };
+    match module_file_disk_schema_status() {
+        "current" => true,
+        "missing" => write_marker(),
+        "stale" => {
+            let _ = fs::remove_dir_all(root.join("v1"));
+            write_marker()
+        }
+        _ => false,
+    }
+}
+
+fn module_file_disk_entry_path(key: &str) -> std::path::PathBuf {
+    module_file_disk_entries_root().join(format!("{key}.json"))
+}
+
+fn module_file_disk_lookup(key: &str, relative_path: &str) -> Option<String> {
+    let counters = &MODULE_FILE_DISK_COUNTERS;
+    if !migrate_module_file_disk_schema() {
+        crate::CacheCounters::record(&counters.bypassed);
+        return None;
+    }
+    let path = module_file_disk_entry_path(key);
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            crate::CacheCounters::record(&counters.corrupted);
+            return None;
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_MODULE_FILE_DISK_ENTRY_BYTES {
+        let _ = fs::remove_file(&path);
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    }
+    let Some(entry) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ModuleFileDiskEntry>(&bytes).ok())
+    else {
+        let _ = fs::remove_file(&path);
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    };
+    let intact = entry.schema_version == MODULE_FILE_DISK_SCHEMA_VERSION
+        && entry.key == key
+        && entry.relative_path == relative_path
+        && entry.contents_digest == sha256_hex(entry.contents.as_bytes());
+    if !intact {
+        let _ = fs::remove_file(&path);
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    }
+    crate::CacheCounters::record(&counters.hits);
+    Some(entry.contents)
+}
+
+fn module_file_disk_store(key: &str, relative_path: &str, contents: &str) {
+    let counters = &MODULE_FILE_DISK_COUNTERS;
+    if module_file_entry_size(relative_path, contents) as u64 > MAX_MODULE_FILE_DISK_ENTRY_BYTES {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    if !migrate_module_file_disk_schema() {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    let entry = ModuleFileDiskEntry {
+        schema_version: MODULE_FILE_DISK_SCHEMA_VERSION,
+        key: key.to_string(),
+        relative_path: relative_path.to_string(),
+        contents_digest: sha256_hex(contents.as_bytes()),
+        contents: contents.to_string(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        crate::CacheCounters::record(&counters.corrupted);
+        return;
+    };
+    if bytes.len() as u64 > MAX_MODULE_FILE_DISK_ENTRY_BYTES {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    let entries_root = module_file_disk_entries_root();
+    if fs::create_dir_all(&entries_root).is_err() {
+        return;
+    }
+    let destination = module_file_disk_entry_path(key);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = entries_root.join(format!("{key}.json.tmp-{}-{nonce}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        match fs::rename(&temporary, &destination) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&destination)?;
+                fs::rename(&temporary, &destination)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return;
+    }
+    enforce_module_file_disk_bounds(&entries_root);
+}
+
+/// Bounded scan of disk entries: `(path, bytes, modified seconds)` oldest first.
+fn scan_module_file_disk_entries(entries_root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
+    let mut entries = Vec::new();
+    let Ok(directory) = fs::read_dir(entries_root) else {
+        return entries;
+    };
+    for entry in directory.flatten().take(MAX_MODULE_FILE_DISK_SCAN_ENTRIES) {
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(".json") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_secs());
+        entries.push((entry.path(), metadata.len(), modified));
+    }
+    entries.sort_by(|left, right| {
+        left.2
+            .cmp(&right.2)
+            .then_with(|| left.0.file_name().cmp(&right.0.file_name()))
+    });
+    entries
+}
+
+fn cleanup_stale_module_file_disk_temporaries(entries_root: &Path) {
+    let Ok(directory) = fs::read_dir(entries_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in directory.flatten().take(MAX_MODULE_FILE_DISK_SCAN_ENTRIES) {
+        let name = entry.file_name();
+        if !name.to_string_lossy().contains(".json.tmp-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age.as_secs() > 3600);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn enforce_module_file_disk_bounds(entries_root: &Path) -> usize {
+    cleanup_stale_module_file_disk_temporaries(entries_root);
+    let mut entries = scan_module_file_disk_entries(entries_root);
+    let mut total_bytes = entries.iter().map(|entry| entry.1).sum::<u64>();
+    let mut removed = 0;
+    while entries.len() > MAX_MODULE_FILE_DISK_ENTRIES || total_bytes > MAX_MODULE_FILE_DISK_BYTES {
+        let Some((path, bytes, _)) = entries.first().cloned() else {
+            break;
+        };
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+        entries.remove(0);
+    }
+    for _ in 0..removed {
+        crate::CacheCounters::record(&MODULE_FILE_DISK_COUNTERS.evicted);
+    }
+    removed
+}
+
+/// Per-conversion identity shared by every per-file cache key.
+struct ModuleFileKeyMaterial {
+    /// Digest of everything that is not the per-file input: versions,
+    /// environment identity, target configuration and plugin identity.
+    base_digest: String,
+    /// Whole-IR digest: the input of aggregate files and the fallback.
+    ir_digest: String,
+    /// Module name -> digest over its own content and every transitively
+    /// referenced module's content.
+    module_inputs: BTreeMap<String, String>,
+}
+
+impl ModuleFileKeyMaterial {
+    /// A file's key binds its path, its owning module (or aggregate role) and
+    /// that module's dependency-aware input digest.
+    fn file_key(&self, relative_path: &str, owner: Option<&str>) -> String {
+        let input = owner
+            .and_then(|owner| self.module_inputs.get(owner).map(String::as_str))
+            .unwrap_or(self.ir_digest.as_str());
+        sha256_hex(
+            format!(
+                "{}\0{}\0{}\0{}",
+                self.base_digest,
+                relative_path,
+                owner.unwrap_or("-"),
+                input
+            )
+            .as_bytes(),
+        )
+    }
+}
+
+/// Dependency-aware module digests for per-file invalidation.
+struct ModuleIncrementalIndex {
+    /// Module name -> digest over its own content and every transitively
+    /// referenced module's content.
+    module_inputs: BTreeMap<String, String>,
+}
+
+/// Digests each module and folds in every module it transitively references
+/// (through declarations' named type/expression references, which are exactly
+/// the cross-module imports the backends emit). A changed module therefore
+/// invalidates itself and every dependent file, while unrelated modules keep
+/// their keys.
+fn module_incremental_index(ir: &SemanticIr) -> Result<ModuleIncrementalIndex, ApplicationError> {
+    let value = serde_json::to_value(ir)
         .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
-    Ok(sha256_hex(&bytes))
+    let metadata = serde_json::to_vec(value.get("metadata").unwrap_or(&serde_json::Value::Null))
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    let mut module_digests = BTreeMap::new();
+    for module in value
+        .get("modules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = module
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let bytes = serde_json::to_vec(module)
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+        let mut hasher = Sha256::new();
+        hasher.update(&metadata);
+        hasher.update([0]);
+        hasher.update(&bytes);
+        module_digests.insert(name, hex::encode(hasher.finalize()));
+    }
+    let symbols = module_symbols(ir);
+    let mut direct = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for module in &ir.modules {
+        let mut references = BTreeSet::new();
+        for declaration in &module.declarations {
+            collect_declaration_references(declaration, &mut references);
+        }
+        let dependencies = direct.entry(module.name.as_str()).or_default();
+        for reference in references {
+            if let Some((owner, _)) = symbols.get(&reference) {
+                if owner != &module.name {
+                    dependencies.insert(owner.as_str());
+                }
+            }
+        }
+    }
+    let mut module_inputs = BTreeMap::new();
+    for module in &ir.modules {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![module.name.as_str()];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if let Some(dependencies) = direct.get(current) {
+                stack.extend(dependencies.iter().copied());
+            }
+        }
+        let mut hasher = Sha256::new();
+        for name in seen {
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update(module_digests.get(name).map(String::as_str).unwrap_or(""));
+            hasher.update([0]);
+        }
+        module_inputs.insert(module.name.clone(), hex::encode(hasher.finalize()));
+    }
+    Ok(ModuleIncrementalIndex { module_inputs })
+}
+
+/// One generated file together with the cache key that identifies its content.
+#[derive(Clone)]
+struct PlannedOutputFile {
+    relative_path: String,
+    key: String,
+    /// Module whose declarations the file emits; `None` for aggregate files
+    /// (package markers, module roots) that depend on the whole IR.
+    owner: Option<String>,
+}
+
+/// Reuse state of one target before generation.
+enum TargetOutputCache {
+    /// Per-file reuse for a target whose file set is derived from the IR.
+    Planned {
+        planned: Vec<PlannedOutputFile>,
+        cached: Vec<Option<String>>,
+        /// Modules whose file missed; only those are regenerated.
+        missing_owners: BTreeSet<String>,
+        hits: usize,
+    },
+    /// Whole-target reuse for backends whose file set is only known after
+    /// generation (Go and process-isolated plugin backends).
+    Whole { cached: Option<Vec<GeneratedFile>> },
+}
+
+/// One target's generation outcome.
+enum GeneratedTarget {
+    Reused(Vec<GeneratedFile>),
+    Generated(Vec<GeneratedFile>),
+}
+
+/// Derives the complete file set of a target from the IR without running the
+/// backend, in the exact order the backend emits it. Only the built-in Python
+/// and Rust module targets are planned; other backends keep whole-target reuse
+/// because their file set is not derivable here.
+fn plan_target_outputs(
+    target: &ModuleTarget,
+    ir: &SemanticIr,
+    material: &ModuleFileKeyMaterial,
+) -> Result<Option<Vec<PlannedOutputFile>>, ApplicationError> {
+    let module_paths = |extension: &str| -> Result<BTreeMap<String, String>, ApplicationError> {
+        ir.modules
+            .iter()
+            .map(|module| {
+                module_relative_path(&module.name, extension)
+                    .map(|path| (module.name.clone(), path))
+                    .map_err(|error| ApplicationError::Unsupported(error.to_string()))
+            })
+            .collect()
+    };
+    let missing_path =
+        |name: &str| ApplicationError::Unsupported(format!("module `{name}` has no target path"));
+    match target {
+        ModuleTarget::PythonDataclasses => {
+            let paths = module_paths("py")?;
+            let mut packages = BTreeSet::new();
+            packages.insert("__init__.py".to_string());
+            for path in paths.values() {
+                let components = path.split('/').collect::<Vec<_>>();
+                for depth in 1..components.len() {
+                    packages.insert(format!("{}/__init__.py", components[..depth].join("/")));
+                }
+            }
+            let mut files = packages
+                .into_iter()
+                .map(|package| {
+                    let relative_path = format!("backend/{package}");
+                    let key = material.file_key(&relative_path, None);
+                    PlannedOutputFile {
+                        relative_path,
+                        key,
+                        owner: None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            for module in &ir.modules {
+                let path = paths
+                    .get(&module.name)
+                    .ok_or_else(|| missing_path(&module.name))?;
+                let relative_path = format!("backend/{path}");
+                files.push(PlannedOutputFile {
+                    key: material.file_key(&relative_path, Some(&module.name)),
+                    relative_path,
+                    owner: Some(module.name.clone()),
+                });
+            }
+            Ok(Some(files))
+        }
+        ModuleTarget::RustModule => {
+            let paths = module_paths("rs")?;
+            let relative_path = "backend/lib.rs".to_string();
+            let mut files = vec![PlannedOutputFile {
+                key: material.file_key(&relative_path, None),
+                relative_path,
+                owner: None,
+            }];
+            for module in &ir.modules {
+                let path = paths
+                    .get(&module.name)
+                    .ok_or_else(|| missing_path(&module.name))?;
+                let relative_path = format!("backend/{path}");
+                files.push(PlannedOutputFile {
+                    key: material.file_key(&relative_path, Some(&module.name)),
+                    relative_path,
+                    owner: Some(module.name.clone()),
+                });
+            }
+            Ok(Some(files))
+        }
+        ModuleTarget::GoModule | ModuleTarget::External(_) => Ok(None),
+    }
+}
+
+/// Generates (or fully reuses) one target according to its cache state.
+fn generate_target_output(
+    target: &ModuleTarget,
+    ir: &SemanticIr,
+    external: Option<&dyn ExternalBackend>,
+    cache: &TargetOutputCache,
+) -> Result<GeneratedTarget, PluginError> {
+    match cache {
+        TargetOutputCache::Planned {
+            planned,
+            cached,
+            hits,
+            ..
+        } if *hits == planned.len() => Ok(GeneratedTarget::Reused(
+            planned
+                .iter()
+                .zip(cached)
+                .map(|(file, contents)| GeneratedFile {
+                    relative_path: file.relative_path.clone(),
+                    contents: contents.clone().unwrap_or_default(),
+                })
+                .collect(),
+        )),
+        TargetOutputCache::Planned { missing_owners, .. } => {
+            generate_module_files(target, ir, external, Some(missing_owners))
+                .map(GeneratedTarget::Generated)
+        }
+        TargetOutputCache::Whole {
+            cached: Some(files),
+        } => Ok(GeneratedTarget::Reused(files.clone())),
+        TargetOutputCache::Whole { cached: None } => {
+            generate_module_files(target, ir, external, None).map(GeneratedTarget::Generated)
+        }
+    }
+}
+
+/// Combines fresh backend output with already-reused files, in plan order.
+///
+/// Every planned file is accounted for: reused files come from the cache,
+/// regenerated files replace the cache entry, and a cached entry that disagrees
+/// with fresh generation for the same key is treated as corrupted (the fresh
+/// contents win and the entry is repaired). A file the plan expects but the
+/// backend did not emit is an internal inconsistency and fails loudly.
+fn assemble_planned_output(
+    planned: &[PlannedOutputFile],
+    cached: &[Option<String>],
+    mut generated: Vec<GeneratedFile>,
+    file_statuses: &mut Vec<String>,
+) -> Result<Vec<GeneratedFile>, ApplicationError> {
+    let mut files = Vec::with_capacity(planned.len());
+    for (index, file) in planned.iter().enumerate() {
+        let position = generated
+            .iter()
+            .position(|generated| generated.relative_path == file.relative_path);
+        let fresh = position.map(|position| generated.remove(position));
+        match (cached[index].as_deref(), fresh) {
+            (Some(cached), Some(fresh)) => {
+                if cached == fresh.contents {
+                    files.push(GeneratedFile {
+                        relative_path: file.relative_path.clone(),
+                        contents: cached.to_string(),
+                    });
+                    file_statuses.push(format!("{}:hit", file.relative_path));
+                } else {
+                    // Never publish contents a key claims are current when the
+                    // backend just produced something else.
+                    crate::CacheCounters::record(&MODULE_FILE_COUNTERS.corrupted);
+                    module_file_disk_store(&file.key, &file.relative_path, &fresh.contents);
+                    module_file_memory_insert(
+                        file.key.clone(),
+                        file.relative_path.clone(),
+                        fresh.contents.clone(),
+                    );
+                    files.push(fresh);
+                    file_statuses.push(format!("{}:regenerated", file.relative_path));
+                }
+            }
+            (Some(cached), None) => {
+                files.push(GeneratedFile {
+                    relative_path: file.relative_path.clone(),
+                    contents: cached.to_string(),
+                });
+                file_statuses.push(format!("{}:hit", file.relative_path));
+            }
+            (None, Some(fresh)) => {
+                module_file_cache_store(
+                    file.key.clone(),
+                    file.relative_path.clone(),
+                    fresh.contents.clone(),
+                );
+                files.push(fresh);
+                file_statuses.push(format!("{}:miss", file.relative_path));
+            }
+            (None, None) => {
+                return Err(ApplicationError::Unsupported(format!(
+                    "backend did not generate `{}`, which the incremental output plan expects",
+                    file.relative_path
+                )));
+            }
+        }
+    }
+    if !generated.is_empty() {
+        // A backend emitted files the plan did not predict. Keep them, but drop
+        // every planned entry so the next run regenerates the whole target
+        // instead of a fast-path hit that would silently omit these files.
+        for file in planned {
+            module_file_cache_invalidate(&file.key);
+        }
+        for fresh in generated {
+            file_statuses.push(format!("{}:unplanned-miss", fresh.relative_path));
+            files.push(fresh);
+        }
+    }
+    Ok(files)
 }
 
 impl ModuleTarget {
@@ -4438,7 +5230,14 @@ fn rust_safe_name(name: &str) -> String {
     }
 }
 
-fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+/// Emits the Python package for `ir`. When `only` is set, module files outside
+/// it are skipped: their output is reused from the per-file cache. Names,
+/// symbols and paths are still computed from the whole IR, so a partially
+/// generated target is byte-identical to a clean build.
+fn generate_python_project(
+    ir: &SemanticIr,
+    only: Option<&BTreeSet<String>>,
+) -> Result<Vec<GeneratedFile>, PluginError> {
     let mut renamed = ir.clone();
     universal_core::rename_identifiers(&mut renamed, &python_safe_name);
     let ir = &renamed;
@@ -4477,6 +5276,9 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
         });
     }
     for module in &ir.modules {
+        if only.is_some_and(|only| !only.contains(&module.name)) {
+            continue;
+        }
         let path = paths.get(&module.name).expect("module path is registered");
         let mut lines = vec![
             "from __future__ import annotations".to_string(),
@@ -4748,7 +5550,10 @@ fn emit_rust_declaration(
     Ok(())
 }
 
-fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+fn generate_rust_project(
+    ir: &SemanticIr,
+    only: Option<&BTreeSet<String>>,
+) -> Result<Vec<GeneratedFile>, PluginError> {
     let mut renamed = ir.clone();
     universal_core::rename_identifiers(&mut renamed, &rust_safe_name);
     let ir = &renamed;
@@ -4793,6 +5598,11 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
         root.push(format!("#[path = \"{module_path}\"]"));
         root.push(format!("pub mod {module_name};"));
         root.push(String::new());
+        // The module root above always covers every module; only the module
+        // file itself may be reused from the per-file cache.
+        if only.is_some_and(|only| !only.contains(&module.name)) {
+            continue;
+        }
 
         let mut lines = Vec::new();
         let mut references = std::collections::BTreeSet::new();
@@ -5937,10 +6747,14 @@ fn build_project_inventory(
     })
 }
 
+/// Generates a target's files. `only` restricts per-module file emission to
+/// the listed modules for the built-in Python and Rust targets; aggregate files
+/// are always emitted and other backends always generate everything.
 fn generate_module_files(
     target: &ModuleTarget,
     ir: &SemanticIr,
     external: Option<&dyn ExternalBackend>,
+    only: Option<&BTreeSet<String>>,
 ) -> Result<Vec<GeneratedFile>, PluginError> {
     let validation = ir.validate();
     if !validation.is_valid() {
@@ -5949,8 +6763,8 @@ fn generate_module_files(
         ));
     }
     match target {
-        ModuleTarget::PythonDataclasses => generate_python_project(ir),
-        ModuleTarget::RustModule => generate_rust_project(ir),
+        ModuleTarget::PythonDataclasses => generate_python_project(ir, only),
+        ModuleTarget::RustModule => generate_rust_project(ir, only),
         ModuleTarget::GoModule => crate::go_backend::generate_go_project(ir),
         ModuleTarget::External(id) => {
             let backend = external.ok_or_else(|| {
@@ -5983,6 +6797,8 @@ pub struct ModuleConversionResult {
     pub declaration_count: usize,
     pub ir_cache_status: String,
     pub output_cache_status: String,
+    /// Per-file reuse decision, one `"<role>:<generated path>:<hit|miss|...>"` per file.
+    pub output_cache_files: Vec<String>,
     pub build_status: String,
     pub test_status: String,
     pub dependency_resolver: Option<String>,
@@ -5998,7 +6814,7 @@ impl Serialize for ModuleConversionResult {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ModuleConversionResult", 17)?;
+        let mut state = serializer.serialize_struct("ModuleConversionResult", 18)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("destination", &self.destination)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -6009,6 +6825,7 @@ impl Serialize for ModuleConversionResult {
         state.serialize_field("declaration_count", &self.declaration_count)?;
         state.serialize_field("ir_cache_status", &self.ir_cache_status)?;
         state.serialize_field("output_cache_status", &self.output_cache_status)?;
+        state.serialize_field("output_cache_files", &self.output_cache_files)?;
         state.serialize_field("build_status", &self.build_status)?;
         state.serialize_field("test_status", &self.test_status)?;
         state.serialize_field("dependency_resolver", &self.dependency_resolver)?;
@@ -6188,6 +7005,43 @@ impl UniversalApplication {
                 validator_bundle_digest: None,
             },
             None,
+        )
+    }
+
+    /// Convert with any combination of process-isolated plugins, a bound
+    /// source fingerprint and cancellation hooks. This is the same pipeline as
+    /// the CLI's `convert` dispatch, exposed for long-running callers such as
+    /// MCP conversion jobs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn convert_typescript_module_for_spec_cancellable_with_fingerprint_and_plugins<C, P>(
+        &self,
+        source: &Path,
+        spec: &ArchitectureSpec,
+        destination: &Path,
+        expected_source_fingerprint: &str,
+        plugins: ModulePluginSet<'_>,
+        is_cancelled: C,
+        before_publish: P,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError>
+    where
+        C: Fn() -> bool,
+        P: Fn(),
+    {
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            spec,
+            destination,
+            Some(expected_source_fingerprint),
+            ConversionHooks {
+                is_cancelled: &is_cancelled,
+                before_publish: &before_publish,
+                external_frontend: plugins.frontend,
+                external_resolver: plugins.dependency_resolver,
+                external_validator: plugins.validator,
+                resolver_bundle_digest: plugins.bundle_identity.dependency_resolver,
+                validator_bundle_digest: plugins.bundle_identity.validator,
+            },
+            plugins.backend,
         )
     }
 
@@ -6394,23 +7248,66 @@ impl UniversalApplication {
 
         let mut files = Vec::new();
         let mut report_targets = Vec::new();
-        // Reuse unchanged target output. The key binds source content (via the
-        // whole-IR digest), target configuration, versions and plugin bundle
-        // identities; an entry is only returned after its integrity digests match.
-        let mut cached_outputs = Vec::with_capacity(targets.len());
-        for key in &output_cache_keys {
-            let cached = if output_cache_bypass {
-                crate::CacheCounters::record(&MODULE_OUTPUT_COUNTERS.bypassed);
-                None
-            } else {
-                module_output_cache_lookup(
-                    module_output_cache(),
-                    &MODULE_OUTPUT_COUNTERS,
-                    key,
-                    &ir_digest,
-                )
-            };
-            cached_outputs.push(cached);
+        // Per-file incremental state: the Python and Rust module targets have a
+        // file set derivable from the IR, so every file is reused independently;
+        // other backends keep whole-target reuse (their file set is only known
+        // after generation).
+        let incremental_index = module_incremental_index(&ir)?;
+        let file_materials = targets
+            .iter()
+            .map(|(role, target)| {
+                let base_digest =
+                    module_output_base_digest(spec, role, target, &ir, &plugin_identity)?;
+                Ok(ModuleFileKeyMaterial {
+                    base_digest,
+                    ir_digest: ir_digest.clone(),
+                    module_inputs: incremental_index.module_inputs.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, ApplicationError>>()?;
+        let output_plans = targets
+            .iter()
+            .zip(&file_materials)
+            .map(|((_, target), material)| plan_target_outputs(target, &ir, material))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut target_caches = Vec::with_capacity(targets.len());
+        for (index, plan) in output_plans.iter().enumerate() {
+            match plan {
+                Some(planned) => {
+                    let mut cached = Vec::with_capacity(planned.len());
+                    let mut missing_owners = BTreeSet::new();
+                    let mut hits = 0;
+                    for file in planned {
+                        let value = module_file_cache_lookup(&file.key, &file.relative_path);
+                        if value.is_some() {
+                            hits += 1;
+                        } else if let Some(owner) = &file.owner {
+                            missing_owners.insert(owner.clone());
+                        }
+                        cached.push(value);
+                    }
+                    target_caches.push(TargetOutputCache::Planned {
+                        planned: planned.clone(),
+                        cached,
+                        missing_owners,
+                        hits,
+                    });
+                }
+                None => {
+                    let cached = if output_cache_bypass {
+                        crate::CacheCounters::record(&MODULE_OUTPUT_COUNTERS.bypassed);
+                        None
+                    } else {
+                        module_output_cache_lookup(
+                            module_output_cache(),
+                            &MODULE_OUTPUT_COUNTERS,
+                            &output_cache_keys[index],
+                            &ir_digest,
+                        )
+                    };
+                    target_caches.push(TargetOutputCache::Whole { cached });
+                }
+            }
         }
         // Independent target backends run on separate threads; the results are
         // written in the declared target order so output stays deterministic.
@@ -6424,10 +7321,8 @@ impl UniversalApplication {
                 .iter()
                 .enumerate()
                 .map(|(index, (role, target))| {
-                    let result = match &cached_outputs[index] {
-                        Some(files) => Ok(files.clone()),
-                        None => generate_module_files(target, &ir, external),
-                    };
+                    let result =
+                        generate_target_output(target, &ir, external, &target_caches[index]);
                     (role.clone(), target.clone(), result)
                 })
                 .collect::<Vec<_>>()
@@ -6440,12 +7335,9 @@ impl UniversalApplication {
                         let role = role.clone();
                         let target = target.clone();
                         let ir = &ir;
-                        let cached = cached_outputs[index].as_ref();
+                        let cache = &target_caches[index];
                         scope.spawn(move || {
-                            let result = match cached {
-                                Some(files) => Ok(files.clone()),
-                                None => generate_module_files(&target, ir, None),
-                            };
+                            let result = generate_target_output(&target, ir, None, cache);
                             (role, target, result)
                         })
                     })
@@ -6466,6 +7358,7 @@ impl UniversalApplication {
             })
         };
         let mut output_cache_statuses = Vec::new();
+        let mut output_cache_files = Vec::new();
         for (index, (role, target, generated)) in generated.into_iter().enumerate() {
             let role = &role;
             let target = &target;
@@ -6474,19 +7367,65 @@ impl UniversalApplication {
             }
             let generated =
                 generated.map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
-            let cache_status = if output_cache_bypass {
-                "bypass"
-            } else if cached_outputs[index].is_some() {
-                "hit"
-            } else {
-                module_output_cache_store(
-                    module_output_cache(),
-                    &MODULE_OUTPUT_COUNTERS,
-                    output_cache_keys[index].clone(),
-                    ir_digest.clone(),
-                    generated.clone(),
-                );
-                "miss"
+            let (generated, cache_status) = match (&target_caches[index], generated) {
+                (
+                    TargetOutputCache::Planned {
+                        planned, cached, ..
+                    },
+                    GeneratedTarget::Generated(fresh),
+                ) => {
+                    let mut statuses = Vec::new();
+                    let assembled = assemble_planned_output(planned, cached, fresh, &mut statuses)?;
+                    let total = statuses.len();
+                    let hits = statuses
+                        .iter()
+                        .filter(|status| status.ends_with(":hit"))
+                        .count();
+                    for status in statuses {
+                        output_cache_files.push(format!("{role}:{status}"));
+                    }
+                    let label = if hits == total {
+                        "hit"
+                    } else if hits == 0 {
+                        "miss"
+                    } else {
+                        "partial"
+                    };
+                    (assembled, format!("{label}[{hits}/{total}]"))
+                }
+                (TargetOutputCache::Planned { planned, .. }, GeneratedTarget::Reused(reused)) => {
+                    for file in planned {
+                        output_cache_files.push(format!("{role}:{}:hit", file.relative_path));
+                    }
+                    (reused, format!("hit[{}/{}]", planned.len(), planned.len()))
+                }
+                (TargetOutputCache::Whole { .. }, GeneratedTarget::Reused(reused)) => {
+                    for file in &reused {
+                        output_cache_files.push(format!("{role}:{}:hit", file.relative_path));
+                    }
+                    (reused, "hit".to_string())
+                }
+                (TargetOutputCache::Whole { .. }, GeneratedTarget::Generated(fresh)) => {
+                    if output_cache_bypass {
+                        for file in &fresh {
+                            output_cache_files
+                                .push(format!("{role}:{}:bypass", file.relative_path));
+                        }
+                        (fresh, "bypass".to_string())
+                    } else {
+                        module_output_cache_store(
+                            module_output_cache(),
+                            &MODULE_OUTPUT_COUNTERS,
+                            output_cache_keys[index].clone(),
+                            ir_digest.clone(),
+                            fresh.clone(),
+                        );
+                        for file in &fresh {
+                            output_cache_files.push(format!("{role}:{}:miss", file.relative_path));
+                        }
+                        (fresh, "miss".to_string())
+                    }
+                }
             };
             output_cache_statuses.push(format!("{role}:{cache_status}"));
             let target_root = staging_guard.path().join(role);
@@ -6851,6 +7790,7 @@ impl UniversalApplication {
             declaration_count,
             ir_cache_status: ir_cache_status.to_string(),
             output_cache_status,
+            output_cache_files,
             build_status: "not-run".to_string(),
             test_status: "not-run".to_string(),
             dependency_resolver: dependency_resolver_identity,
@@ -6989,7 +7929,7 @@ export function sum(values: number[]): number {
             "set literal must lower to Set: {kinds:?}"
         );
 
-        let files = generate_python_project(&ir).unwrap();
+        let files = generate_python_project(&ir, None).unwrap();
         let output = root.join("generated");
         for file in &files {
             let path = output.join(&file.relative_path);
@@ -8454,6 +9394,146 @@ export function classify(value: number): string {
                 read_output_tree(&root.join("second")),
                 "a cache hit must publish exactly the clean-build bytes"
             );
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn per_file_cache_invalidates_changed_module_and_dependents_only() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("b.ts"),
+            "export interface B { value: string; }\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("a.ts"),
+            "import { B } from \"./b\";\nexport interface A { b: B; }\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("c.ts"),
+            "export interface C { count: number; }\n",
+        )
+        .unwrap();
+        let python_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "per-file-incremental-app".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "python".to_string(),
+                    framework: Some("dataclasses".to_string()),
+                    platform: Some("server".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        with_module_output_disk_root(root.join("disk-cache"), || {
+            let first = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &python_spec, &root.join("first"))
+                .unwrap();
+            assert!(
+                first.data.output_cache_status.contains("miss"),
+                "{}",
+                first.data.output_cache_status
+            );
+            let second = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &python_spec, &root.join("second"))
+                .unwrap();
+            assert!(
+                second.data.output_cache_status.contains("hit"),
+                "{}",
+                second.data.output_cache_status
+            );
+
+            // Changing b.ts must invalidate b.ts itself and its dependent a.ts,
+            // while the unrelated c.ts file stays reusable.
+            fs::write(
+                source.join("b.ts"),
+                "export interface B { value: string; extra: number; }\n",
+            )
+            .unwrap();
+            let third = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &python_spec, &root.join("third"))
+                .unwrap();
+            let statuses = third.data.output_cache_files.join("\n");
+            assert!(statuses.contains("b.py:miss"), "{statuses}");
+            assert!(statuses.contains("a.py:miss"), "{statuses}");
+            assert!(statuses.contains("c.py:hit"), "{statuses}");
+            assert!(
+                third.data.output_cache_status.contains("partial"),
+                "{}",
+                third.data.output_cache_status
+            );
+
+            // A partially reused run must publish exactly the clean-build bytes.
+            crate::clear_in_memory_caches();
+            fs::remove_dir_all(root.join("disk-cache")).unwrap();
+            let clean = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &python_spec, &root.join("clean"))
+                .unwrap();
+            assert_eq!(
+                third.data.output_fingerprint, clean.data.output_fingerprint,
+                "incremental output must match a clean build"
+            );
+            assert_eq!(
+                read_output_tree(&root.join("third")),
+                read_output_tree(&root.join("clean"))
+            );
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupted_module_file_cache_entries_are_never_reused() {
+        let root = temp_dir();
+        with_module_output_disk_root(root.clone(), || {
+            let key = format!("file-key-{}", std::process::id());
+            module_file_cache_store(
+                key.clone(),
+                "backend/a.py".to_string(),
+                "value = 1\n".to_string(),
+            );
+            assert_eq!(
+                module_file_cache_lookup(&key, "backend/a.py"),
+                Some("value = 1\n".to_string())
+            );
+            // A path mismatch is refused even when the payload is intact.
+            let path_key = format!("{key}-path");
+            module_file_cache_store(
+                path_key.clone(),
+                "backend/x.py".to_string(),
+                "x = 1\n".to_string(),
+            );
+            assert_eq!(module_file_cache_lookup(&path_key, "backend/y.py"), None);
+
+            // Tampering the in-memory copy falls back to the verified disk copy.
+            {
+                let mut entries = module_file_cache().lock().unwrap();
+                let entry = entries
+                    .iter_mut()
+                    .find(|entry| entry.key == key)
+                    .expect("stored memory entry");
+                entry.contents = "value = 2\n".to_string();
+            }
+            assert_eq!(
+                module_file_cache_lookup(&key, "backend/a.py"),
+                Some("value = 1\n".to_string())
+            );
+
+            // Tampering both levels discards the entry instead of reusing it.
+            let path = module_file_disk_entry_path(&key);
+            let mut stored: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            stored["contents"] = serde_json::json!("value = 3\n");
+            fs::write(&path, serde_json::to_vec(&stored).unwrap()).unwrap();
+            module_file_cache().lock().unwrap().clear();
+            assert_eq!(module_file_cache_lookup(&key, "backend/a.py"), None);
+            assert!(!path.exists(), "a corrupt entry must be deleted");
         });
         fs::remove_dir_all(root).unwrap();
     }

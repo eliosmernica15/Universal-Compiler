@@ -2,8 +2,8 @@ use std::fmt;
 use universal_plugin_api::{
     validate_generated_files, validate_manifest, BuildProvider, CommandPlan, Dependency,
     DependencyMapper, DependencyResolution, FormatterProvider, FrameworkDetection,
-    FrameworkFrontend, GeneratedFile, LanguageFrontend, PluginError, ProjectSnapshot, StagedFile,
-    TargetBackend, ValidationReport, Validator,
+    FrameworkFrontend, GeneratedFile, LanguageFrontend, PluginError, PluginSignature,
+    ProjectSnapshot, StagedFile, TargetBackend, ValidationReport, Validator,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +372,51 @@ where
     failures.is_empty().then_some(()).ok_or(failures)
 }
 
+/// Check a bundle signature against the signing contract and the key ids a
+/// trust policy would accept.
+///
+/// This validates the encoding and the declared key identity only. It has no
+/// bundle digest, so it cannot perform the Ed25519 verification that the host
+/// runtime performs at install and load time; a passing result is not proof of
+/// authenticity.
+pub fn check_signature(
+    signature: Option<&PluginSignature>,
+    trusted_key_ids: &[String],
+    require_signature: bool,
+) -> Result<(), Vec<ConformanceFailure>> {
+    let Some(signature) = signature else {
+        return if require_signature {
+            Err(vec![ConformanceFailure {
+                case: None,
+                message: "the trust policy requires a signature but the manifest has none"
+                    .to_string(),
+            }])
+        } else {
+            Ok(())
+        };
+    };
+    if let Err(error) = signature.validate_format() {
+        return Err(vec![ConformanceFailure {
+            case: None,
+            message: format!("invalid plugin signature: {error}"),
+        }]);
+    }
+    if !trusted_key_ids.is_empty()
+        && !trusted_key_ids
+            .iter()
+            .any(|key_id| key_id == &signature.key_id)
+    {
+        return Err(vec![ConformanceFailure {
+            case: None,
+            message: format!(
+                "plugin is signed by key `{}` which is not in the trusted key list",
+                signature.key_id
+            ),
+        }]);
+    }
+    Ok(())
+}
+
 fn check_cases<'a, T: PartialEq + fmt::Debug + 'a>(
     cases: impl IntoIterator<Item = (&'a str, &'a ExpectedOutput<T>, Result<T, PluginError>)>,
 ) -> Result<(), Vec<ConformanceFailure>> {
@@ -461,8 +506,9 @@ fn failure(case: &str, message: String) -> ConformanceFailure {
 mod tests {
     use super::*;
     use universal_plugin_api::{
-        Plugin, PluginKind, PluginManifest, PluginTrust, SourceFile, ValidationDiagnostic,
-        ValidationSeverity, ValidationStatus, PLUGIN_API_VERSION,
+        Plugin, PluginKind, PluginManifest, PluginSignature, PluginTrust, SourceFile,
+        ValidationDiagnostic, ValidationSeverity, ValidationStatus, PLUGIN_API_VERSION,
+        PLUGIN_SIGNATURE_ALGORITHM,
     };
 
     fn manifest(id: &str, kind: PluginKind) -> PluginManifest {
@@ -692,6 +738,30 @@ mod tests {
         };
         let failures = check_validator(&spoofed, &cases).unwrap_err();
         assert!(failures[0].message.contains("output contract"));
+    }
+
+    #[test]
+    fn signature_cases_check_encoding_and_key_identity_but_not_authenticity() {
+        let key_id = "a".repeat(64);
+        let signature = PluginSignature {
+            algorithm: PLUGIN_SIGNATURE_ALGORITHM.to_string(),
+            key_id: key_id.clone(),
+            public_key: "b".repeat(64),
+            signature: "c".repeat(128),
+        };
+        assert_eq!(check_signature(None, &[], false), Ok(()));
+        assert!(check_signature(None, &[], true).is_err());
+        assert_eq!(
+            check_signature(Some(&signature), std::slice::from_ref(&key_id), true),
+            Ok(())
+        );
+        let error = check_signature(Some(&signature), &["d".repeat(64)], false).unwrap_err();
+        assert!(error[0].message.contains("not in the trusted key list"));
+
+        let mut malformed = signature.clone();
+        malformed.signature = "not-hex".to_string();
+        let error = check_signature(Some(&malformed), &[], false).unwrap_err();
+        assert!(error[0].message.contains("invalid plugin signature"));
     }
 
     #[test]
