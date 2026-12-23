@@ -810,6 +810,29 @@ struct LockedPackage {
     bom_ref: String,
 }
 
+/// Deterministic CycloneDX serial number derived from the lockfile, so the
+/// SBOM stays reproducible for the same dependency graph. Consumers such as
+/// `actions/attest` require the field to be present.
+fn sbom_serial_number(lock_text: &str) -> String {
+    let digest = Sha256::digest(lock_text.as_bytes());
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&digest[..16]);
+    uuid[6] = (uuid[6] & 0x0f) | 0x50;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    let hex = uuid
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 fn generate_sbom() -> Result<serde_json::Value, String> {
     let lock_text = include_str!("../../../Cargo.lock");
     let lock: toml::Value = toml::from_str(lock_text)
@@ -980,6 +1003,7 @@ fn generate_sbom() -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
+        "serialNumber": sbom_serial_number(lock_text),
         "version": 1,
         "metadata": {
             "component": {
