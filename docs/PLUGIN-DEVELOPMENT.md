@@ -427,6 +427,14 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
   installed bundle. It detects substitution but is not a publisher signature;
   dynamic plugin records expose it as `bundle_sha256`, and it feeds conversion
   fingerprints, manifests, provenance and reports.
+- Digest pinning: an optional `.trust.json` in the plugin store pins allowed
+  bundle digests per plugin id. Once present, installs of unlisted plugins or
+  unpinned digests are refused, and `PluginStore::verify_installed` re-checks an
+  installed bundle. Pin only digests you reviewed; this is integrity pinning, not
+  publisher authentication.
+- Upgrade/rollback: replacing a plugin retains up to three previous bundles under
+  `.versions/<id>/` in the store. `PluginStore::history` and
+  `PluginStore::rollback` expose them; the CLI rollback command is not wired yet.
 
 ## 7. Compatibility policy
 

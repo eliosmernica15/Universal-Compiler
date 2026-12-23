@@ -53,16 +53,18 @@ the claim, and `open` means no test or decision exists yet.
 | Plugin reading host files or spawning processes | **Not mitigated for native plugins**: process isolation only, same user, no OS sandbox | Sandboxing decision below | accepted risk (trusted plugins only) |
 | Workspace-boundary bypass through CLI paths | Plugin IDs validated, store paths canonicalized, journal paths must be siblings, MCP output-root confinement | `adversarial.rs`, `transactions.rs` tests, `mcp_client.rs` | partially mitigated |
 | MCP self-approval of destructive actions | Approval requires an interactive local terminal; MCP never receives the token | `apps/universal-cli/tests/mcp_jobs.rs::approval_challenge_cannot_be_granted_through_mcp_or_piped_cli_confirmation` | mitigated |
-| Approval replay / expiry / action binding | One-time `.consumed` marker, expiry timestamp, action and exact-target comparison | `apps/universal-cli/src/main.rs` unit test (replay after restore rejected), `mcp_jobs.rs` (client cannot approve); expiry and target mismatch have no direct test | partially mitigated |
+| Approval replay / expiry / action binding | One-time `.consumed` marker, expiry timestamp, action and exact-target comparison | `adversarial.rs::approval_challenges_are_action_bound_expiring_and_consumed_once` (expiry, target mismatch, ungranted, replay), `apps/universal-cli/src/main.rs` unit test (replay after restore rejected), `mcp_jobs.rs` (client cannot approve) | mitigated (same-user state rewrite is out of scope) |
 | Concurrent job / conversion races | Atomic staging rename means one publisher wins; loser cleans staging | `adversarial.rs::concurrent_conversions_to_the_same_output_never_publish_partial_results`; MCP job races | partially tested |
 | Persistent job database tampering | Workspace-scoped records, validated IDs, raw spec not persisted, interrupted jobs recovered instead of trusted | `apps/universal-cli/src/main.rs` job persistence unit tests, `mcp_jobs.rs`; no black-box MCP tampering test | partially mitigated |
-| Transaction journal tampering | Journal name/ID must match, schema and size checked, paths must be private siblings and distinct, recovery refuses reparse points before deleting/renaming | `universal-application` transactions tests (`rejects_tampered_journal_metadata`, `recovery_refuses_symlinked_staging_directories`, `recovery_refuses_junction_staging_directories`, `rejects_journals_that_reference_paths_outside_their_directory`) | mitigated (residual TOCTOU) |
+| Transaction journal tampering | Journal name/ID must match, schema and size checked, paths must be private siblings and distinct, recovery refuses reparse points before deleting/renaming, and phase writes replace the journal atomically (a swapped symlink is replaced, never followed) | `universal-application` transactions tests (`rejects_tampered_journal_metadata`, `recovery_refuses_symlinked_staging_directories`, `recovery_refuses_junction_staging_directories`, `rejects_journals_that_reference_paths_outside_their_directory`, `phase_writes_replace_a_swapped_journal_symlink_instead_of_following_it`) | mitigated (residual TOCTOU) |
 | Cache poisoning / staleness | Cached plans are compared with the freshly computed deterministic plan; mismatches are reported and replaced; plan IDs include source/spec/plugin fingerprints | `adversarial.rs::tampered_plan_cache_is_invalidated_and_repaired` | mitigated |
 | Child-process cleanup | `shutdown` and `Drop` kill and wait; worker threads are joined; sandbox directory removed | `runtime.rs` timeout tests, sandbox test | mitigated |
 | Generated source execution boundaries | Generated code is only executed by explicit fixed-command checks behind `--allow-execution` and typed confirmation | `docs/SUPPORTED-MATRIX.md`, CLI tests | mitigated (by policy) |
 | Dependency resolver package confusion | Host rejects unknown sources, duplicates, mismatched ecosystems, invalid package identities and versions; provenance is host-assigned | `universal-application` resolver tests, `plugin_runtime.rs` resolver tests | mitigated |
 | Validator path spoofing / diagnostic downgrade | Paths must be in the staged set; error severity blocks even when the plugin clears the flag | `universal-application` validator tests, `plugin_runtime.rs` escape/downgrade cases | mitigated |
-| Supply-chain substitution | `cargo deny`/`cargo audit`; plugin bundle SHA-256 fingerprint detects file substitution | `runtime.rs::installed_bundle_digest_detects_substitution_and_staging_is_not_discovered`; the digest is surfaced in plugin records and conversion provenance | partially mitigated |
+| Supply-chain substitution | `cargo deny`/`cargo audit`; plugin bundle SHA-256 fingerprint detects file substitution; optional `.trust.json` pins allowed digests and refuses unpinned installs; post-install `verify_installed` re-checks | `runtime.rs::installed_bundle_digest_detects_substitution_and_staging_is_not_discovered`, `trust_policy_pins_bundle_digests_and_refuses_unknown_plugins`; digest surfaced in plugin records and conversion provenance | partially mitigated (no publisher signature) |
+| Plugin upgrade/rollback history redirected outside the store | Version history is a hidden store directory; symlinks/junctions at `.versions` or per-plugin history are refused before any rename; retained entries must be real directories | `runtime.rs::version_history_junctions_are_refused_and_never_redirect_retention` (Windows), `retains_replaced_bundles_and_rolls_back_and_forward` | mitigated |
+| Case-folded output collision (Windows) | Existing destination is checked through the case-insensitive filesystem, so a differently cased path is refused | `adversarial.rs::case_folded_existing_output_is_never_overwritten` (Windows) | mitigated |
 
 ## Plugin sandboxing decision (Phase F)
 
@@ -93,8 +95,62 @@ A WASI/WASM route was evaluated but is **deferred** in this bundle:
 Risk decision: trusted, explicitly installed native plugins remain the only
 runtime option. Owner acceptance is required for this residual risk. Mitigations
 that do apply: install/remove require typed confirmations, bundles are validated
-and capped, the environment is cleared, protocol messages are bounded, and every
-path/value returned by a plugin is re-validated by the host.
+and capped, optional digest pinning enforces reviewed bundle identities, the
+environment is cleared, protocol messages are bounded, and every path/value
+returned by a plugin is re-validated by the host.
+
+Concrete WASI implementation request (not started): add `wasmtime` and
+`wasmtime-wasi` (Apache-2.0 WITH LLVM-exception) at the current stable major,
+introduce a `.wasm` bundle discriminator in `plugin.json`, run the JSON protocol
+over WASI stdio with no inherited directories, no network, no process spawning,
+and fuel/epoch plus memory limits. This changes `Cargo.toml`,
+`universal-plugin-runtime` and the CLI dispatch; only the documentation and risk
+decision are in this bundle.
+
+## Fresh-eyes review (Wave 4)
+
+A new reviewer pass covered: the four `unsafe` functions in
+`apps/universal-cli/src/main.rs` (read-only), the plugin process boundary, the
+transaction journal, path handling, and MCP authorization/approval code
+(read-only; `main.rs` is outside this bundle).
+
+Findings and disposition:
+
+1. **Medium - journal write followed a swapped path.** `TransactionJournal::write`
+   truncated `self.path` in place, so a symlink placed at the journal path between
+   phases would redirect the write outside the transaction directory. Fixed:
+   each phase is written to a private `create_new` temp file and renamed over the
+   journal, which replaces a symlink instead of following it. Evidence:
+   `phase_writes_replace_a_swapped_journal_symlink_instead_of_following_it`.
+   Residual: rename-based replacement is atomic per phase, but a racing writer
+   with write access to the output parent can still deny service.
+2. **Medium - plugin version history could be redirected.** The retained-bundle
+   history used `create_dir_all` and `read_dir` without checking for reparse
+   points, so a junction at `.versions/<id>` could move bundles outside the store
+   or feed attacker content into rollback. Fixed: the history root and each
+   plugin history directory must be real directories, and rollback refuses a
+   linked current install. Evidence: Windows
+   `version_history_junctions_are_refused_and_never_redirect_retention`.
+   Residual: same-user TOCTOU between the check and the rename.
+3. **Low - no enforced bundle identity.** Install accepted any well-formed
+   bundle. Addressed with the optional digest-pinning policy; with no policy the
+   behaviour is unchanged and remains a documented residual risk.
+4. **Low - case-folded destination.** NTFS treats `OUT` and `out` as the same
+   directory; the existing-destination check already refuses through the
+   filesystem. Added a Windows regression test rather than a code change.
+5. **Informational - MCP approvals.** Reviewed `create_approval_challenge`,
+   `consume_approval_challenge`, `validate_approval_challenge` and
+   `approve_challenge_from_cli`: expiry (`expires_at_unix_ms`), action and exact
+   target binding, one-time `create_new` consumed marker, and the interactive
+   terminal requirement are all present. Added a black-box MCP test covering
+   target mismatch, expiry, ungranted use and replay:
+   `adversarial.rs::approval_challenges_are_action_bound_expiring_and_consumed_once`.
+   Residual: the approval gate trusts the per-user private approvals directory; a
+   same-user attacker who can rewrite it can also approve directly.
+
+No critical or high issue was found in the reviewed areas. The review is
+independent of the original implementation but is not an external audit.
+
 
 ## `unsafe` review (read-only)
 
@@ -131,11 +187,17 @@ independent review.
   source after the comparison. Handle-based file APIs are the next step.
 - Recovery has a TOCTOU window between `symlink_metadata` and
   `remove_dir_all`/`rename`; recovery requires an explicit typed confirmation.
-- Approval replay/expiry, persistent job-database tampering, MCP job races and
-  cache staleness across processes lack dedicated adversarial tests.
-- Bundle digests are integrity metadata, not signatures. They are now surfaced in
-  plugin records and conversion provenance, but no publisher identity is verified.
-- No independent security review has been completed.
+  The same window remains for the version-history and journal checks.
+- Approval replay/expiry/action binding are now covered black-box, but
+  persistent job-database tampering, MCP job races and cache staleness across
+  processes still lack dedicated adversarial tests.
+- Bundle digests are integrity metadata, not signatures. Digest pinning now
+  enforces a reviewed identity when `.trust.json` exists, but no publisher
+  identity is verified and the default policy is permissive.
+- The plugin trust policy is opt-in: a store without `.trust.json` accepts any
+  well-formed bundle, so operator discipline is part of the control.
+- No independent security review has been completed; the Wave 4 fresh-eyes pass
+  is an internal second review.
 - `cargo deny`/`cargo audit` were last clean locally; remote CI has not run.
 
 ## Security response policy

@@ -318,6 +318,77 @@ fn refuse_inline(scratch: &harness::Scratch, source: &str, target: &str, expecte
     harness::convert_refused(&source_dir, &inline_spec(target), &output, expected);
 }
 
+/// Every file below `root` as `(relative path, bytes)`, sorted.
+fn read_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &std::path::Path, current: &std::path::Path, files: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, files);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((relative, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, root, &mut files);
+    files.sort();
+    files
+}
+
+/// The persistent module-output cache must serve a second process and the
+/// reused output must be byte-identical to the clean build.
+#[test]
+fn module_output_cache_is_reused_across_processes_byte_identically() {
+    let scratch = harness::Scratch::new("ts-cross-process-cache");
+    // A unique source keeps this run's cache key distinct from earlier runs, so
+    // the first process is a real miss and the second a real hit.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let source =
+        format!("export function cached_{nonce}(n: number): number {{\n  return n + 1;\n}}\n");
+    let source_dir = scratch.path("cache-src");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    std::fs::write(source_dir.join("m.ts"), &source).unwrap();
+    let spec = inline_spec("python");
+
+    let first_output = scratch.path("cache-out-first");
+    let first = harness::convert_ok(&source_dir, &spec, &first_output);
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let first_status = first["data"]["output_cache_status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        first_status.contains("miss"),
+        "the first process must populate the cache: {first_status}"
+    );
+
+    let second_output = scratch.path("cache-out-second");
+    let second = harness::convert_ok(&source_dir, &spec, &second_output);
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    let second_status = second["data"]["output_cache_status"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        second_status.contains("hit"),
+        "a second process must reuse the on-disk output: {second_status}"
+    );
+    assert_eq!(
+        read_tree(&first_output),
+        read_tree(&second_output),
+        "a cross-process cache hit must publish the clean-build bytes"
+    );
+}
+
 #[test]
 fn typescript_loose_equality_keeps_same_primitive_types_and_refuses_mixed() {
     if !harness::command_available("node") {
@@ -406,8 +477,31 @@ fn typescript_logical_not_is_preserved_only_where_truthiness_agrees() {
         "from m import *\nprint(int(flip(0)))\nprint(int(flip(2)))\nprint(int(flip(-1)))\n",
     );
     assert_eq!(harness::lines(&python, "python"), expected);
-    // Rust has no `!` on numbers; refusing is the only faithful option.
-    refuse_inline(&scratch, source, "rust", "no Rust statement mapping");
+    // Rust negates the numeric truthiness exactly (`!(n != 0.0)`).
+    let rust_out = convert_inline(&scratch, source, "rust");
+    std::fs::write(
+        scratch.path("not_check.rs"),
+        format!(
+            "#[path = {:?}]\nmod m;\nfn main() {{\n    println!(\"{{}}\", m::flip(0.0) as i64);\n    println!(\"{{}}\", m::flip(2.0) as i64);\n    println!(\"{{}}\", m::flip(-1.0) as i64);\n}}\n",
+            rust_out.join("backend/m.rs").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(scratch.path("not_check.exe"))
+        .arg(scratch.path("not_check.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(scratch.path("not_check.exe"))
+        .output()
+        .unwrap();
+    assert_eq!(harness::lines(&rust, "rust"), expected);
 }
 
 #[test]
@@ -464,8 +558,8 @@ fn typescript_undefined_nan_infinity_and_collections_are_refused() {
         ("export function f(): number | undefined { return undefined; }\n", "python", "undefined"),
         ("export function f(): number { return NaN; }\n", "python", "NaN"),
         ("export function f(): number { return Infinity; }\n", "rust", "Infinity"),
-        ("export function f(m: Map<string, number>): number { return 0; }\n", "python", "Map"),
-        ("export function f(): Set<number> { return new Set<number>(); }\n", "rust", "Set"),
+        ("export function f(m: Map<string, number>): number { return m.get(\"k\"); }\n", "python", "get"),
+        ("export function f(): Set<number> { return new Set<number>(); }\n", "rust", "no Rust return type mapping"),
         ("export function f(s: string): number { return Number(s); }\n", "python", "Number"),
         ("export function f(n: number): string { return \"v\" + n; }\n", "python", "string concatenation"),
         ("export function f(s: string): number { return s % 2; }\n", "python", "`%` on strings"),
@@ -499,29 +593,57 @@ fn typescript_number_truthiness_and_division_agree_where_documented() {
     );
     assert_eq!(harness::lines(&python, "python"), expected);
 
-    // Documented restriction: JavaScript division by zero yields Infinity,
-    // Python raises. The Rust target keeps IEEE semantics; the Python target
-    // cannot without changing Python-source behavior (the IR does not record the
-    // source language), so this is recorded rather than claimed as preserved.
+    // JavaScript division by zero yields Infinity/-Infinity/NaN. The Python
+    // target now reproduces that with a generated IEEE helper for TypeScript
+    // sources, while Python sources keep native ZeroDivisionError behavior.
     let node_zero = harness::run_node(
         scratch.root(),
-        &format!("{source}\nconsole.log(ratio(1, 0));\n"),
+        &format!(
+            "{source}\nconsole.log(ratio(1, 0));\nconsole.log(ratio(-1, 0));\nconsole.log(ratio(0, 0));\n"
+        ),
     );
-    assert_eq!(harness::lines(&node_zero, "node"), ["Infinity"]);
+    assert_eq!(
+        harness::lines(&node_zero, "node"),
+        ["Infinity", "-Infinity", "NaN"]
+    );
     let python_zero = harness::run_python(
         &python_out.join("backend"),
-        "from m import *\nprint(ratio(1, 0))\n",
+        "import math\nfrom m import *\n\ndef show(v):\n    if v != v:\n        return \"NaN\"\n    if v == float(\"inf\"):\n        return \"Infinity\"\n    if v == float(\"-inf\"):\n        return \"-Infinity\"\n    return v\n\nprint(show(ratio(1, 0)))\nprint(show(ratio(-1, 0)))\nprint(show(ratio(0, 0)))\n",
     );
-    assert!(
-        !python_zero.status.success(),
-        "Python raises ZeroDivisionError where JavaScript yields Infinity"
+    assert_eq!(
+        harness::lines(&python_zero, "python"),
+        ["Infinity", "-Infinity", "NaN"]
     );
 
-    refuse_inline(&scratch, source, "rust", "no Rust statement mapping");
+    // Rust reproduces number truthiness (`!= 0`) exactly, for the same calls.
+    let rust_out = convert_inline(&scratch, source, "rust");
+    std::fs::write(
+        scratch.path("truthy_check.rs"),
+        format!(
+            "#[path = {:?}]\nmod m;\nfn main() {{\n    println!(\"{{}}\", m::nonzero(0.0));\n    println!(\"{{}}\", m::nonzero(2.0));\n    println!(\"{{}}\", m::nonzero(-1.0));\n    println!(\"{{}}\", m::ratio(7.0, 2.0));\n    println!(\"{{}}\", m::ratio(-1.0, 4.0));\n}}\n",
+            rust_out.join("backend/m.rs").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(scratch.path("truthy_check.exe"))
+        .arg(scratch.path("truthy_check.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(scratch.path("truthy_check.exe"))
+        .output()
+        .unwrap();
+    assert_eq!(harness::lines(&rust, "rust"), expected);
 }
 
 #[test]
-fn typescript_generic_interface_converts_to_a_generic_python_protocol_and_other_targets_refuse() {
+fn typescript_generic_interface_converts_to_a_generic_python_protocol_and_rust_trait() {
     if !harness::command_available("node") {
         eprintln!("node not installed; skipping oracle comparison");
         return;
@@ -539,14 +661,88 @@ fn typescript_generic_interface_converts_to_a_generic_python_protocol_and_other_
         "from m import *\nprint(sized_text(\"hello\"))\nprint(sized_text(\"\"))\n",
     );
     assert_eq!(harness::lines(&python, "python"), expected);
-    // Rust cannot name an instantiation of a generic trait and Go forbids
-    // type parameters on interfaces: both refuse instead of emitting bad code.
-    refuse_inline(&scratch, source, "rust", "generic interface");
+    // Rust renders a generic trait and solves the implemented instantiation
+    // from the implementing methods; the generated module must compile.
+    let rust_out = convert_inline(&scratch, source, "rust");
+    let compile = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "--crate-name=generic_interface_check",
+            "--out-dir",
+        ])
+        .arg(scratch.root())
+        .arg(rust_out.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    // Go forbids type parameters on interfaces: refusal instead of bad code.
     refuse_inline(&scratch, source, "go", "generic interface");
 }
 
 #[test]
-fn typescript_string_indexing_matches_node_for_bmp_in_python_and_is_refused_in_rust() {
+fn typescript_map_and_set_size_and_has_match_node_in_python_and_compile_in_rust() {
+    if !harness::command_available("node") {
+        eprintln!("node not installed; skipping oracle comparison");
+        return;
+    }
+    let scratch = harness::Scratch::new("ts-map-set");
+    let source = "export function map_size(m: Map<string, number>): number {\n  return m.size;\n}\n\nexport function map_has(m: Map<string, number>, k: string): boolean {\n  return m.has(k);\n}\n\nexport function set_size(s: Set<string>): number {\n  return s.size;\n}\n\nexport function set_has(s: Set<string>, v: string): boolean {\n  return s.has(v);\n}\n\nexport function empty_map_size(): number {\n  const m: Map<string, number> = new Map();\n  return m.size;\n}\n";
+    let node = harness::run_node(
+        scratch.root(),
+        &format!(
+            "{source}\nconst m = new Map();\nm.set(\"a\", 1);\nm.set(\"b\", 2);\nconsole.log(map_size(m));\nconsole.log(Number(map_has(m, \"a\")));\nconsole.log(Number(map_has(m, \"z\")));\nconst s = new Set();\ns.add(\"x\");\ns.add(\"y\");\nconsole.log(set_size(s));\nconsole.log(Number(set_has(s, \"x\")));\nconsole.log(Number(set_has(s, \"q\")));\nconsole.log(empty_map_size());\n"
+        ),
+    );
+    let expected = harness::lines(&node, "node");
+    let python_out = convert_inline(&scratch, source, "python");
+    let python = harness::run_python(
+        &python_out.join("backend"),
+        "from m import *\nm = {\"a\": 1.0, \"b\": 2.0}\nprint(int(map_size(m)))\nprint(int(map_has(m, \"a\")))\nprint(int(map_has(m, \"z\")))\ns = {\"x\", \"y\"}\nprint(int(set_size(s)))\nprint(int(set_has(s, \"x\")))\nprint(int(set_has(s, \"q\")))\nprint(int(empty_map_size()))\n",
+    );
+    assert_eq!(harness::lines(&python, "python"), expected);
+
+    // Rust: the same operations compile and run over HashMap/HashSet.
+    let rust_out = convert_inline(&scratch, source, "rust");
+    std::fs::write(
+        scratch.path("map_check.rs"),
+        format!(
+            "#[path = {:?}]\nmod m;\nuse std::collections::{{HashMap, HashSet}};\nfn main() {{\n    let mut map: HashMap<String, f64> = HashMap::new();\n    map.insert(\"a\".to_string(), 1.0);\n    map.insert(\"b\".to_string(), 2.0);\n    assert_eq!(m::map_size(map.clone()), 2.0);\n    assert!(m::map_has(map.clone(), \"a\".to_string()));\n    assert!(!m::map_has(map, \"z\".to_string()));\n    let mut set: HashSet<String> = HashSet::new();\n    set.insert(\"x\".to_string());\n    set.insert(\"y\".to_string());\n    assert_eq!(m::set_size(set.clone()), 2.0);\n    assert!(m::set_has(set.clone(), \"x\".to_string()));\n    assert!(!m::set_has(set, \"q\".to_string()));\n    assert_eq!(m::empty_map_size(), 0.0);\n}}\n",
+            rust_out.join("backend/m.rs").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(scratch.path("map_check.exe"))
+        .arg(scratch.path("map_check.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(scratch.path("map_check.exe"))
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "generated Rust failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Go represents neither map nor set types: explicit refusal.
+    refuse_inline(&scratch, source, "go", "Go type mapping");
+}
+
+#[test]
+fn typescript_string_indexing_matches_node_for_bmp_in_python_and_rust_and_is_refused_in_go() {
     if !harness::command_available("node") {
         eprintln!("node not installed; skipping oracle comparison");
         return;
@@ -566,8 +762,32 @@ fn typescript_string_indexing_matches_node_for_bmp_in_python_and_is_refused_in_r
     assert_eq!(harness::lines(&python, "python"), expected);
     // Restriction: Python indexes code points, JavaScript indexes UTF-16 code
     // units. For non-BMP text (an emoji) the results differ; the matrix records
-    // this rather than claiming full preservation.
-    refuse_inline(&scratch, source, "rust", "no Rust statement mapping");
+    // this rather than claiming full preservation. Rust `chars().nth` indexes
+    // code points like Python, so the BMP cases agree.
+    let rust_out = convert_inline(&scratch, source, "rust");
+    std::fs::write(
+        scratch.path("index_check.rs"),
+        format!(
+            "#[path = {:?}]\nmod m;\nfn main() {{\n    println!(\"{{}}\", m::first(\"abc\".to_string()).chars().next().unwrap() as u32);\n    println!(\"{{}}\", m::first(\"\\u{{00e9}}\".to_string()).chars().next().unwrap() as u32);\n}}\n",
+            rust_out.join("backend/m.rs").to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(scratch.path("index_check.exe"))
+        .arg(scratch.path("index_check.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(scratch.path("index_check.exe"))
+        .output()
+        .unwrap();
+    assert_eq!(harness::lines(&rust, "rust"), expected);
     // Go indexes strings by byte, which is not the source's character index.
     refuse_inline(&scratch, source, "go", "string indexing");
 }

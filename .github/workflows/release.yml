@@ -8,17 +8,34 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
 jobs:
   audit:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-deny --locked
-      - run: cargo deny check
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.3
+      - name: Deny licenses, sources, duplicates and bans
+        run: cargo deny check
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit advisory database
+        run: cargo audit
 
   build:
     needs: audit
@@ -41,10 +58,15 @@ jobs:
             artifact: universal-windows-x86_64.zip
             sbom: universal-windows-dependencies.cdx.json
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --workspace --release --locked
@@ -82,19 +104,22 @@ jobs:
           "$binary" validate "$temp_dir/generated" --json > "$temp_dir/validate.json"
           "$binary" history "$temp_dir" > "$temp_dir/history.json"
           grep -q '"operation": "scaffold"' "$temp_dir/history.json"
-      - name: Package binary
+      - name: Package binary and SBOM
         shell: bash
         run: |
           mkdir -p dist
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            binary=target/release/universal.exe
-            tar -a -c -f "dist/${{ matrix.artifact }}" target/release/universal.exe
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/release/universal.exe' -DestinationPath 'dist/${{ matrix.artifact }}' -Force"
           else
-            binary=target/release/universal
             chmod +x target/release/universal
             tar -czf "dist/${{ matrix.artifact }}" target/release/universal
           fi
+          binary=target/release/universal
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            binary="${binary}.exe"
+          fi
           "$binary" sbom > "dist/${{ matrix.sbom }}"
+          jq -e '.bomFormat == "CycloneDX" and .specVersion != null' "dist/${{ matrix.sbom }}"
           cd dist
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             sha256sum.exe "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
@@ -112,30 +137,63 @@ jobs:
             shasum -a 256 --check "${{ matrix.artifact }}.sha256"
             shasum -a 256 --check "${{ matrix.sbom }}.sha256"
           fi
-      - name: Attest release assets
+      - name: Attest release artifact
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # actions/attest v4
         with:
-          subject-path: dist/*
+          subject-path: dist/${{ matrix.artifact }}
       - name: Attest SBOM for release binary
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # actions/attest v4
         with:
           subject-path: dist/${{ matrix.artifact }}
           sbom-path: dist/${{ matrix.sbom }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/*
+          retention-days: 14
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
+      attestations: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # actions/download-artifact v4
         with:
           path: dist
           merge-multiple: true
+      - name: Verify checksums
+        shell: bash
+        run: |
+          cd dist
+          for checksum in *.sha256; do
+            file="${checksum%.sha256}"
+            expected="$(cut -d' ' -f1 < "$checksum" | tr -d '\r')"
+            actual="$(sha256sum "$file" | cut -d' ' -f1)"
+            if [[ "$expected" != "$actual" ]]; then
+              echo "checksum mismatch for $file: $expected != $actual" >&2
+              exit 1
+            fi
+          done
+      - name: Verify SBOM documents
+        shell: bash
+        run: |
+          for sbom in dist/*.cdx.json; do
+            jq -e '.bomFormat == "CycloneDX" and .specVersion != null' "$sbom"
+          done
+      - name: Verify attestations from a clean job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          for artifact in dist/universal-*; do
+            case "$artifact" in
+              *.sha256|*.cdx.json) continue ;;
+            esac
+            gh attestation verify "$artifact" --repo "${GITHUB_REPOSITORY}"
+          done
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

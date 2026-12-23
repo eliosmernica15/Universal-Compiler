@@ -533,6 +533,79 @@ fn install(root: &Path, state_name: &str, state_root: &Path, fixture: &Path, id:
     );
 }
 
+#[test]
+fn replacing_a_plugin_retains_the_previous_bundle_for_rollback() {
+    let Some(fixture) = fixture_executable() else {
+        eprintln!("skipping: the plugin fixture binary has not been built in this profile");
+        return;
+    };
+    let root = temporary_root();
+    let (state_name, state_root) = state_environment(&root);
+
+    let bundle = write_bundle(&root, &fixture, "fixture-plugin", "target_backend");
+    let installed = run(
+        &root,
+        state_name,
+        &state_root,
+        &["plugins", "install", bundle.to_str().unwrap(), "--json"],
+    );
+    assert!(
+        installed.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+
+    let bundle_v2 = write_bundle(&root, &fixture, "fixture-plugin", "target_backend");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle_v2.join("plugin.json")).unwrap()).unwrap();
+    manifest["version"] = serde_json::json!("0.2.0");
+    std::fs::write(
+        bundle_v2.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let replaced = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "install",
+            bundle_v2.to_str().unwrap(),
+            "--allow-destructive",
+            "--confirm",
+            "UNIVERSAL-PLUGIN-REPLACE-CONFIRMED",
+            "--json",
+        ],
+    );
+    assert!(
+        replaced.status.success(),
+        "replace failed: {}",
+        String::from_utf8_lossy(&replaced.stderr)
+    );
+
+    let info = run(
+        &root,
+        state_name,
+        &state_root,
+        &["plugins", "info", "fixture-plugin", "--json"],
+    );
+    assert!(info.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["plugin"]["version"], "0.2.0");
+
+    // The previous bundle is retained in the hidden version history.
+    let history = state_root
+        .join("universal")
+        .join("plugins-v1")
+        .join(".versions")
+        .join("fixture-plugin");
+    assert!(history.is_dir(), "{}", history.display());
+    assert_eq!(std::fs::read_dir(&history).unwrap().count(), 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn target_spec(
     root: &Path,
     name: &str,

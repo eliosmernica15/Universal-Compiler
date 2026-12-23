@@ -10,6 +10,7 @@
 //! trust is recorded in the manifest.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -249,6 +250,25 @@ fn safe_join(root: &Path, relative: &str) -> Result<PathBuf, PluginRuntimeError>
     Ok(root.join(relative.replace('\\', "/")))
 }
 
+/// True when `path` is a regular directory; false when it does not exist.
+/// Symlinks and junctions are refused, so bookkeeping state can never be
+/// redirected outside the plugin store.
+fn checked_directory(path: &Path) -> Result<bool, PluginRuntimeError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(PluginRuntimeError::InvalidManifest(format!(
+                    "plugin store path is not a regular directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledPlugin {
     pub manifest: DynamicPluginManifest,
@@ -347,10 +367,177 @@ fn unique_suffix() -> u128 {
     (nanos << 16) | u128::from(monotonic & 0xffff)
 }
 
+/// Hidden directory inside the plugin store that keeps previous bundles so an
+/// `install --replace` can be rolled back. Hidden names are never discovered
+/// as installed plugins.
+const VERSIONS_DIRECTORY: &str = ".versions";
+/// How many previous bundles are retained per plugin.
+const RETAINED_PLUGIN_VERSIONS: usize = 3;
+/// Hidden digest-pinning policy file inside the plugin store.
+const TRUST_POLICY_FILE: &str = ".trust.json";
+
+/// One retained previous bundle of an installed plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedPluginVersion {
+    /// SHA-256 of the retained bundle, when it could be computed when the
+    /// bundle was retained (`None` for a bundle that was already unreadable).
+    pub fingerprint: Option<String>,
+    pub directory: PathBuf,
+    /// Sort key; larger is newer.
+    sequence: u128,
+}
+
+/// Digest-pinned trust policy for dynamic plugin bundles.
+///
+/// This is integrity pinning, not publisher authentication: a SHA-256 digest
+/// proves that a bundle is byte-identical to the reviewed artifact, not who
+/// built it. An empty policy is permissive (the default); a present policy
+/// requires every installed plugin to be listed with a matching digest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginTrustPolicy {
+    entries: BTreeMap<String, Vec<String>>,
+}
+
+impl PluginTrustPolicy {
+    /// Parse the JSON policy:
+    /// `{"schema_version": 1, "plugins": {"<id>": {"pinned": ["<sha256>"]}}}`
+    pub fn from_json(text: &str) -> Result<Self, PluginRuntimeError> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|error| {
+            PluginRuntimeError::InvalidManifest(format!("trust policy is invalid JSON: {error}"))
+        })?;
+        let Some(object) = value.as_object() else {
+            return Err(PluginRuntimeError::InvalidManifest(
+                "trust policy must be a JSON object".to_string(),
+            ));
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "schema_version" | "plugins") {
+                return Err(PluginRuntimeError::InvalidManifest(format!(
+                    "trust policy has an unknown field `{key}`"
+                )));
+            }
+        }
+        if object
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
+        {
+            return Err(PluginRuntimeError::InvalidManifest(
+                "trust policy schema_version must be 1".to_string(),
+            ));
+        }
+        let mut entries = BTreeMap::new();
+        if let Some(plugins) = object.get("plugins") {
+            let Some(plugins) = plugins.as_object() else {
+                return Err(PluginRuntimeError::InvalidManifest(
+                    "trust policy `plugins` must be an object".to_string(),
+                ));
+            };
+            for (id, entry) in plugins {
+                if id.is_empty() {
+                    return Err(PluginRuntimeError::InvalidManifest(
+                        "trust policy contains an empty plugin id".to_string(),
+                    ));
+                }
+                let Some(entry) = entry.as_object() else {
+                    return Err(PluginRuntimeError::InvalidManifest(format!(
+                        "trust policy entry `{id}` must be an object"
+                    )));
+                };
+                for key in entry.keys() {
+                    if key != "pinned" {
+                        return Err(PluginRuntimeError::InvalidManifest(format!(
+                            "trust policy entry `{id}` has an unknown field `{key}`"
+                        )));
+                    }
+                }
+                let Some(pinned) = entry.get("pinned").and_then(serde_json::Value::as_array) else {
+                    return Err(PluginRuntimeError::InvalidManifest(format!(
+                        "trust policy entry `{id}` needs a `pinned` array"
+                    )));
+                };
+                if pinned.is_empty() {
+                    return Err(PluginRuntimeError::InvalidManifest(format!(
+                        "trust policy entry `{id}` has no pinned digests"
+                    )));
+                }
+                let mut digests = Vec::new();
+                for digest in pinned {
+                    let Some(digest) = digest.as_str() else {
+                        return Err(PluginRuntimeError::InvalidManifest(format!(
+                            "trust policy entry `{id}` has a non-string digest"
+                        )));
+                    };
+                    if digest.len() != 64
+                        || !digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    {
+                        return Err(PluginRuntimeError::InvalidManifest(format!(
+                            "trust policy entry `{id}` has an invalid SHA-256 digest `{digest}`"
+                        )));
+                    }
+                    digests.push(digest.to_string());
+                }
+                entries.insert(id.clone(), digests);
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, PluginRuntimeError> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(PluginRuntimeError::InvalidManifest(
+                "trust policy must be a regular file".to_string(),
+            ));
+        }
+        if metadata.len() > MAX_PLUGIN_TRUST_POLICY_BYTES {
+            return Err(PluginRuntimeError::InvalidManifest(format!(
+                "trust policy exceeds the {MAX_PLUGIN_TRUST_POLICY_BYTES}-byte limit"
+            )));
+        }
+        let text = std::fs::read_to_string(path)?;
+        Self::from_json(&text)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn pinned(&self, id: &str) -> Option<&[String]> {
+        self.entries.get(id).map(Vec::as_slice)
+    }
+
+    /// Enforce the policy for one bundle digest. An empty policy accepts
+    /// everything; a non-empty policy accepts only listed ids with a pinned
+    /// digest.
+    pub fn verify(&self, id: &str, fingerprint: &str) -> Result<(), PluginRuntimeError> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        let Some(pinned) = self.entries.get(id) else {
+            return Err(PluginRuntimeError::Unsupported(format!(
+                "plugin `{id}` is not listed in the trust policy; pin its bundle digest in {TRUST_POLICY_FILE} before installing"
+            )));
+        };
+        if !pinned.iter().any(|digest| digest == fingerprint) {
+            return Err(PluginRuntimeError::Unsupported(format!(
+                "plugin `{id}` bundle digest {fingerprint} does not match any pinned digest ({})",
+                pinned.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
+
+const MAX_PLUGIN_TRUST_POLICY_BYTES: u64 = 256 * 1024;
+
 /// User-scoped store of installed dynamic plugins.
 #[derive(Debug, Clone)]
 pub struct PluginStore {
     root: PathBuf,
+    trust: PluginTrustPolicy,
 }
 
 impl PluginStore {
@@ -361,13 +548,22 @@ impl PluginStore {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         }
-        Ok(Self {
-            root: root.canonicalize()?,
-        })
+        let root = root.canonicalize()?;
+        let policy_path = root.join(TRUST_POLICY_FILE);
+        let trust = if policy_path.exists() {
+            PluginTrustPolicy::load(&policy_path)?
+        } else {
+            PluginTrustPolicy::default()
+        };
+        Ok(Self { root, trust })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn trust_policy(&self) -> &PluginTrustPolicy {
+        &self.trust
     }
 
     pub fn discover(&self) -> Result<Vec<InstalledPlugin>, PluginRuntimeError> {
@@ -442,6 +638,7 @@ impl PluginStore {
         }
         let files = collect_bundle_files(&bundle)?;
         let source_fingerprint = fingerprint_files(&files)?;
+        self.trust.verify(&manifest.id, &source_fingerprint)?;
         let destination = self.root.join(&manifest.id);
         if destination.exists() {
             let metadata = std::fs::symlink_metadata(&destination)?;
@@ -473,11 +670,10 @@ impl PluginStore {
                 ));
             }
             if replace && destination.exists() {
-                let backup = self.root.join(format!(".backup-{}-{nonce}", manifest.id));
-                std::fs::rename(&destination, &backup)?;
+                let backup = self.retain_version(&manifest.id, nonce)?;
                 match std::fs::rename(&staging, &destination) {
                     Ok(()) => {
-                        let _ = std::fs::remove_dir_all(backup);
+                        let _ = self.prune_versions(&manifest.id);
                     }
                     Err(error) => {
                         let _ = std::fs::rename(&backup, &destination);
@@ -497,6 +693,176 @@ impl PluginStore {
             manifest,
             directory: destination,
         })
+    }
+
+    fn versions_directory(&self, id: &str) -> PathBuf {
+        self.root.join(VERSIONS_DIRECTORY).join(id)
+    }
+
+    /// Move the current bundle into the hidden version history and return its
+    /// new path. The digest is best-effort: an already unreadable bundle is
+    /// still retained (with no fingerprint) instead of being destroyed.
+    fn retain_version(&self, id: &str, sequence: u128) -> Result<PathBuf, PluginRuntimeError> {
+        let current = self.root.join(id);
+        let fingerprint = collect_bundle_files(&current)
+            .and_then(|files| fingerprint_files(&files))
+            .ok();
+        let versions_root = self.root.join(VERSIONS_DIRECTORY);
+        if !checked_directory(&versions_root)? {
+            std::fs::create_dir(&versions_root)?;
+        }
+        let history = self.versions_directory(id);
+        if !checked_directory(&history)? {
+            std::fs::create_dir(&history)?;
+        }
+        let name = format!(
+            "{sequence:039}-{}",
+            fingerprint.as_deref().unwrap_or("unverified")
+        );
+        let retained = history.join(name);
+        if retained.exists() {
+            return Err(PluginRuntimeError::InvalidManifest(format!(
+                "retained plugin version already exists: {}",
+                retained.display()
+            )));
+        }
+        std::fs::rename(&current, &retained)?;
+        Ok(retained)
+    }
+
+    fn retained_versions(
+        &self,
+        id: &str,
+    ) -> Result<Vec<RetainedPluginVersion>, PluginRuntimeError> {
+        let versions_root = self.root.join(VERSIONS_DIRECTORY);
+        if !checked_directory(&versions_root)? {
+            return Ok(Vec::new());
+        }
+        let history = self.versions_directory(id);
+        if !checked_directory(&history)? {
+            return Ok(Vec::new());
+        }
+        let mut versions = Vec::new();
+        for entry in std::fs::read_dir(&history)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((sequence, fingerprint)) = name.split_once('-') else {
+                continue;
+            };
+            let Ok(sequence) = sequence.parse::<u128>() else {
+                continue;
+            };
+            versions.push(RetainedPluginVersion {
+                fingerprint: (fingerprint != "unverified").then(|| fingerprint.to_string()),
+                directory: entry.path(),
+                sequence,
+            });
+        }
+        versions.sort_by_key(|version| version.sequence);
+        Ok(versions)
+    }
+
+    fn prune_versions(&self, id: &str) -> Result<(), PluginRuntimeError> {
+        let versions = self.retained_versions(id)?;
+        if versions.len() <= RETAINED_PLUGIN_VERSIONS {
+            return Ok(());
+        }
+        for version in &versions[..versions.len() - RETAINED_PLUGIN_VERSIONS] {
+            std::fs::remove_dir_all(&version.directory)?;
+        }
+        Ok(())
+    }
+
+    /// Public view of the retained bundles for a plugin, oldest first.
+    pub fn history(&self, id: &str) -> Result<Vec<RetainedPluginVersion>, PluginRuntimeError> {
+        self.retained_versions(id)
+    }
+
+    /// Roll back to the newest retained bundle. The bundle being replaced is
+    /// itself retained, so a second rollback returns to it (undo/redo).
+    pub fn rollback(&self, id: &str) -> Result<InstalledPlugin, PluginRuntimeError> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(PluginRuntimeError::InvalidManifest(
+                "invalid plugin id".to_string(),
+            ));
+        }
+        let destination = self.root.join(id);
+        match std::fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(PluginRuntimeError::InvalidManifest(format!(
+                    "installed plugin path is not a regular directory: {}",
+                    destination.display()
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PluginRuntimeError::NotFound(id.to_string()))
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let mut versions = self.retained_versions(id)?;
+        let Some(previous) = versions.pop() else {
+            return Err(PluginRuntimeError::NotFound(format!(
+                "{id} has no retained version to roll back to"
+            )));
+        };
+        let nonce = unique_suffix();
+        let parked = self.root.join(format!(".rollback-{id}-{nonce}"));
+        std::fs::rename(&destination, &parked)?;
+        if let Err(error) = std::fs::rename(&previous.directory, &destination) {
+            let _ = std::fs::rename(&parked, &destination);
+            return Err(error.into());
+        }
+        // Keep the bundle we rolled back from, with a fresh sequence number.
+        let parked_fingerprint = collect_bundle_files(&parked)
+            .and_then(|files| fingerprint_files(&files))
+            .ok();
+        let history = self.versions_directory(id);
+        let name = format!(
+            "{nonce:039}-{}",
+            parked_fingerprint.as_deref().unwrap_or("unverified")
+        );
+        match std::fs::rename(&parked, history.join(name)) {
+            Ok(()) => {
+                let _ = self.prune_versions(id);
+            }
+            Err(error) => {
+                // The rollback itself succeeded; failing to retain the newer
+                // bundle is reported rather than silently ignored.
+                return Err(error.into());
+            }
+        }
+        let manifest = read_manifest(&destination.join(PLUGIN_MANIFEST_FILE))?;
+        let entrypoint = safe_join(&destination, &manifest.entrypoint)?;
+        if !entrypoint.is_file() {
+            return Err(PluginRuntimeError::InvalidManifest(format!(
+                "rolled back plugin `{id}` has no entrypoint"
+            )));
+        }
+        Ok(InstalledPlugin {
+            manifest,
+            directory: destination,
+        })
+    }
+
+    /// Compute the installed bundle digest and enforce the trust policy.
+    pub fn verify_installed(&self, id: &str) -> Result<String, PluginRuntimeError> {
+        let plugin = self
+            .discover()?
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == id)
+            .ok_or_else(|| PluginRuntimeError::NotFound(id.to_string()))?;
+        let fingerprint = plugin.fingerprint()?;
+        self.trust.verify(id, &fingerprint)?;
+        Ok(fingerprint)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), PluginRuntimeError> {
@@ -520,6 +886,7 @@ impl PluginStore {
             ));
         }
         std::fs::remove_dir_all(canonical)?;
+        let _ = std::fs::remove_dir_all(self.versions_directory(id));
         Ok(())
     }
 }

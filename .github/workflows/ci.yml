@@ -13,6 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
 
 jobs:
   test:
@@ -21,25 +22,114 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain stable
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: cargo build --workspace --locked
-      - run: cargo run --locked --bin universal -- sbom > target/universal.cdx.json
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
+      - name: Format
+        shell: bash
+        run: set -o pipefail && cargo fmt --all -- --check 2>&1 | tee fmt.log
+      - name: Check
+        shell: bash
+        run: set -o pipefail && cargo check --workspace --all-targets --locked 2>&1 | tee check.log
+      - name: Clippy
+        shell: bash
+        run: set -o pipefail && cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee clippy.log
+      - name: Test
+        shell: bash
+        run: set -o pipefail && cargo test --workspace --locked 2>&1 | tee test.log
+      - name: Benchmark compile check
+        shell: bash
+        run: set -o pipefail && cargo bench --workspace --no-run --locked 2>&1 | tee bench.log
+      - name: Build
+        shell: bash
+        run: set -o pipefail && cargo build --workspace --locked 2>&1 | tee build.log
+      - name: Generate SBOM
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo run --locked --bin universal -- sbom > universal.cdx.json
+          jq -e '.bomFormat == "CycloneDX" and .specVersion != null' universal.cdx.json
+      - name: Upload SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: sbom-${{ matrix.os }}
+          path: universal.cdx.json
+          retention-days: 14
+      - name: Preserve logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: ci-logs-${{ matrix.os }}
+          path: "*.log"
+          if-no-files-found: ignore
+          retention-days: 14
 
   supply-chain:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo install cargo-deny --locked
-      - run: cargo deny check
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # dtolnay/rust-toolchain stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version 0.22.3
+      - name: Deny licenses, sources, duplicates and bans
+        shell: bash
+        run: set -o pipefail && cargo deny check 2>&1 | tee deny.log
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit advisory database
+        shell: bash
+        run: set -o pipefail && cargo audit 2>&1 | tee audit.log
+      - name: Preserve logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: supply-chain-logs
+          path: "*.log"
+          if-no-files-found: ignore
+          retention-days: 14
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # actions/checkout v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # dtolnay/rust-toolchain nightly
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # Swatinem/rust-cache v2
+        with:
+          workspaces: fuzz
+          key: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Bounded fuzz smoke
+        working-directory: fuzz
+        run: |
+          for target in typescript_frontend python_frontend go_frontend ir_deserializer spec_toml; do
+            echo "::group::fuzz $target"
+            cargo +nightly fuzz run "$target" -- -max_total_time=30 -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+      - name: Preserve fuzz crashes on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # actions/upload-artifact v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 14

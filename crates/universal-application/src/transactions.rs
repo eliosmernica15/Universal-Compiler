@@ -112,20 +112,48 @@ impl TransactionJournal {
         });
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        // Write a fresh private file and rename it over the journal instead of
+        // truncating whatever now sits at the journal path: a swapped symlink
+        // is replaced, never followed.
+        let parent = self.path.parent().ok_or_else(|| {
+            ApplicationError::UnsafeOutput(
+                "transaction journal has no parent directory".to_string(),
+            )
+        })?;
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "journal".to_string());
+        let temporary = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            JOURNAL_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let write = (|| -> Result<(), ApplicationError> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write;
+            let mut file = options.open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &self.path)?;
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        use std::io::Write;
-        let mut file = options.open(&self.path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
+        write
     }
 }
+
+static JOURNAL_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecoveryRecord {
@@ -785,6 +813,50 @@ mod tests {
             })
             .count();
         assert_eq!(journals, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn phase_writes_replace_a_swapped_journal_link_instead_of_truncating_its_target() {
+        let root = temp_dir();
+        let destination = root.join("output");
+        fs::create_dir(&destination).unwrap();
+        let staging = root.join(".staging");
+        fs::create_dir(&staging).unwrap();
+        let journal = TransactionJournal::begin(
+            &root,
+            "replace-scaffold",
+            &destination,
+            Some(&staging),
+            None,
+        )
+        .unwrap();
+        let victim = root.join("victim.json");
+        fs::write(&victim, "untouched").unwrap();
+        // A hard link shares the inode on every platform: an in-place truncate
+        // would destroy the victim, while an atomic replace only swaps the name.
+        fs::remove_file(&journal.path).unwrap();
+        fs::hard_link(&victim, &journal.path).unwrap();
+
+        journal.advance("published").unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal.path).unwrap()).unwrap();
+        assert_eq!(written["phase"], "published");
+        // The temporary sibling used for the atomic write is gone.
+        let temporaries = fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(temporaries, 0);
         fs::remove_dir_all(root).unwrap();
     }
 }

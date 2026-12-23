@@ -2798,14 +2798,28 @@ struct MavenCoordinate {
 }
 
 #[derive(Debug, Clone, Default)]
+struct MavenProfile {
+    id: String,
+    active_by_default: bool,
+    /// Activation kinds seen (`property`, `os`, `jdk`, `file`), for reporting.
+    activations: Vec<String>,
+    dependencies: Vec<MavenCoordinate>,
+    managed_dependencies: Vec<MavenCoordinate>,
+    properties: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct MavenPom {
     coordinate: MavenCoordinate,
     parent: Option<MavenCoordinate>,
+    /// `<parent><relativePath>`; `None` with a parent means the explicit empty
+    /// element (no local parent lookup), while the Maven default is `../pom.xml`.
+    parent_relative_path: Option<String>,
     modules: Vec<String>,
     dependencies: Vec<MavenCoordinate>,
     managed_dependencies: Vec<MavenCoordinate>,
     properties: BTreeMap<String, String>,
-    has_profiles: bool,
+    profiles: Vec<MavenProfile>,
 }
 
 fn parse_maven_pom(text: &str, manifest: &str) -> Result<MavenPom, ProjectError> {
@@ -2814,22 +2828,53 @@ fn parse_maven_pom(text: &str, manifest: &str) -> Result<MavenPom, ProjectError>
     let mut stack: Vec<String> = Vec::new();
     let mut dependency: Option<MavenCoordinate> = None;
     let mut parent: MavenCoordinate = MavenCoordinate::default();
+    let mut profile: Option<MavenProfile> = None;
+    let mut saw_relative_path = false;
     for token in tokens {
         match token {
             XmlToken::Start { name, .. } => {
                 if name == "dependency" {
                     dependency = Some(MavenCoordinate::default());
                 }
+                if name == "profile" {
+                    profile = Some(MavenProfile::default());
+                }
+                if pom_inside(&stack, "activation")
+                    && matches!(name.as_str(), "property" | "os" | "jdk" | "file")
+                {
+                    if let Some(profile) = profile.as_mut() {
+                        profile.activations.push(name.clone());
+                    }
+                }
+                if name == "relativePath" && pom_inside(&stack, "parent") {
+                    saw_relative_path = true;
+                }
                 stack.push(name);
             }
             XmlToken::End { name } => {
                 if name == "dependency" {
                     if let Some(coordinate) = dependency.take() {
-                        if pom_inside(&stack, "dependencyManagement") {
+                        if pom_inside(&stack, "profile") {
+                            if let Some(profile) = profile.as_mut() {
+                                if pom_inside(&stack, "dependencyManagement") {
+                                    profile.managed_dependencies.push(coordinate);
+                                } else {
+                                    profile.dependencies.push(coordinate);
+                                }
+                            }
+                        } else if pom_inside(&stack, "dependencyManagement") {
                             pom.managed_dependencies.push(coordinate);
-                        } else if !pom_inside(&stack, "profiles") {
+                        } else {
                             pom.dependencies.push(coordinate);
                         }
+                    }
+                }
+                if name == "profile" {
+                    if let Some(mut completed) = profile.take() {
+                        if completed.id.is_empty() {
+                            completed.id = format!("profile-{}", pom.profiles.len() + 1);
+                        }
+                        pom.profiles.push(completed);
                     }
                 }
                 stack.pop();
@@ -2854,7 +2899,26 @@ fn parse_maven_pom(text: &str, manifest: &str) -> Result<MavenPom, ProjectError>
                         "groupId" => parent.group = Some(value.to_string()),
                         "artifactId" => parent.artifact = Some(value.to_string()),
                         "version" => parent.version = Some(value.to_string()),
+                        "relativePath" => {
+                            pom.parent_relative_path = Some(value.to_string());
+                        }
                         _ => {}
+                    }
+                } else if pom_inside(&stack, "profile") {
+                    let Some(profile) = profile.as_mut() else {
+                        continue;
+                    };
+                    match field {
+                        "id" => profile.id = value.to_string(),
+                        "activeByDefault" => profile.active_by_default = value == "true",
+                        _ => {
+                            if pom_inside(&stack, "properties") {
+                                profile
+                                    .properties
+                                    .entry(field.to_string())
+                                    .or_insert_with(|| value.to_string());
+                            }
+                        }
                     }
                 } else if field == "module" && pom_inside(&stack, "modules") {
                     pom.modules.push(value.to_string());
@@ -2872,9 +2936,6 @@ fn parse_maven_pom(text: &str, manifest: &str) -> Result<MavenPom, ProjectError>
                 }
             }
         }
-        if stack.iter().any(|name| name == "profiles") {
-            pom.has_profiles = true;
-        }
     }
     if pom.parent.is_none() {
         pom.parent = if parent.artifact.is_some() {
@@ -2882,6 +2943,9 @@ fn parse_maven_pom(text: &str, manifest: &str) -> Result<MavenPom, ProjectError>
         } else {
             None
         };
+    }
+    if pom.parent.is_some() && !saw_relative_path {
+        pom.parent_relative_path = Some("../pom.xml".to_string());
     }
     Ok(pom)
 }
@@ -3036,6 +3100,91 @@ fn gradle_project_dependency(source: &str) -> Option<String> {
         .into_iter()
         .next()
         .map(|value| value.trim_start_matches(':').to_string())
+}
+
+/// `gradle/libs.versions.toml` library aliases.
+#[derive(Debug, Clone, Default)]
+struct GradleCatalog {
+    /// alias -> (group, artifact, version)
+    libraries: BTreeMap<String, (String, String, Option<String>)>,
+}
+
+fn parse_gradle_catalog(text: &str, manifest: &str) -> Result<GradleCatalog, ProjectError> {
+    let value = toml::from_str::<toml::Value>(text).map_err(|error| {
+        ProjectError::Scan(format!(
+            "invalid Gradle version catalog {manifest}: {error}"
+        ))
+    })?;
+    let mut catalog = GradleCatalog::default();
+    let versions = value.get("versions").and_then(toml::Value::as_table);
+    let resolve_version = |version: Option<&toml::Value>| -> Option<String> {
+        let version = version?;
+        if let Some(version) = version.as_str() {
+            return Some(version.to_string());
+        }
+        if let Some(reference) = version.get("ref").and_then(toml::Value::as_str) {
+            let entry = versions?.get(reference)?;
+            if let Some(version) = entry.as_str() {
+                return Some(version.to_string());
+            }
+            for key in ["require", "strictly", "prefer"] {
+                if let Some(version) = entry.get(key).and_then(toml::Value::as_str) {
+                    return Some(version.to_string());
+                }
+            }
+            return None;
+        }
+        None
+    };
+    let Some(libraries) = value.get("libraries").and_then(toml::Value::as_table) else {
+        return Ok(catalog);
+    };
+    for (alias, entry) in libraries {
+        let (group, artifact, version) = if let Some(notation) = entry.as_str() {
+            let mut parts = notation.split(':');
+            let group = parts.next().unwrap_or_default();
+            let Some(artifact) = parts.next() else {
+                return Err(ProjectError::Scan(format!(
+                    "Gradle version catalog {manifest}: library `{alias}` is not a `group:artifact[:version]` coordinate"
+                )));
+            };
+            (
+                group.to_string(),
+                artifact.to_string(),
+                parts.next().map(str::to_string),
+            )
+        } else if let Some(table) = entry.as_table() {
+            let (group, artifact) = match (
+                table.get("group").and_then(toml::Value::as_str),
+                table.get("name").and_then(toml::Value::as_str),
+            ) {
+                (Some(group), Some(artifact)) => (group.to_string(), artifact.to_string()),
+                _ => {
+                    let module = table
+                        .get("module")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_default();
+                    let mut parts = module.split(':');
+                    let group = parts.next().unwrap_or_default().to_string();
+                    let Some(artifact) = parts.next() else {
+                        return Err(ProjectError::Scan(format!(
+                            "Gradle version catalog {manifest}: library `{alias}` has no `module` or `group`/`name`"
+                        )));
+                    };
+                    (group, artifact.to_string())
+                }
+            };
+            (group, artifact, resolve_version(table.get("version")))
+        } else {
+            return Err(ProjectError::Scan(format!(
+                "Gradle version catalog {manifest}: library `{alias}` has an unsupported shape"
+            )));
+        };
+        catalog
+            .libraries
+            .insert(alias.clone(), (group, artifact, version));
+    }
+    Ok(catalog)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3897,6 +4046,18 @@ fn inventory_python_lock(
                 .and_then(toml::Value::as_str)
                 .map(str::to_string)
         });
+        if package.get("yanked").and_then(toml::Value::as_bool) == Some(true) {
+            dependency.advisory = Some(
+                package
+                    .get("yank_reason")
+                    .and_then(toml::Value::as_str)
+                    .map(|reason| format!("yanked: {reason}"))
+                    .unwrap_or_else(|| "yanked".to_string()),
+            );
+        }
+        if let Some(license) = package.get("license").and_then(toml::Value::as_str) {
+            dependency.license = Some(license.to_string());
+        }
         if let Some(source) = package.get("source").and_then(toml::Value::as_table) {
             if source
                 .get("editable")
@@ -4251,6 +4412,13 @@ fn inventory_npm_lock(
             .get("license")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
+        if let Some(deprecated) = entry
+            .get("deprecated")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            dependency.advisory = Some(format!("deprecated: {deprecated}"));
+        }
         dependency.dependency_kind =
             if entry.get("dev").and_then(serde_json::Value::as_bool) == Some(true) {
                 "dev".to_string()
@@ -4353,97 +4521,386 @@ fn inventory_go_sum(go_checksums: &mut BTreeMap<String, String>, text: &str) {
     }
 }
 
-fn inventory_maven(
-    inventory: &mut ManifestInventory,
-    manifest: &str,
-    text: &str,
-) -> Result<(), ProjectError> {
-    let pom = parse_maven_pom(text, manifest)?;
-    inventory.manifest("maven", "package", manifest);
+/// Join a manifest-relative base directory with a relative path, dropping
+/// `.` and resolving `..` lexically (paths stay project-relative).
+fn normalize_manifest_path(base_directory: &str, relative: &str) -> String {
+    let mut segments: Vec<String> = base_directory
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .map(str::to_string)
+        .collect();
+    for segment in relative.replace('\\', "/").split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.pop().is_none() {
+                    // Keep the escape visible so the result cannot alias a
+                    // real project-relative manifest path.
+                    segments.push("..".to_string());
+                }
+            }
+            other => segments.push(other.to_string()),
+        }
+    }
+    segments.join("/")
+}
+
+fn pom_coordinate(pom: &MavenPom) -> (Option<String>, Option<String>) {
+    (
+        pom.coordinate
+            .group
+            .clone()
+            .or_else(|| pom.parent.as_ref().and_then(|parent| parent.group.clone())),
+        pom.coordinate.artifact.clone(),
+    )
+}
+
+fn maven_parent_path(
+    path: &str,
+    pom: &MavenPom,
+    poms: &BTreeMap<String, MavenPom>,
+    by_coordinate: &BTreeMap<(String, String), String>,
+) -> Option<String> {
+    if let Some(relative) = &pom.parent_relative_path {
+        let base = path.rsplit_once('/').map(|(base, _)| base).unwrap_or("");
+        let candidate = normalize_manifest_path(base, relative);
+        if let Some(candidate_pom) = poms.get(&candidate) {
+            // Maven only accepts a relative parent when the coordinates match;
+            // otherwise it falls back to the repository, which is not readable
+            // offline.
+            let matches = match &pom.parent {
+                Some(parent) => {
+                    let (group, artifact) = pom_coordinate(candidate_pom);
+                    parent
+                        .group
+                        .as_ref()
+                        .is_none_or(|expected| group.as_ref() == Some(expected))
+                        && parent
+                            .artifact
+                            .as_ref()
+                            .is_none_or(|expected| artifact.as_ref() == Some(expected))
+                }
+                None => true,
+            };
+            if matches {
+                return Some(candidate);
+            }
+        }
+    }
+    let parent = pom.parent.as_ref()?;
+    let group = parent.group.as_ref()?;
+    let artifact = parent.artifact.as_ref()?;
+    by_coordinate
+        .get(&(group.clone(), artifact.clone()))
+        .cloned()
+}
+
+fn maven_effective_properties(
+    path: &str,
+    poms: &BTreeMap<String, MavenPom>,
+    by_coordinate: &BTreeMap<(String, String), String>,
+    visiting: &mut Vec<String>,
+) -> BTreeMap<String, String> {
+    if visiting.iter().any(|entry| entry == path) || visiting.len() > 64 {
+        return BTreeMap::new();
+    }
+    visiting.push(path.to_string());
+    let pom = &poms[path];
+    let mut properties = match maven_parent_path(path, pom, poms, by_coordinate) {
+        Some(parent) => maven_effective_properties(&parent, poms, by_coordinate, visiting),
+        None => BTreeMap::new(),
+    };
+    visiting.pop();
+    for (key, value) in &pom.properties {
+        properties.insert(key.clone(), value.clone());
+    }
+    for profile in pom
+        .profiles
+        .iter()
+        .filter(|profile| profile.active_by_default)
+    {
+        for (key, value) in &profile.properties {
+            properties.insert(key.clone(), value.clone());
+        }
+    }
     let group = pom
         .coordinate
         .group
         .clone()
         .or_else(|| pom.parent.as_ref().and_then(|parent| parent.group.clone()));
-    let artifact = pom.coordinate.artifact.clone();
-    let version = pom
-        .coordinate
-        .version
-        .as_deref()
-        .map(|version| resolve_maven_property(version, &pom.properties))
-        .or_else(|| {
-            pom.parent
-                .as_ref()
-                .and_then(|parent| parent.version.clone())
-        });
-    if let Some(artifact) = &artifact {
-        inventory.package(
-            "maven",
-            &format!("{}.{artifact}", group.clone().unwrap_or_default()),
-            version.clone(),
-            manifest,
-        );
+    let version = pom.coordinate.version.clone().or_else(|| {
+        pom.parent
+            .as_ref()
+            .and_then(|parent| parent.version.clone())
+    });
+    if let Some(group) = group {
+        properties.insert("project.groupId".to_string(), group.clone());
+        properties.insert("pom.groupId".to_string(), group);
     }
-    if pom.has_profiles {
-        inventory.unsupported(
-            manifest,
-            "Maven profiles are not merged; profile-only dependencies may be missing",
-        );
+    if let Some(artifact) = &pom.coordinate.artifact {
+        properties.insert("project.artifactId".to_string(), artifact.clone());
+        properties.insert("pom.artifactId".to_string(), artifact.clone());
     }
-    for module in &pom.modules {
-        let target = format!("{}/pom.xml", module.trim_end_matches('/'));
-        inventory.local_edge(manifest, &target, module);
+    if let Some(version) = version {
+        properties.insert("project.version".to_string(), version.clone());
+        properties.insert("pom.version".to_string(), version);
     }
-    let managed = pom
-        .managed_dependencies
-        .iter()
-        .filter_map(|dependency| {
-            Some((
-                format!(
-                    "{}:{}",
-                    dependency.group.as_deref().unwrap_or_default(),
-                    dependency.artifact.as_deref()?
-                ),
-                dependency.version.clone()?,
-            ))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let from = format!(
-        "maven:{}.{}",
-        group.unwrap_or_default(),
-        artifact.unwrap_or_default()
+    if let Some(parent) = &pom.parent {
+        if let Some(version) = &parent.version {
+            properties.insert("project.parent.version".to_string(), version.clone());
+        }
+        if let Some(group) = &parent.group {
+            properties.insert("project.parent.groupId".to_string(), group.clone());
+        }
+    }
+    properties
+}
+
+fn maven_effective_managed(
+    path: &str,
+    poms: &BTreeMap<String, MavenPom>,
+    by_coordinate: &BTreeMap<(String, String), String>,
+    properties: &BTreeMap<String, BTreeMap<String, String>>,
+    visiting: &mut Vec<String>,
+) -> BTreeMap<String, MavenCoordinate> {
+    if visiting.iter().any(|entry| entry == path) || visiting.len() > 64 {
+        return BTreeMap::new();
+    }
+    visiting.push(path.to_string());
+    let pom = &poms[path];
+    let mut managed = match maven_parent_path(path, pom, poms, by_coordinate) {
+        Some(parent) => maven_effective_managed(&parent, poms, by_coordinate, properties, visiting),
+        None => BTreeMap::new(),
+    };
+    let own_properties = &properties[path];
+    let coordinates = pom.managed_dependencies.iter().chain(
+        pom.profiles
+            .iter()
+            .filter(|profile| profile.active_by_default)
+            .flat_map(|profile| profile.managed_dependencies.iter()),
     );
-    for dependency in pom.dependencies {
-        let Some(artifact) = dependency.artifact else {
+    for coordinate in coordinates {
+        let group = coordinate
+            .group
+            .as_deref()
+            .map(|group| resolve_maven_property(group, own_properties))
+            .unwrap_or_default();
+        let Some(artifact) = coordinate
+            .artifact
+            .as_deref()
+            .map(|artifact| resolve_maven_property(artifact, own_properties))
+        else {
             continue;
         };
-        let name = format!(
-            "{}:{artifact}",
-            dependency.group.as_deref().unwrap_or_default()
+        if coordinate.scope.as_deref() == Some("import") {
+            let Some(target) = by_coordinate.get(&(group, artifact)) else {
+                continue;
+            };
+            if target != path {
+                for (key, value) in
+                    maven_effective_managed(target, poms, by_coordinate, properties, visiting)
+                {
+                    managed.insert(key, value);
+                }
+            }
+        } else {
+            managed.insert(format!("{group}:{artifact}"), coordinate.clone());
+        }
+    }
+    visiting.pop();
+    managed
+}
+
+fn inventory_maven_tree(
+    inventory: &mut ManifestInventory,
+    poms: &[(String, String)],
+) -> Result<(), ProjectError> {
+    let mut parsed = BTreeMap::new();
+    for (path, text) in poms {
+        parsed.insert(path.clone(), parse_maven_pom(text, path)?);
+    }
+    let mut by_coordinate = BTreeMap::<(String, String), String>::new();
+    for (path, pom) in &parsed {
+        let group = pom
+            .coordinate
+            .group
+            .as_ref()
+            .or_else(|| pom.parent.as_ref().and_then(|parent| parent.group.as_ref()));
+        if let (Some(group), Some(artifact)) = (group, &pom.coordinate.artifact) {
+            by_coordinate
+                .entry((group.clone(), artifact.clone()))
+                .or_insert_with(|| path.clone());
+        }
+    }
+    let mut properties = BTreeMap::new();
+    for path in parsed.keys() {
+        properties.insert(
+            path.clone(),
+            maven_effective_properties(path, &parsed, &by_coordinate, &mut Vec::new()),
         );
-        let requirement = dependency
+    }
+    let mut managed = BTreeMap::new();
+    for path in parsed.keys() {
+        managed.insert(
+            path.clone(),
+            maven_effective_managed(path, &parsed, &by_coordinate, &properties, &mut Vec::new()),
+        );
+    }
+    for (path, pom) in &parsed {
+        inventory.manifest("maven", "package", path);
+        let pom_properties = &properties[path];
+        let group = pom
+            .coordinate
+            .group
+            .clone()
+            .or_else(|| pom.parent.as_ref().and_then(|parent| parent.group.clone()));
+        let artifact = pom.coordinate.artifact.clone();
+        let version = pom
+            .coordinate
             .version
             .as_deref()
-            .map(|version| resolve_maven_property(version, &pom.properties))
-            .or_else(|| managed.get(&name).cloned());
-        let mut record = ManifestDependency::new("maven", &name);
-        record.resolved_version = requirement
-            .as_ref()
-            .filter(|version| !version.contains("${"))
-            .cloned();
-        record.requirement = requirement;
-        record.dependency_kind = match dependency.scope.as_deref() {
-            Some("test") => "dev",
-            Some("provided") | Some("system") => "optional",
-            Some("runtime") => "runtime",
-            _ => "runtime",
+            .map(|version| resolve_maven_property(version, pom_properties))
+            .or_else(|| {
+                pom.parent
+                    .as_ref()
+                    .and_then(|parent| parent.version.clone())
+            });
+        if let Some(artifact) = &artifact {
+            inventory.package(
+                "maven",
+                &format!("{}.{artifact}", group.clone().unwrap_or_default()),
+                version,
+                path,
+            );
         }
-        .to_string();
-        if dependency.optional {
-            record.dependency_kind = "optional".to_string();
+        for module in &pom.modules {
+            let target = format!("{}/pom.xml", module.trim_end_matches('/'));
+            inventory.local_edge(path, &target, module);
         }
-        inventory.edge(&from, &format!("maven:{name}"), "declared");
-        inventory.dependency(record);
+        if pom.parent.is_some() && maven_parent_path(path, pom, &parsed, &by_coordinate).is_none() {
+            if let Some(parent) = &pom.parent {
+                inventory.unsupported(
+                    path,
+                    format!(
+                        "parent POM {}:{}:{} is not in the project; inherited properties and dependencyManagement are not merged",
+                        parent.group.as_deref().unwrap_or("?"),
+                        parent.artifact.as_deref().unwrap_or("?"),
+                        parent.version.as_deref().unwrap_or("?")
+                    ),
+                );
+            }
+        }
+        for profile in &pom.profiles {
+            if profile.active_by_default {
+                continue;
+            }
+            inventory.unsupported(
+                path,
+                format!(
+                    "Maven profile `{}` is not active by default (activation: {}); its dependencies are not merged",
+                    if profile.id.is_empty() {
+                        "unnamed"
+                    } else {
+                        &profile.id
+                    },
+                    if profile.activations.is_empty() {
+                        "none declared".to_string()
+                    } else {
+                        profile.activations.join(", ")
+                    }
+                ),
+            );
+        }
+        for coordinate in &pom.managed_dependencies {
+            if coordinate.scope.as_deref() != Some("import") {
+                continue;
+            }
+            let group = coordinate
+                .group
+                .as_deref()
+                .map(|group| resolve_maven_property(group, pom_properties))
+                .unwrap_or_default();
+            let artifact = coordinate
+                .artifact
+                .as_deref()
+                .map(|artifact| resolve_maven_property(artifact, pom_properties))
+                .unwrap_or_default();
+            if !by_coordinate.contains_key(&(group.clone(), artifact.clone())) {
+                inventory.unsupported(
+                    path,
+                    format!(
+                        "imported BOM {group}:{artifact} is not in the project; its dependencyManagement is not merged"
+                    ),
+                );
+            }
+        }
+        let from = format!(
+            "maven:{}.{}",
+            group.unwrap_or_default(),
+            artifact.unwrap_or_default()
+        );
+        let mut dependencies = pom.dependencies.clone();
+        for profile in &pom.profiles {
+            if profile.active_by_default {
+                dependencies.extend(profile.dependencies.clone());
+            }
+        }
+        let managed_for_pom = &managed[path];
+        for dependency in dependencies {
+            let Some(artifact) = dependency.artifact else {
+                continue;
+            };
+            let name = format!(
+                "{}:{artifact}",
+                dependency.group.as_deref().unwrap_or_default()
+            );
+            let requirement = dependency
+                .version
+                .as_deref()
+                .map(|version| resolve_maven_property(version, pom_properties))
+                .or_else(|| {
+                    managed_for_pom
+                        .get(&name)
+                        .and_then(|coordinate| coordinate.version.as_deref())
+                        .map(|version| resolve_maven_property(version, pom_properties))
+                });
+            let mut record = ManifestDependency::new("maven", &name);
+            record.resolved_version = requirement
+                .as_ref()
+                .filter(|version| !version.contains("${"))
+                .cloned();
+            record.requirement = requirement;
+            record.dependency_kind = match dependency.scope.as_deref() {
+                Some("test") => "dev",
+                Some("provided") | Some("system") => "optional",
+                Some("runtime") => "runtime",
+                _ => "runtime",
+            }
+            .to_string();
+            if dependency.optional {
+                record.dependency_kind = "optional".to_string();
+            }
+            if record.requirement.is_none() {
+                inventory.unsupported(
+                    path,
+                    format!("version of `{name}` is neither declared nor managed"),
+                );
+            } else if record
+                .requirement
+                .as_deref()
+                .is_some_and(|requirement| requirement.contains("${"))
+            {
+                inventory.unsupported(
+                    path,
+                    format!(
+                        "version of `{name}` stays unresolved: {}",
+                        record.requirement.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
+            inventory.edge(&from, &format!("maven:{name}"), "declared");
+            inventory.dependency(record);
+        }
     }
     Ok(())
 }
@@ -4452,6 +4909,7 @@ fn inventory_gradle(
     inventory: &mut ManifestInventory,
     manifest: &str,
     text: &str,
+    catalog: &GradleCatalog,
 ) -> Result<(), ProjectError> {
     let gradle = parse_gradle(text, manifest)?;
     inventory.manifest(
@@ -4480,6 +4938,31 @@ fn inventory_gradle(
         if project_path.is_some() {
             continue;
         }
+        let catalog_alias = notation
+            .strip_prefix("libs.")
+            .map(|alias| alias.split('.').collect::<Vec<_>>().join("-"));
+        let mut catalog_version_missing = false;
+        let notation = match catalog_alias {
+            Some(alias) => match catalog.libraries.get(&alias) {
+                Some((group, artifact, version)) => {
+                    catalog_version_missing = version.is_none();
+                    match version {
+                        Some(version) => format!("{group}:{artifact}:{version}"),
+                        None => format!("{group}:{artifact}"),
+                    }
+                }
+                None => {
+                    inventory.unsupported(
+                        manifest,
+                        format!(
+                            "dependency `{notation}` is not a `group:artifact[:version]` coordinate (version catalog, file or platform dependency); not modeled"
+                        ),
+                    );
+                    continue;
+                }
+            },
+            None => notation,
+        };
         let mut parts = notation.split(':');
         let group = parts.next().unwrap_or("");
         let Some(artifact) = parts.next() else {
@@ -4509,6 +4992,11 @@ fn inventory_gradle(
             inventory.unsupported(
                 manifest,
                 format!("version of `{name}` is a Gradle variable and stays unresolved"),
+            );
+        } else if catalog_version_missing {
+            inventory.unsupported(
+                manifest,
+                format!("version of `{name}` is not declared in the Gradle version catalog"),
             );
         }
         inventory.dependency(dependency);
@@ -4859,6 +5347,391 @@ fn strip_jsonc(text: &str) -> String {
     result
 }
 
+/// Bounded YAML subset used by lockfile adapters: block mappings, block
+/// sequences and quoted or plain scalars. Flow collections (`{a: b}`,
+/// `[a, b]`) are kept as raw scalar text; callers extract fields explicitly
+/// with [`flow_mapping_field`]. Anchors, aliases, tags and block scalars are
+/// rejected rather than guessed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum YamlValue {
+    Scalar(String),
+    Mapping(BTreeMap<String, YamlValue>),
+    Sequence(Vec<YamlValue>),
+}
+
+impl YamlValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            YamlValue::Scalar(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn as_mapping(&self) -> Option<&BTreeMap<String, YamlValue>> {
+        match self {
+            YamlValue::Mapping(entries) => Some(entries),
+            _ => None,
+        }
+    }
+}
+
+/// Read one field from a value that is either a parsed mapping or a flow
+/// mapping kept as raw text (`{integrity: sha512-..., tarball: ...}`).
+fn yaml_field(value: Option<&YamlValue>, key: &str) -> Option<String> {
+    match value? {
+        YamlValue::Mapping(entries) => entries
+            .get(key)
+            .and_then(YamlValue::as_str)
+            .map(str::to_string),
+        YamlValue::Scalar(raw) => flow_mapping_field(raw, key),
+        _ => None,
+    }
+}
+
+fn flow_mapping_field(raw: &str, key: &str) -> Option<String> {
+    let raw = raw.trim();
+    let inner = raw.strip_prefix('{').unwrap_or(raw);
+    let inner = inner.strip_suffix('}').unwrap_or(inner);
+    for part in inner.split(',') {
+        let Some((name, value)) = part.split_once(':') else {
+            continue;
+        };
+        if name.trim().trim_matches(|c| c == '\'' || c == '"') != key {
+            continue;
+        }
+        let value = value.trim().trim_matches(|c| c == '\'' || c == '"');
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+const MAX_YAML_DEPTH: usize = 64;
+
+struct YamlLine {
+    number: usize,
+    indent: usize,
+    content: String,
+}
+
+fn yaml_lines(text: &str, manifest: &str) -> Result<Vec<YamlLine>, ProjectError> {
+    let mut lines = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let number = index + 1;
+        let raw = raw.trim_end_matches('\r');
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        if raw[..indent].contains('\t') {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}:{number}: tabs are unsupported in YAML"
+            )));
+        }
+        let stripped = strip_yaml_comment(raw);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." || trimmed.starts_with('%') {
+            continue;
+        }
+        let indent = stripped.len() - stripped.trim_start().len();
+        let content = stripped[indent..].to_string();
+        if let Some(rest) = content.strip_prefix("- ") {
+            let rest = rest.trim_start();
+            if !rest.is_empty() && split_yaml_key(rest, manifest, number).is_ok() {
+                lines.push(YamlLine {
+                    number,
+                    indent,
+                    content: "-".to_string(),
+                });
+                lines.push(YamlLine {
+                    number,
+                    indent: indent + 2,
+                    content: rest.to_string(),
+                });
+                continue;
+            }
+        }
+        lines.push(YamlLine {
+            number,
+            indent,
+            content,
+        });
+    }
+    Ok(lines)
+}
+
+fn parse_yaml_subset(text: &str, manifest: &str) -> Result<YamlValue, ProjectError> {
+    let lines = yaml_lines(text, manifest)?;
+    if lines.is_empty() {
+        return Ok(YamlValue::Mapping(BTreeMap::new()));
+    }
+    let mut index = 0;
+    let indent = lines[0].indent;
+    let value = parse_yaml_node(&lines, &mut index, indent, manifest, 0)?;
+    if index < lines.len() {
+        return Err(ProjectError::Scan(format!(
+            "{manifest}:{}: unexpected indentation",
+            lines[index].number
+        )));
+    }
+    Ok(value)
+}
+
+fn parse_yaml_node(
+    lines: &[YamlLine],
+    index: &mut usize,
+    indent: usize,
+    manifest: &str,
+    depth: usize,
+) -> Result<YamlValue, ProjectError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(ProjectError::Scan(format!(
+            "{manifest}: YAML nesting exceeds {MAX_YAML_DEPTH} levels"
+        )));
+    }
+    if lines[*index].content == "-" || lines[*index].content.starts_with("- ") {
+        let mut items = Vec::new();
+        while *index < lines.len()
+            && lines[*index].indent == indent
+            && (lines[*index].content == "-" || lines[*index].content.starts_with("- "))
+        {
+            let line = &lines[*index];
+            let rest = line.content[1..].trim_start().to_string();
+            let number = line.number;
+            *index += 1;
+            if rest.is_empty() {
+                let value = if *index < lines.len() && lines[*index].indent > indent {
+                    let child = lines[*index].indent;
+                    parse_yaml_node(lines, index, child, manifest, depth + 1)?
+                } else {
+                    YamlValue::Scalar(String::new())
+                };
+                items.push(value);
+            } else {
+                items.push(YamlValue::Scalar(yaml_scalar(&rest, manifest, number)?));
+            }
+        }
+        return Ok(YamlValue::Sequence(items));
+    }
+    let mut entries = BTreeMap::new();
+    while *index < lines.len() && lines[*index].indent >= indent {
+        let line = &lines[*index];
+        if line.indent > indent {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}:{}: unexpected indentation",
+                line.number
+            )));
+        }
+        if line.content == "-" || line.content.starts_with("- ") {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}:{}: sequence entry inside a mapping",
+                line.number
+            )));
+        }
+        let (key, rest) = split_yaml_key(&line.content, manifest, line.number)?;
+        let number = line.number;
+        *index += 1;
+        if entries.contains_key(&key) {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}:{number}: duplicate YAML key `{key}`"
+            )));
+        }
+        let value = if rest.is_empty() {
+            if *index < lines.len() && lines[*index].indent > indent {
+                let child = lines[*index].indent;
+                parse_yaml_node(lines, index, child, manifest, depth + 1)?
+            } else {
+                YamlValue::Scalar(String::new())
+            }
+        } else {
+            if matches!(rest.as_str(), "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                return Err(ProjectError::Scan(format!(
+                    "{manifest}:{number}: YAML block scalars are unsupported"
+                )));
+            }
+            if rest.starts_with('&') || rest.starts_with('*') {
+                return Err(ProjectError::Scan(format!(
+                    "{manifest}:{number}: YAML anchors and aliases are unsupported"
+                )));
+            }
+            YamlValue::Scalar(yaml_scalar(&rest, manifest, number)?)
+        };
+        entries.insert(key, value);
+    }
+    Ok(YamlValue::Mapping(entries))
+}
+
+/// Unquote a YAML scalar. Plain scalars are returned as written; flow
+/// collections stay raw text.
+fn yaml_scalar(value: &str, manifest: &str, number: usize) -> Result<String, ProjectError> {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('"') {
+        if !rest.ends_with('"') {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}:{number}: unterminated quoted YAML scalar"
+            )));
+        }
+        return serde_json::from_str::<String>(value).map_err(|error| {
+            ProjectError::Scan(format!(
+                "{manifest}:{number}: invalid quoted YAML scalar: {error}"
+            ))
+        });
+    }
+    if let Some(rest) = value.strip_prefix('\'') {
+        if !rest.ends_with('\'') {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}:{number}: unterminated quoted YAML scalar"
+            )));
+        }
+        return Ok(rest[..rest.len() - 1].replace("''", "'"));
+    }
+    Ok(value.to_string())
+}
+
+fn split_yaml_key(
+    line: &str,
+    manifest: &str,
+    number: usize,
+) -> Result<(String, String), ProjectError> {
+    if let Some(rest) = line.strip_prefix('"') {
+        let mut escaped = false;
+        for (offset, character) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match character {
+                '\\' => escaped = true,
+                '"' => {
+                    let key =
+                        serde_json::from_str::<String>(&line[..offset + 2]).map_err(|error| {
+                            ProjectError::Scan(format!(
+                                "{manifest}:{number}: invalid quoted YAML key: {error}"
+                            ))
+                        })?;
+                    let after = line[offset + 2..].trim_start();
+                    let Some(after) = after.strip_prefix(':') else {
+                        return Err(ProjectError::Scan(format!(
+                            "{manifest}:{number}: expected `:` after YAML key"
+                        )));
+                    };
+                    return Ok((key, after.trim().to_string()));
+                }
+                _ => {}
+            }
+        }
+        return Err(ProjectError::Scan(format!(
+            "{manifest}:{number}: unterminated quoted YAML key"
+        )));
+    }
+    if let Some(rest) = line.strip_prefix('\'') {
+        let mut characters = rest.char_indices().peekable();
+        while let Some((offset, character)) = characters.next() {
+            if character != '\'' {
+                continue;
+            }
+            if characters.peek().is_some_and(|(_, next)| *next == '\'') {
+                characters.next();
+                continue;
+            }
+            let key = rest[..offset].replace("''", "'");
+            let after = line[offset + 2..].trim_start();
+            let Some(after) = after.strip_prefix(':') else {
+                return Err(ProjectError::Scan(format!(
+                    "{manifest}:{number}: expected `:` after YAML key"
+                )));
+            };
+            return Ok((key, after.trim().to_string()));
+        }
+        return Err(ProjectError::Scan(format!(
+            "{manifest}:{number}: unterminated quoted YAML key"
+        )));
+    }
+    let (key, rest) = match line.find(": ") {
+        Some(colon) => (&line[..colon], &line[colon + 2..]),
+        None => match line.strip_suffix(':') {
+            Some(key) => (key, ""),
+            None => {
+                return Err(ProjectError::Scan(format!(
+                    "{manifest}:{number}: expected `key: value` YAML entry"
+                )))
+            }
+        },
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(ProjectError::Scan(format!(
+            "{manifest}:{number}: empty YAML key"
+        )));
+    }
+    if key.contains(": ") {
+        return Err(ProjectError::Scan(format!(
+            "{manifest}:{number}: unsupported plain YAML key `{key}`"
+        )));
+    }
+    Ok((key.to_string(), rest.trim().to_string()))
+}
+
+/// First spec token of a Yarn classic line such as `"@scope/name" "^1.0"`.
+fn first_spec_token(line: &str) -> &str {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &line[..end + 2];
+        }
+    }
+    line.split_whitespace().next().unwrap_or(line)
+}
+
+/// Package name from an npm-style spec such as `@scope/name@^1.0.0` or
+/// `name@npm:1.0.0(peer@2)`. The version part is dropped.
+fn npm_spec_name(spec: &str) -> Option<String> {
+    let spec = spec.trim().trim_matches('"');
+    if spec.is_empty() {
+        return None;
+    }
+    let index = if let Some(rest) = spec.strip_prefix('@') {
+        rest.find('@').map(|index| index + 1)
+    } else {
+        spec.find('@')
+    };
+    let name = match index {
+        Some(index) => &spec[..index],
+        None => spec,
+    };
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn split_quoted_commas(value: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, character) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, character) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(active), value) if active == value => quote = None,
+            (None, '\'' | '"') => quote = Some(character),
+            (None, ',') => {
+                items.push(value[start..index].trim().to_string());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < value.len() {
+        items.push(value[start..].trim().to_string());
+    }
+    items.retain(|item| !item.is_empty());
+    items
+}
+
 fn inventory_bun_lock(
     inventory: &mut ManifestInventory,
     manifest: &str,
@@ -4918,6 +5791,424 @@ fn inventory_bun_lock(
         }
     }
     Ok(())
+}
+
+fn inventory_yarn_lock(
+    inventory: &mut ManifestInventory,
+    manifest: &str,
+    text: &str,
+) -> Result<(), ProjectError> {
+    inventory.manifest("yarn", "lockfile", manifest);
+    let classic = text
+        .lines()
+        .take(200)
+        .any(|line| line.trim() == "# yarn lockfile v1")
+        || text.lines().any(|line| {
+            line.starts_with("  ")
+                && line
+                    .trim_start()
+                    .strip_prefix("version ")
+                    .is_some_and(|rest| rest.trim_start().starts_with('"'))
+        });
+    if classic {
+        inventory_yarn_classic(inventory, manifest, text)
+    } else {
+        inventory_yarn_berry(inventory, manifest, text)
+    }
+}
+
+/// Yarn v1 `yarn.lock`: an indentation-based block format, not YAML.
+fn inventory_yarn_classic(
+    inventory: &mut ManifestInventory,
+    manifest: &str,
+    text: &str,
+) -> Result<(), ProjectError> {
+    let mut current: Option<ManifestDependency> = None;
+    let mut in_dependencies = false;
+    let mut count = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            if let Some(dependency) = current.take() {
+                inventory.dependency(dependency);
+            }
+            in_dependencies = false;
+            let header = line.trim_end().trim_end_matches(':');
+            let specs = split_quoted_commas(header);
+            let Some(first) = specs.first() else {
+                continue;
+            };
+            let Some(name) = npm_spec_name(first) else {
+                inventory.unsupported(
+                    manifest,
+                    format!("Yarn entry `{first}` has no package name"),
+                );
+                continue;
+            };
+            count += 1;
+            if count > MAX_INVENTORY_DEPENDENCIES {
+                return Err(ProjectError::Scan(format!(
+                    "{manifest}: dependency inventory exceeds the {MAX_INVENTORY_DEPENDENCIES}-entry limit"
+                )));
+            }
+            let mut dependency = ManifestDependency::new("npm", &name);
+            dependency.source = "lockfile".to_string();
+            dependency.dependency_kind = "indirect".to_string();
+            current = Some(dependency);
+            continue;
+        }
+        let Some(dependency) = current.as_mut() else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if indent == 2 {
+            if let Some(value) = trimmed.strip_prefix("version ") {
+                dependency.resolved_version = Some(value.trim().trim_matches('"').to_string());
+            } else if let Some(value) = trimmed.strip_prefix("resolved ") {
+                let value = value.trim().trim_matches('"');
+                if let Some(path) = value.strip_prefix("file:") {
+                    dependency.source = "path".to_string();
+                    dependency.path = Some(path.to_string());
+                } else if value.starts_with("git") || value.contains(".git#") {
+                    dependency.source = "git".to_string();
+                    dependency.path = Some(value.to_string());
+                }
+            } else if let Some(value) = trimmed.strip_prefix("integrity ") {
+                dependency.checksum = Some(value.trim().to_string());
+            }
+            in_dependencies = trimmed == "dependencies:"
+                || trimmed == "optionalDependencies:"
+                || trimmed == "peerDependencies:";
+        } else if indent >= 4 && in_dependencies {
+            if let Some(name) = npm_spec_name(first_spec_token(trimmed)) {
+                let from = identity(
+                    "npm",
+                    &dependency.name,
+                    dependency.resolved_version.as_deref(),
+                );
+                inventory.edge(&from, &format!("npm:{name}"), "resolved");
+            }
+        }
+    }
+    if let Some(dependency) = current.take() {
+        inventory.dependency(dependency);
+    }
+    Ok(())
+}
+
+/// Yarn Berry (`yarn.lock` v2+): a YAML mapping of resolution specs.
+fn inventory_yarn_berry(
+    inventory: &mut ManifestInventory,
+    manifest: &str,
+    text: &str,
+) -> Result<(), ProjectError> {
+    let root = parse_yaml_subset(text, manifest)?;
+    let Some(entries) = root.as_mapping() else {
+        return Err(ProjectError::Scan(format!(
+            "{manifest}: Yarn lockfile is not a YAML mapping"
+        )));
+    };
+    let mut count = 0usize;
+    for (spec, entry) in entries {
+        if spec == "__metadata" {
+            continue;
+        }
+        let Some(entry) = entry.as_mapping() else {
+            inventory.unsupported(manifest, format!("Yarn entry `{spec}` is not a mapping"));
+            continue;
+        };
+        count += 1;
+        if count > MAX_INVENTORY_DEPENDENCIES {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}: dependency inventory exceeds the {MAX_INVENTORY_DEPENDENCIES}-entry limit"
+            )));
+        }
+        let Some(name) = npm_spec_name(spec) else {
+            inventory.unsupported(manifest, format!("Yarn entry `{spec}` has no package name"));
+            continue;
+        };
+        let mut dependency = ManifestDependency::new("npm", &name);
+        dependency.source = "lockfile".to_string();
+        dependency.dependency_kind = "indirect".to_string();
+        dependency.resolved_version = entry
+            .get("version")
+            .and_then(YamlValue::as_str)
+            .map(str::to_string);
+        dependency.checksum = entry
+            .get("checksum")
+            .and_then(YamlValue::as_str)
+            .map(str::to_string);
+        if let Some(resolution) = entry.get("resolution").and_then(YamlValue::as_str) {
+            if resolution.contains("@workspace:") || resolution.contains("@file:") {
+                dependency.source = "workspace".to_string();
+                dependency.path = resolution
+                    .split_once('@')
+                    .map(|(_, location)| location.to_string());
+            }
+        }
+        if entry.get("linkType").and_then(YamlValue::as_str) == Some("soft") {
+            dependency.source = "workspace".to_string();
+        }
+        let from = identity("npm", &name, dependency.resolved_version.as_deref());
+        for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            let Some(children) = entry.get(section).and_then(YamlValue::as_mapping) else {
+                continue;
+            };
+            for child in children.keys() {
+                if let Some(child) = npm_spec_name(child) {
+                    inventory.edge(&from, &format!("npm:{child}"), "resolved");
+                }
+            }
+        }
+        inventory.dependency(dependency);
+    }
+    Ok(())
+}
+
+fn inventory_pnpm_lock(
+    inventory: &mut ManifestInventory,
+    manifest: &str,
+    text: &str,
+) -> Result<(), ProjectError> {
+    let root = parse_yaml_subset(text, manifest)?;
+    let Some(entries) = root.as_mapping() else {
+        return Err(ProjectError::Scan(format!(
+            "{manifest}: pnpm lockfile is not a YAML mapping"
+        )));
+    };
+    inventory.manifest("pnpm", "lockfile", manifest);
+    if entries.get("lockfileVersion").is_none() {
+        inventory.unsupported(
+            manifest,
+            "pnpm lockfile has no `lockfileVersion`; package keys are parsed on a best-effort basis",
+        );
+    }
+    if let Some(importers) = entries.get("importers") {
+        let Some(importers) = importers.as_mapping() else {
+            inventory.unsupported(manifest, "pnpm `importers` section is not a mapping");
+            return Ok(());
+        };
+        for (importer, table) in importers {
+            if let Some(table) = table.as_mapping() {
+                record_pnpm_importer(inventory, importer, table);
+            }
+        }
+    } else {
+        let mut table = BTreeMap::new();
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+        ] {
+            if let Some(value) = entries.get(section) {
+                table.insert(section.to_string(), value.clone());
+            }
+        }
+        record_pnpm_importer(inventory, ".", &table);
+    }
+    let Some(packages) = entries.get("packages") else {
+        return Ok(());
+    };
+    let Some(packages) = packages.as_mapping() else {
+        inventory.unsupported(manifest, "pnpm `packages` section is not a mapping");
+        return Ok(());
+    };
+    let mut count = 0usize;
+    for (key, entry) in packages {
+        count += 1;
+        if count > MAX_INVENTORY_DEPENDENCIES {
+            return Err(ProjectError::Scan(format!(
+                "{manifest}: dependency inventory exceeds the {MAX_INVENTORY_DEPENDENCIES}-entry limit"
+            )));
+        }
+        let Some((name, version)) = pnpm_package_key(key) else {
+            inventory.unsupported(
+                manifest,
+                format!("pnpm package key `{key}` is not a `name@version` entry"),
+            );
+            continue;
+        };
+        let mut dependency = ManifestDependency::new("npm", &name);
+        dependency.source = "lockfile".to_string();
+        dependency.resolved_version = version.clone();
+        dependency.dependency_kind = "indirect".to_string();
+        if let Some(entry) = entry.as_mapping() {
+            dependency.checksum = yaml_field(entry.get("resolution"), "integrity");
+            if let Some(tarball) = yaml_field(entry.get("resolution"), "tarball") {
+                if tarball.starts_with("file:") {
+                    dependency.source = "path".to_string();
+                    dependency.path = Some(tarball);
+                }
+            }
+            if entry.get("dev").and_then(YamlValue::as_str) == Some("true") {
+                dependency.dependency_kind = "dev".to_string();
+            } else if entry.get("optional").and_then(YamlValue::as_str) == Some("true") {
+                dependency.dependency_kind = "optional".to_string();
+            }
+            if let Some(deprecated) = entry
+                .get("deprecated")
+                .and_then(YamlValue::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                dependency.advisory = Some(format!("deprecated: {deprecated}"));
+            }
+        }
+        let from = identity("npm", &name, version.as_deref());
+        if let Some(entry) = entry.as_mapping() {
+            for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                if let Some(children) = entry.get(section).and_then(YamlValue::as_mapping) {
+                    for child in children.keys() {
+                        if let Some(child) = pnpm_dependency_name(child) {
+                            inventory.edge(&from, &format!("npm:{child}"), "resolved");
+                        }
+                    }
+                }
+            }
+        }
+        inventory.dependency(dependency);
+    }
+    if let Some(snapshots) = entries.get("snapshots").and_then(YamlValue::as_mapping) {
+        for (key, entry) in snapshots {
+            let Some((name, version)) = pnpm_package_key(key) else {
+                continue;
+            };
+            let Some(entry) = entry.as_mapping() else {
+                continue;
+            };
+            let from = identity("npm", &name, version.as_deref());
+            for section in ["dependencies", "optionalDependencies"] {
+                if let Some(children) = entry.get(section).and_then(YamlValue::as_mapping) {
+                    for child in children.keys() {
+                        if let Some(child) = pnpm_dependency_name(child) {
+                            inventory.edge(&from, &format!("npm:{child}"), "resolved");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_pnpm_importer(
+    inventory: &mut ManifestInventory,
+    importer: &str,
+    table: &BTreeMap<String, YamlValue>,
+) {
+    for (section, kind) in [
+        ("dependencies", "runtime"),
+        ("devDependencies", "dev"),
+        ("optionalDependencies", "optional"),
+        ("peerDependencies", "peer"),
+    ] {
+        let Some(entries) = table.get(section).and_then(YamlValue::as_mapping) else {
+            continue;
+        };
+        for (name, value) in entries {
+            let mut dependency = ManifestDependency::new("npm", name);
+            match value {
+                YamlValue::Mapping(entry) => {
+                    dependency.requirement = entry
+                        .get("specifier")
+                        .and_then(YamlValue::as_str)
+                        .map(str::to_string);
+                    if let Some(version) = entry.get("version").and_then(YamlValue::as_str) {
+                        apply_pnpm_version(&mut dependency, version);
+                    }
+                }
+                YamlValue::Scalar(version) => {
+                    dependency.requirement = Some(version.clone());
+                    apply_pnpm_version(&mut dependency, version);
+                }
+                _ => {}
+            }
+            dependency.dependency_kind = kind.to_string();
+            inventory.edge(
+                &format!("pnpm-importer:{importer}"),
+                &identity("npm", name, dependency.resolved_version.as_deref()),
+                "declared",
+            );
+            inventory.dependency(dependency);
+        }
+    }
+}
+
+fn apply_pnpm_version(dependency: &mut ManifestDependency, version: &str) {
+    let version = version.split('(').next().unwrap_or(version);
+    if let Some(path) = version.strip_prefix("link:") {
+        dependency.source = "workspace".to_string();
+        dependency.path = Some(path.to_string());
+    } else if let Some(path) = version.strip_prefix("file:") {
+        dependency.source = "path".to_string();
+        dependency.path = Some(path.to_string());
+    } else if version.starts_with("http") || version.starts_with("git") {
+        dependency.source = "url".to_string();
+        dependency.path = Some(version.to_string());
+    } else if version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        dependency.resolved_version = Some(version.to_string());
+    }
+}
+
+/// `name@version` (v6/v9) or `name/version` (v5) pnpm package key, with peer
+/// suffixes and the leading slash removed.
+fn pnpm_package_key(key: &str) -> Option<(String, Option<String>)> {
+    let key = key.trim();
+    let key = key.strip_prefix('/').unwrap_or(key);
+    let key = key.split('(').next().unwrap_or(key);
+    if key.is_empty() || key.starts_with("file:") || key.starts_with("link:") {
+        return None;
+    }
+    // pnpm v5: `/name/1.2.3_peer@x` or `/@scope/name/1.2.3`.
+    let mut parts = key.split('/');
+    if let Some(first) = parts.next() {
+        if let Some(second) = parts.next() {
+            if first.starts_with('@') {
+                if let Some(third) = parts.next() {
+                    if third.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        return Some((
+                            format!("{first}/{second}"),
+                            Some(third.split('_').next().unwrap_or(third).to_string()),
+                        ));
+                    }
+                }
+            } else if second.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some((
+                    first.to_string(),
+                    Some(second.split('_').next().unwrap_or(second).to_string()),
+                ));
+            }
+        }
+    }
+    // pnpm v6/v9: `name@version` (scoped names keep their leading `@`).
+    let index = key.rfind('@')?;
+    if index == 0 {
+        return None;
+    }
+    let (name, version) = (&key[..index], &key[index + 1..]);
+    if name.is_empty() || !version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((name.to_string(), Some(version.to_string())))
+}
+
+/// Dependency name from a pnpm edge value, which may be a plain name or a
+/// `name@version(peer)` key.
+fn pnpm_dependency_name(value: &str) -> Option<String> {
+    if let Some((name, _)) = pnpm_package_key(value) {
+        return Some(name);
+    }
+    let value = value.trim().trim_start_matches('/');
+    let value = value.split('(').next().unwrap_or(value);
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 fn inventory_pipfile_lock(
@@ -5251,6 +6542,9 @@ pub fn analyze_manifest_inventory(path: &Path) -> Result<ManifestInventory, Proj
     let mut inventory = ManifestInventory::default();
     let mut go_checksums = BTreeMap::<String, String>::new();
     let mut dotnet_central = BTreeMap::<String, String>::new();
+    let mut maven_poms = Vec::<(String, String)>::new();
+    let mut gradle_files = Vec::<(String, String)>::new();
+    let mut gradle_catalog_files = Vec::<(String, String)>::new();
     let mut entries_scanned = 0usize;
     let walker = WalkDir::new(&root)
         .follow_links(false)
@@ -5333,12 +6627,12 @@ pub fn analyze_manifest_inventory(path: &Path) -> Result<ManifestInventory, Proj
                 inventory_npm_lock(&mut inventory, &relative, &text)?;
             }
             "yarn.lock" => {
-                inventory.manifest("yarn", "lockfile", &relative);
-                inventory.unsupported(&relative, "Yarn lock resolution is not modeled");
+                let text = bounded_text(entry.path(), MAX_PACKAGE_MANIFEST_BYTES, "Yarn lockfile")?;
+                inventory_yarn_lock(&mut inventory, &relative, &text)?;
             }
             "pnpm-lock.yaml" => {
-                inventory.manifest("pnpm", "lockfile", &relative);
-                inventory.unsupported(&relative, "pnpm lock resolution is not modeled");
+                let text = bounded_text(entry.path(), MAX_PACKAGE_MANIFEST_BYTES, "pnpm lockfile")?;
+                inventory_pnpm_lock(&mut inventory, &relative, &text)?;
             }
             "cargo.toml" => {
                 let text =
@@ -5374,11 +6668,16 @@ pub fn analyze_manifest_inventory(path: &Path) -> Result<ManifestInventory, Proj
             }
             "pom.xml" => {
                 let text = bounded_text(entry.path(), MAX_PACKAGE_MANIFEST_BYTES, "Maven POM")?;
-                inventory_maven(&mut inventory, &relative, &text)?;
+                maven_poms.push((relative, text));
             }
             "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" => {
                 let text = bounded_text(entry.path(), MAX_PACKAGE_MANIFEST_BYTES, "Gradle file")?;
-                inventory_gradle(&mut inventory, &relative, &text)?;
+                gradle_files.push((relative, text));
+            }
+            "libs.versions.toml" => {
+                let text =
+                    bounded_text(entry.path(), MAX_PACKAGE_MANIFEST_BYTES, "Gradle catalog")?;
+                gradle_catalog_files.push((relative, text));
             }
             "go.mod" => {
                 let text = bounded_text(entry.path(), MAX_PACKAGE_MANIFEST_BYTES, "go.mod")?;
@@ -5453,6 +6752,17 @@ pub fn analyze_manifest_inventory(path: &Path) -> Result<ManifestInventory, Proj
                 }
             }
         }
+    }
+    inventory_maven_tree(&mut inventory, &maven_poms)?;
+    let mut gradle_catalog = GradleCatalog::default();
+    for (path, text) in &gradle_catalog_files {
+        let catalog = parse_gradle_catalog(text, path)?;
+        for (alias, entry) in catalog.libraries {
+            gradle_catalog.libraries.insert(alias, entry);
+        }
+    }
+    for (path, text) in &gradle_files {
+        inventory_gradle(&mut inventory, path, text, &gradle_catalog)?;
     }
     finalize_inventory(&root, &mut inventory, &go_checksums, &dotnet_central);
     Ok(inventory)
@@ -6477,5 +7787,359 @@ export interface User {
         }
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn yarn_classic_and_berry_locks_resolve_versions_and_edges() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join("berry")).unwrap();
+        fs::write(
+            root.join("yarn.lock"),
+            "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\n\"@babel/code-frame@^7.0.0\":\n  version \"7.12.13\"\n  resolved \"https://registry.yarnpkg.com/@babel/code-frame/-/code-frame-7.12.13.tgz#abc\"\n  integrity sha512-abc\n  dependencies:\n    \"@babel/highlight\" \"^7.10.4\"\n\nlodash@^4.17.20:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("berry/yarn.lock"),
+            "__metadata:\n  version: 6\n  cacheKey: 8\n\n\"left-pad@npm:^1.3.0\":\n  version: 1.3.0\n  resolution: \"left-pad@npm:1.3.0\"\n  checksum: \"sha512-xyz\"\n  languageName: node\n  linkType: hard\n  dependencies:\n    \"is-number\": \"npm:^7.0.0\"\n\n\"workspace@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"workspace@workspace:.\"\n  linkType: soft\n",
+        )
+        .unwrap();
+
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+
+        let code_frame = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.name == "@babel/code-frame")
+            .unwrap();
+        assert_eq!(code_frame.ecosystem, "npm");
+        assert_eq!(code_frame.source, "lockfile");
+        assert_eq!(code_frame.resolved_version.as_deref(), Some("7.12.13"));
+        assert_eq!(code_frame.checksum.as_deref(), Some("sha512-abc"));
+        assert!(inventory.dependency_edges.iter().any(|edge| {
+            edge.from == "npm:@babel/code-frame@7.12.13" && edge.to == "npm:@babel/highlight"
+        }));
+        let lodash = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.name == "lodash")
+            .unwrap();
+        assert_eq!(lodash.resolved_version.as_deref(), Some("4.17.21"));
+
+        let left_pad = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.name == "left-pad")
+            .unwrap();
+        assert_eq!(left_pad.resolved_version.as_deref(), Some("1.3.0"));
+        assert_eq!(left_pad.checksum.as_deref(), Some("sha512-xyz"));
+        assert!(inventory
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.name == "workspace" && dependency.source == "workspace"));
+        assert!(inventory
+            .manifests
+            .iter()
+            .any(|record| record.ecosystem == "yarn" && record.path == "berry/yarn.lock"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pnpm_lock_resolves_importers_packages_and_snapshots() {
+        let root = temp_dir();
+        fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      react:\n        specifier: ^18.2.0\n        version: 18.2.0\n    devDependencies:\n      typescript:\n        specifier: ^5.0.0\n        version: 5.4.0\n\npackages:\n  react@18.2.0:\n    resolution: {integrity: sha512-react}\n    deprecated: use 18.3 instead\n  typescript@5.4.0:\n    resolution: {integrity: sha512-ts}\n\nsnapshots:\n  react@18.2.0:\n    dependencies:\n      loose-envify: 1.4.0\n",
+        )
+        .unwrap();
+
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+
+        let react = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| {
+                dependency.name == "react" && dependency.requirement.as_deref() == Some("^18.2.0")
+            })
+            .unwrap();
+        assert_eq!(react.resolved_version.as_deref(), Some("18.2.0"));
+        assert_eq!(react.dependency_kind, "runtime");
+        let react_package = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.name == "react" && dependency.source == "lockfile")
+            .unwrap();
+        assert_eq!(react_package.checksum.as_deref(), Some("sha512-react"));
+        assert_eq!(
+            react_package.advisory.as_deref(),
+            Some("deprecated: use 18.3 instead")
+        );
+        assert!(inventory
+            .dependency_edges
+            .iter()
+            .any(|edge| { edge.from == "npm:react@18.2.0" && edge.to == "npm:loose-envify" }));
+        assert!(inventory.dependencies.iter().any(
+            |dependency| dependency.name == "typescript" && dependency.dependency_kind == "dev"
+        ));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pnpm_v5_keys_parse_and_malformed_locks_report_precisely() {
+        let root = temp_dir();
+        fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: 5.4\ndependencies:\n  lodash: 4.17.21\npackages:\n  /lodash/4.17.21:\n    resolution: {integrity: sha1-lodash}\n  /@scope/pkg/1.0.0:\n    resolution: {integrity: sha1-scope}\n  /react-dom/18.2.0_react@18.2.0:\n    resolution: {integrity: sha1-dom}\n",
+        )
+        .unwrap();
+
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+        let version = |name: &str| {
+            inventory
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == name)
+                .and_then(|dependency| dependency.resolved_version.clone())
+        };
+        assert_eq!(version("lodash").as_deref(), Some("4.17.21"));
+        assert_eq!(version("@scope/pkg").as_deref(), Some("1.0.0"));
+        assert_eq!(version("react-dom").as_deref(), Some("18.2.0"));
+
+        fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
+        fs::write(
+            root.join("pnpm-lock.yaml"),
+            "packages:\n  react@18.2.0:\n    resolution: ok\n",
+        )
+        .unwrap();
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+        assert!(inventory
+            .unsupported
+            .iter()
+            .any(|entry| entry.contains("pnpm lockfile has no")));
+
+        fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
+        fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\npackages:\n  react@18.2.0:\n    resolution: {integrity: sha512-a}\n  react@18.2.0:\n    resolution: {integrity: sha512-b}\n",
+        )
+        .unwrap();
+        let error = analyze_manifest_inventory(&root).unwrap_err().to_string();
+        assert!(error.contains("duplicate YAML key"), "{error}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn maven_parent_management_profiles_and_imported_boms_merge() {
+        let root = temp_dir();
+        for directory in ["service", "bom", "standalone"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        fs::write(
+            root.join("pom.xml"),
+            r#"<project>
+  <groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0.0</version>
+  <packaging>pom</packaging>
+  <properties><lib.version>2.1.0</lib.version></properties>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.example</groupId><artifactId>lib</artifactId><version>${lib.version}</version></dependency>
+    <dependency><groupId>com.example</groupId><artifactId>bom</artifactId><version>1.0.0</version><type>pom</type><scope>import</scope></dependency>
+  </dependencies></dependencyManagement>
+  <profiles>
+    <profile>
+      <id>default-extras</id>
+      <activation><activeByDefault>true</activeByDefault></activation>
+      <properties><logging.version>2.0.13</logging.version></properties>
+      <dependencies>
+        <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>${logging.version}</version></dependency>
+      </dependencies>
+    </profile>
+    <profile>
+      <id>jdk21</id>
+      <activation><jdk>21</jdk></activation>
+      <dependencies>
+        <dependency><groupId>com.hidden</groupId><artifactId>hidden</artifactId><version>1.0</version></dependency>
+      </dependencies>
+    </profile>
+  </profiles>
+</project>"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("bom/pom.xml"),
+            r#"<project>
+  <groupId>com.example</groupId><artifactId>bom</artifactId><version>1.0.0</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.imported</groupId><artifactId>thing</artifactId><version>9.9.9</version></dependency>
+  </dependencies></dependencyManagement>
+</project>"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("service/pom.xml"),
+            r#"<project>
+  <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0.0</version><relativePath>../pom.xml</relativePath></parent>
+  <artifactId>service</artifactId>
+  <dependencies>
+    <dependency><groupId>com.example</groupId><artifactId>lib</artifactId></dependency>
+    <dependency><groupId>com.imported</groupId><artifactId>thing</artifactId></dependency>
+    <dependency><groupId>com.unmanaged</groupId><artifactId>orphan</artifactId><version>${missing.property}</version></dependency>
+  </dependencies>
+</project>"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("standalone/pom.xml"),
+            r#"<project><parent><groupId>org.external</groupId><artifactId>external</artifactId><version>2.0.0</version></parent><artifactId>standalone</artifactId></project>"#,
+        )
+        .unwrap();
+
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+        let maven = |name: &str| {
+            inventory
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.ecosystem == "maven" && dependency.name == name)
+                .unwrap_or_else(|| panic!("missing maven dependency {name}"))
+        };
+
+        assert_eq!(
+            maven("com.example:lib").requirement.as_deref(),
+            Some("2.1.0")
+        );
+        assert_eq!(
+            maven("com.imported:thing").requirement.as_deref(),
+            Some("9.9.9"),
+            "imported BOM management"
+        );
+        assert_eq!(
+            maven("org.slf4j:slf4j-api").requirement.as_deref(),
+            Some("2.0.13"),
+            "active-by-default profile dependency"
+        );
+        assert!(maven("com.unmanaged:orphan")
+            .requirement
+            .as_deref()
+            .is_some_and(|requirement| requirement.contains("${missing.property}")));
+        assert!(inventory.unsupported.iter().any(|entry| entry
+            .contains("Maven profile `jdk21` is not active by default (activation: jdk)")));
+        assert!(inventory
+            .unsupported
+            .iter()
+            .any(|entry| entry
+                .contains("parent POM org.external:external:2.0.0 is not in the project")));
+        assert!(inventory
+            .unsupported
+            .iter()
+            .any(|entry| entry.contains("version of `com.unmanaged:orphan` stays unresolved")));
+        assert!(inventory
+            .packages
+            .iter()
+            .any(|package| package.name == "com.example.parent"
+                && package.version.as_deref() == Some("1.0.0")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gradle_version_catalog_resolves_aliases() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join("gradle")).unwrap();
+        fs::write(
+            root.join("gradle/libs.versions.toml"),
+            "[versions]\nguava = \"33.0.0-jre\"\n\n[libraries]\nguava = { module = \"com.google.guava:guava\", version.ref = \"guava\" }\nslf4j = \"org.slf4j:slf4j-api:2.0.13\"\nno-version = { module = \"com.example:no-version\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("build.gradle"),
+            "dependencies {\n  implementation(libs.guava)\n  implementation(libs.slf4j)\n  implementation(libs.no.version)\n  implementation(libs.missing)\n}\n",
+        )
+        .unwrap();
+
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+        let gradle = |name: &str| {
+            inventory
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.ecosystem == "gradle" && dependency.name == name)
+                .unwrap_or_else(|| panic!("missing gradle dependency {name}"))
+        };
+        assert_eq!(
+            gradle("com.google.guava:guava").resolved_version.as_deref(),
+            Some("33.0.0-jre")
+        );
+        assert_eq!(
+            gradle("org.slf4j:slf4j-api").resolved_version.as_deref(),
+            Some("2.0.13")
+        );
+        assert_eq!(gradle("com.example:no-version").requirement, None);
+        assert!(inventory
+            .unsupported
+            .iter()
+            .any(|entry| entry.contains("version of `com.example:no-version` is not declared")));
+        assert!(inventory
+            .unsupported
+            .iter()
+            .any(|entry| entry.contains("libs.missing")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bun_lockb_is_explicitly_unsupported_and_lock_metadata_feeds_license_advisory() {
+        let root = temp_dir();
+        fs::write(root.join("bun.lockb"), [0u8, 1, 2, 3, 255, 254]).unwrap();
+        fs::write(
+            root.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.3.0","integrity":"sha512-a","license":"MIT","deprecated":"use left-pad2"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("poetry.lock"),
+            "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nyanked = true\nlicense = \"Apache-2.0\"\n\n[metadata]\nlock-version = \"2.0\"\n",
+        )
+        .unwrap();
+
+        let inventory = analyze_manifest_inventory(&root).unwrap();
+
+        assert!(inventory
+            .unsupported
+            .iter()
+            .any(|entry| entry
+                .contains("binary Bun lockfile is not parsed; use the text `bun.lock`")));
+        let left_pad = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.ecosystem == "npm" && dependency.name == "left-pad")
+            .unwrap();
+        assert_eq!(left_pad.license.as_deref(), Some("MIT"));
+        assert_eq!(
+            left_pad.advisory.as_deref(),
+            Some("deprecated: use left-pad2")
+        );
+        let requests = inventory
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.ecosystem == "python" && dependency.name == "requests")
+            .unwrap();
+        assert_eq!(requests.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(requests.advisory.as_deref(), Some("yanked"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manifest_path_normalization_never_aliases_an_escaped_parent() {
+        assert_eq!(normalize_manifest_path("service", "../pom.xml"), "pom.xml");
+        assert_eq!(
+            normalize_manifest_path("service/sub", "../../pom.xml"),
+            "pom.xml"
+        );
+        assert_eq!(
+            normalize_manifest_path("service", "../../pom.xml"),
+            "../pom.xml"
+        );
+        assert_eq!(normalize_manifest_path("", "./a/./b/../c"), "a/c");
     }
 }

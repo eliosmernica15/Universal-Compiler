@@ -177,10 +177,6 @@ fn python_hazards_are_refused_and_publish_nothing() {
     // Each construct has Python semantics that Rust would silently change.
     let hazards: &[(&str, &str)] = &[
         (
-            "floor_div",
-            "def f(a: int, b: int) -> int:\n    return a // b\n",
-        ),
-        (
             "operand_returning_and",
             "def f(a: int, b: int) -> int:\n    return a and b\n",
         ),
@@ -188,10 +184,9 @@ fn python_hazards_are_refused_and_publish_nothing() {
             "builtin_method_call",
             "def f(s: str) -> str:\n    return s.upper()\n",
         ),
-        ("string_index", "def f(s: str) -> str:\n    return s[0]\n"),
         (
-            "truthiness",
-            "def f(a: int) -> str:\n    if a:\n        return \"x\"\n    return \"y\"\n",
+            "collection_truthiness",
+            "def f(xs: list[int]) -> str:\n    if xs:\n        return \"x\"\n    return \"y\"\n",
         ),
         (
             "string_slice",
@@ -282,8 +277,8 @@ fn python_hazards_are_refused_and_publish_nothing() {
             "def f() -> int:\n    s: set[int] = {1, 2}\n    return 1\n",
         ),
         (
-            "not_on_non_boolean",
-            "def f(n: int) -> bool:\n    return not n\n",
+            "not_on_collection",
+            "def f(xs: list[int]) -> bool:\n    return not xs\n",
         ),
     ];
     for (name, source) in hazards {
@@ -300,6 +295,189 @@ fn python_hazards_are_refused_and_publish_nothing() {
         assert!(!output.exists(), "{name}: output was published");
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn python_string_indexing_matches_generated_rust_by_code_point() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.py"),
+        "def first(s: str) -> str:\n    return s[0]\n",
+    )
+    .unwrap();
+    let output = root.join("out");
+    let result = convert(&src, &fixture.join("specs/rust.toml"), &output);
+    assert!(
+        result.status.success(),
+        "conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
+    std::fs::write(
+        root.join("driver.py"),
+        "exec(open('m.py').read())\nprint(ord(first('abc')))\nprint(ord(first('\\u00e9')))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("driver.rs"),
+        "#[path = \"out/backend/lib.rs\"]\nmod backend;\nfn main() {\n    println!(\"{}\", backend::m::first(\"abc\".to_string()).chars().next().unwrap() as u32);\n    println!(\"{}\", backend::m::first(\"\\u{00e9}\".to_string()).chars().next().unwrap() as u32);\n}\n",
+    )
+    .unwrap();
+    let python = Command::new("python3")
+        .args(["-B", "driver.py"])
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let binary = root.join("bin");
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(&binary)
+        .arg("driver.rs")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(&binary).output().unwrap();
+    assert!(rust.status.success());
+    assert_eq!(out_lines(&rust), out_lines(&python));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_floor_division_matches_generated_rust() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    let source = "def floor_div(a: int, b: int) -> int:\n    return a // b\n\ndef floor_div_float(a: float, b: float) -> float:\n    return a // b\n";
+    std::fs::write(src.join("m.py"), source).unwrap();
+    let output = root.join("out");
+    let result = convert(&src, &fixture.join("specs/rust.toml"), &output);
+    assert!(
+        result.status.success(),
+        "conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let cases = [(-7, 2), (7, -2), (-7, -2), (7, 2), (0, 5), (-1, 8)];
+    let mut py = String::from("exec(open('m.py').read())\n");
+    let mut rs = String::from("#[path = \"out/backend/lib.rs\"]\nmod backend;\nfn main() {\n");
+    for (a, b) in cases {
+        py.push_str(&format!("print(floor_div({a}, {b}))\n"));
+        rs.push_str(&format!(
+            "    println!(\"{{}}\", backend::m::floor_div({a}, {b}));\n"
+        ));
+    }
+    rs.push_str("    assert_eq!(backend::m::floor_div_float(-7.5, 2.0), -4.0);\n    assert_eq!(backend::m::floor_div_float(7.5, -2.0), -4.0);\n}\n");
+    std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
+    std::fs::write(root.join("driver.py"), py).unwrap();
+    let python = Command::new("python3")
+        .args(["-B", "driver.py"])
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+
+    std::fs::write(root.join("driver.rs"), rs).unwrap();
+    let binary = root.join("bin");
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(&binary)
+        .arg("driver.rs")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(&binary).output().unwrap();
+    assert!(rust.status.success());
+    assert_eq!(out_lines(&rust), out_lines(&python));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_map_and_set_membership_matches_generated_rust() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    let source = "def has_key(d: dict[str, int], k: str) -> bool:\n    return k in d\n\ndef missing_key(d: dict[str, int], k: str) -> bool:\n    return k not in d\n\ndef has_value(s: set[int], v: int) -> bool:\n    return v in s\n";
+    std::fs::write(src.join("m.py"), source).unwrap();
+    let output = root.join("out");
+    let result = convert(&src, &fixture.join("specs/rust.toml"), &output);
+    assert!(
+        result.status.success(),
+        "conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    // Oracle: the real Python interpreter on the original source.
+    let python_file = root.join("driver.py");
+    std::fs::write(
+        &python_file,
+        "exec(open('m.py').read())\nd = {'a': 1}\ns = {2}\nprint(int(has_key(d, 'a')))\nprint(int(has_key(d, 'z')))\nprint(int(missing_key(d, 'z')))\nprint(int(missing_key(d, 'a')))\nprint(int(has_value(s, 2)))\nprint(int(has_value(s, 9)))\n",
+    )
+    .unwrap();
+    std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
+    let python = Command::new("python3")
+        .args(["-B"])
+        .arg(&python_file)
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "python failed: {}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+
+    let driver = root.join("driver.rs");
+    std::fs::write(
+        &driver,
+        "#[path = \"out/backend/lib.rs\"]\nmod backend;\nuse std::collections::{HashMap, HashSet};\nfn main() {\n    let mut d: HashMap<String, i64> = HashMap::new();\n    d.insert(\"a\".to_string(), 1);\n    println!(\"{}\", backend::m::has_key(d.clone(), \"a\".to_string()) as i64);\n    println!(\"{}\", backend::m::has_key(d.clone(), \"z\".to_string()) as i64);\n    println!(\"{}\", backend::m::missing_key(d.clone(), \"z\".to_string()) as i64);\n    println!(\"{}\", backend::m::missing_key(d, \"a\".to_string()) as i64);\n    let mut s: HashSet<i64> = HashSet::new();\n    s.insert(2);\n    println!(\"{}\", backend::m::has_value(s.clone(), 2) as i64);\n    println!(\"{}\", backend::m::has_value(s, 9) as i64);\n}\n",
+    )
+    .unwrap();
+    let binary = root.join("bin");
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-A", "warnings", "-o"])
+        .arg(&binary)
+        .arg(&driver)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "generated Rust did not compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let rust = Command::new(&binary).output().unwrap();
+    assert!(rust.status.success());
+    assert_eq!(out_lines(&rust), out_lines(&python));
+
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

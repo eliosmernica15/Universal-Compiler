@@ -532,20 +532,47 @@ fn lower_type(
             for argument in arguments.named_children(&mut cursor) {
                 lowered.push(lower_type(file, argument, types, imports, global_types)?);
             }
-            if text(file, name).trim() == "Array" {
-                if lowered.len() != 1 {
-                    return Err(location(
-                        file,
-                        node,
-                        "Array<> requires exactly one type argument",
-                    ));
+            match text(file, name).trim() {
+                "Array" => {
+                    if lowered.len() != 1 {
+                        return Err(location(
+                            file,
+                            node,
+                            "Array<> requires exactly one type argument",
+                        ));
+                    }
+                    TypeRefKind::Array(Box::new(lowered.remove(0)))
                 }
-                TypeRefKind::Array(Box::new(lowered.remove(0)))
-            } else {
-                TypeRefKind::Generic {
+                // The built-in collection types have first-class IR forms.
+                "Map" => {
+                    if lowered.len() != 2 {
+                        return Err(location(
+                            file,
+                            node,
+                            "Map<> requires exactly two type arguments",
+                        ));
+                    }
+                    let value = lowered.remove(1);
+                    let key = lowered.remove(0);
+                    TypeRefKind::Map {
+                        key: Box::new(key),
+                        value: Box::new(value),
+                    }
+                }
+                "Set" => {
+                    if lowered.len() != 1 {
+                        return Err(location(
+                            file,
+                            node,
+                            "Set<> requires exactly one type argument",
+                        ));
+                    }
+                    TypeRefKind::Set(Box::new(lowered.remove(0)))
+                }
+                _ => TypeRefKind::Generic {
                     base: Box::new(lower_type(file, name, types, imports, global_types)?),
                     arguments: lowered,
-                }
+                },
             }
         }
         "union_type" => {
@@ -852,6 +879,47 @@ impl<'a> FunctionLowering<'a> {
             .child_by_field_name("property")
             .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
         let receiver_name = text(self.file, target).trim().to_string();
+        let collection_kind = self.receiver_type(target).and_then(|ty| match ty.kind {
+            TypeRefKind::Map { .. } => Some(false),
+            TypeRefKind::Set(_) => Some(true),
+            _ => None,
+        });
+        if let Some(is_set) = collection_kind {
+            let method_name = text(self.file, method).trim().to_string();
+            return match method_name.as_str() {
+                "has" => {
+                    let arguments_node = node.child_by_field_name("arguments").ok_or_else(
+                        || location(self.file, node, "call expression has no arguments"),
+                    )?;
+                    let arguments = arguments_node
+                        .named_children(&mut arguments_node.walk())
+                        .collect::<Vec<_>>();
+                    if arguments.len() != 1 {
+                        return Err(location(
+                            self.file,
+                            node,
+                            "`has` takes exactly one argument",
+                        ));
+                    }
+                    Ok(Expression {
+                        id: format!("{span:?}"),
+                        span,
+                        kind: ExpressionKind::Contains {
+                            collection: Box::new(self.lower_expression(target)?),
+                            value: Box::new(self.lower_expression(arguments[0])?),
+                            set: is_set,
+                        },
+                    })
+                }
+                other => Err(location(
+                    self.file,
+                    callee,
+                    format!(
+                        "`{other}` on a Map/Set is not modeled: only `has` and `size` are supported (`get` returns undefined, `set`/`add` mutate, and iteration order is not represented)"
+                    ),
+                )),
+            };
+        }
         let is_user_type = self.receiver_type(target).is_some_and(|ty| match ty.kind {
             TypeRefKind::Named(_) => true,
             TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
@@ -1156,6 +1224,37 @@ impl<'a> FunctionLowering<'a> {
                         },
                     });
                 }
+                // `m.size` on a Map/Set is their element count; `length` is the
+                // same IR operation and every backend renders it for collections.
+                if text(self.file, member).trim() == "size"
+                    && self.receiver_type(target).is_some_and(|ty| {
+                        matches!(ty.kind, TypeRefKind::Map { .. } | TypeRefKind::Set(_))
+                    })
+                {
+                    let value = self.lower_expression(target)?;
+                    return Ok(Expression {
+                        id: format!("{:?}::size", source_span(&self.file.path, node)),
+                        span: source_span(&self.file.path, node),
+                        kind: ExpressionKind::Length {
+                            value: Box::new(value),
+                            float: true,
+                        },
+                    });
+                }
+                // Any other member of a Map/Set is a builtin method or a
+                // JavaScript property that the IR does not represent.
+                if self.receiver_type(target).is_some_and(|ty| {
+                    matches!(ty.kind, TypeRefKind::Map { .. } | TypeRefKind::Set(_))
+                }) {
+                    return Err(location(
+                        self.file,
+                        member,
+                        format!(
+                            "`{}` on a Map/Set is not modeled: only `size` and `has(...)` are supported",
+                            text(self.file, member).trim()
+                        ),
+                    ));
+                }
                 // `Color.Red`: the object names an enum type, not a value.
                 let enum_type = (target.kind() == "identifier")
                     .then(|| text(self.file, target).trim().to_string())
@@ -1193,6 +1292,15 @@ impl<'a> FunctionLowering<'a> {
                 let index = node
                     .child_by_field_name("index")
                     .ok_or_else(|| location(self.file, node, "subscript has no index"))?;
+                if self.receiver_type(target).is_some_and(|ty| {
+                    matches!(ty.kind, TypeRefKind::Map { .. } | TypeRefKind::Set(_))
+                }) {
+                    return Err(location(
+                        self.file,
+                        node,
+                        "indexing a Map/Set is not modeled: JavaScript yields undefined for a missing map key while the targets raise or panic",
+                    ));
+                }
                 ExpressionKind::Index {
                     target: Box::new(self.lower_expression(target)?),
                     index: Box::new(self.lower_expression(index)?),
@@ -1362,13 +1470,46 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let name = text(self.file, callee).trim();
                 if matches!(name, "Map" | "Set") {
-                    return Err(location(
-                        self.file,
-                        callee,
-                        format!(
-                            "`new {name}` is not modeled: its member operations (get/set/add/has) have no IR representation"
-                        ),
-                    ));
+                    let arguments_node =
+                        node.child_by_field_name("arguments").ok_or_else(|| {
+                            location(self.file, node, "new expression has no arguments")
+                        })?;
+                    if arguments_node.named_child_count() > 0 {
+                        return Err(location(
+                            self.file,
+                            node,
+                            format!(
+                                "`new {name}(...)` with initial entries is not modeled; only the empty constructor is supported"
+                            ),
+                        ));
+                    }
+                    // The declared type of the binding carries the instantiation;
+                    // explicit type arguments must still resolve.
+                    if let Some(type_arguments) = node.child_by_field_name("type_arguments") {
+                        let mut type_cursor = type_arguments.walk();
+                        for argument in type_arguments.named_children(&mut type_cursor) {
+                            lower_type(
+                                self.file,
+                                argument,
+                                self.types,
+                                self.imports,
+                                self.global_types,
+                            )?;
+                        }
+                    }
+                    return Ok(Expression {
+                        id: format!("{span:?}"),
+                        span,
+                        kind: if name == "Map" {
+                            ExpressionKind::Map {
+                                entries: Vec::new(),
+                            }
+                        } else {
+                            ExpressionKind::Set {
+                                elements: Vec::new(),
+                            }
+                        },
+                    });
                 }
                 let declaration_id = self
                     .resolve_value(name)
@@ -1876,6 +2017,17 @@ impl<'a> FunctionLowering<'a> {
                 let right = node
                     .child_by_field_name("right")
                     .ok_or_else(|| location(self.file, node, "for-of has no iterable"))?;
+                // A Map yields [key, value] pairs (not representable) and a Set's
+                // iteration order is insertion order, which no target preserves.
+                if self.receiver_type(right).is_some_and(|ty| {
+                    matches!(ty.kind, TypeRefKind::Map { .. } | TypeRefKind::Set(_))
+                }) {
+                    return Err(location(
+                        self.file,
+                        right,
+                        "iterating a Map/Set directly is not modeled: Map yields entry pairs and Set iteration order is not preserved by the targets",
+                    ));
+                }
                 let body = node
                     .child_by_field_name("body")
                     .ok_or_else(|| location(self.file, node, "for-of has no body"))?;

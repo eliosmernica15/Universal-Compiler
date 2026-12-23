@@ -60,6 +60,75 @@ const MCP_TASK_POLL_INTERVAL_MS: u64 = 1000;
 static MCP_JOB_COUNTER: AtomicU64 = AtomicU64::new(1);
 static APPROVAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Explicit source language for module conversion. The values match the
+/// built-in semantic frontends; JavaScript is parsed by the TypeScript
+/// frontend after JSDoc normalization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceLanguageSelection {
+    TypeScript,
+    JavaScript,
+    Python,
+    Go,
+}
+
+impl SourceLanguageSelection {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "typescript" => Ok(Self::TypeScript),
+            "javascript" => Ok(Self::JavaScript),
+            "python" => Ok(Self::Python),
+            "go" => Ok(Self::Go),
+            other => Err(format!(
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go"
+            )),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::TypeScript => "typescript",
+            Self::JavaScript => "javascript",
+            Self::Python => "python",
+            Self::Go => "go",
+        }
+    }
+
+    /// Extensions the matching built-in semantic frontend can parse.
+    fn matches_path(self, path: &str) -> bool {
+        let extension = Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        match self {
+            Self::TypeScript => matches!(extension, "ts" | "tsx"),
+            Self::JavaScript => matches!(extension, "js" | "mjs"),
+            Self::Python => extension == "py",
+            Self::Go => extension == "go" && !path.ends_with("_test.go"),
+        }
+    }
+}
+
+fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> {
+    match name {
+        "TypeScript" => Some(SourceLanguageSelection::TypeScript),
+        "JavaScript" => Some(SourceLanguageSelection::JavaScript),
+        "Python" => Some(SourceLanguageSelection::Python),
+        "Go" => Some(SourceLanguageSelection::Go),
+        _ => None,
+    }
+}
+
+struct ConvertOptions {
+    path: Option<PathBuf>,
+    spec: Option<PathBuf>,
+    output: Option<PathBuf>,
+    json: bool,
+    frontend_plugin: Option<String>,
+    dependency_plugin: Option<String>,
+    validator_plugin: Option<String>,
+    source_language: Option<SourceLanguageSelection>,
+}
+
 enum Commands {
     Init(Option<PathBuf>, bool, bool),
     Analyze(Option<PathBuf>, bool),
@@ -90,15 +159,7 @@ enum Commands {
         bool,
         Option<String>,
     ),
-    Convert(
-        Option<PathBuf>,
-        Option<PathBuf>,
-        Option<PathBuf>,
-        bool,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ),
+    Convert(ConvertOptions),
     Watch(Option<PathBuf>, Option<PathBuf>, bool, bool),
     Validate(PathBuf, bool, bool, bool, Option<String>),
     Replace(PathBuf, PathBuf, bool, Option<String>),
@@ -165,7 +226,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
@@ -223,6 +284,7 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
             | "--output"
             | "--confirm"
             | "--destination"
+            | "--source-language"
             | "--frontend-plugin"
             | "--dependency-plugin"
             | "--validator-plugin" => {
@@ -367,15 +429,20 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         }
         "convert" => {
             let path = one_or_zero_positionals(&positionals, "convert")?;
-            Commands::Convert(
+            let source_language = options
+                .get("--source-language")
+                .map(|value| SourceLanguageSelection::parse(value))
+                .transpose()?;
+            Commands::Convert(ConvertOptions {
                 path,
-                option_path("--spec"),
-                option_path("--output"),
+                spec: option_path("--spec"),
+                output: option_path("--output"),
                 json,
-                options.get("--frontend-plugin").cloned(),
-                options.get("--dependency-plugin").cloned(),
-                options.get("--validator-plugin").cloned(),
-            )
+                frontend_plugin: options.get("--frontend-plugin").cloned(),
+                dependency_plugin: options.get("--dependency-plugin").cloned(),
+                validator_plugin: options.get("--validator-plugin").cloned(),
+                source_language,
+            })
         }
         "watch" => {
             let path = one_or_zero_positionals(&positionals, "watch")?;
@@ -1282,26 +1349,7 @@ async fn run() -> Result<(), (i32, String)> {
         Some(Commands::Preview(path, spec, output, json, dependency_plugin)) => {
             run_preview(&app, path, spec, output, json, dependency_plugin.as_deref())
         }
-        Some(Commands::Convert(
-            path,
-            spec,
-            output,
-            json,
-            frontend_plugin,
-            dependency_plugin,
-            validator_plugin,
-        )) => run_convert(
-            &app,
-            path,
-            spec,
-            output,
-            json,
-            ConvertPlugins {
-                frontend: frontend_plugin.as_deref(),
-                dependency: dependency_plugin.as_deref(),
-                validator: validator_plugin.as_deref(),
-            },
-        ),
+        Some(Commands::Convert(options)) => run_convert(&app, options),
         Some(Commands::Watch(path, spec, json, once)) => run_watch(&app, path, spec, json, once),
         Some(Commands::Validate(path, json, allow, run, confirmation)) => {
             run_validate(&path, json, allow, run, confirmation.as_deref())
@@ -2050,27 +2098,35 @@ fn preview_value(prepared: &PreparedPlan, destination_exists: bool) -> serde_jso
     })
 }
 
-struct ConvertPlugins<'a> {
-    frontend: Option<&'a str>,
-    dependency: Option<&'a str>,
-    validator: Option<&'a str>,
-}
-
-fn run_convert(
-    app: &UniversalApplication,
-    path: Option<PathBuf>,
-    spec_path: Option<PathBuf>,
-    output: Option<PathBuf>,
-    json: bool,
-    plugins: ConvertPlugins<'_>,
-) -> Result<(), (i32, String)> {
-    let ConvertPlugins {
-        frontend: frontend_plugin,
-        dependency: dependency_plugin,
-        validator: validator_plugin,
-    } = plugins;
+fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<(), (i32, String)> {
+    let ConvertOptions {
+        path,
+        spec: spec_path,
+        output,
+        json,
+        frontend_plugin,
+        dependency_plugin,
+        validator_plugin,
+        source_language,
+    } = options;
+    if frontend_plugin.is_some() && source_language.is_some() {
+        return Err((
+            EXIT_INVALID_ARGUMENT,
+            "--source-language and --frontend-plugin both select the source frontend; use only one"
+                .to_string(),
+        ));
+    }
     let spec_path = spec_path.ok_or((EXIT_INVALID_ARGUMENT, "--spec is required".to_string()))?;
     let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    if source_language.is_some()
+        && (spec.mode != "convert" || !universal_application::is_module_spec(&spec))
+    {
+        return Err((
+            EXIT_INVALID_ARGUMENT,
+            "--source-language selects the frontend for module conversion; this spec has no module target"
+                .to_string(),
+        ));
+    }
     let base = resolve_path(path);
     if spec.output_strategy == "separate-destination" && output.is_none() {
         return Err((
@@ -2090,22 +2146,35 @@ fn run_convert(
                 }
                 _ => (EXIT_INTERNAL_ERROR, error.to_string()),
             };
-            let frontend = match frontend_plugin {
-                Some(plugin_id) => Some(
-                    dynamic_frontend(plugin_id).map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
-                ),
-                None => None,
-            };
+            if source_language.is_some() && external_module_plugin_id(&spec).is_some() {
+                return Err((
+                    EXIT_INVALID_ARGUMENT,
+                    "--source-language cannot be combined with an external module backend target"
+                        .to_string(),
+                ));
+            }
+            let frontend: Option<Box<dyn universal_application::ExternalFrontend>> =
+                match frontend_plugin {
+                    Some(plugin_id) => Some(Box::new(
+                        dynamic_frontend(&plugin_id)
+                            .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+                    )),
+                    None => source_language.map(|language| {
+                        Box::new(SourceLanguageFrontend::new(language))
+                            as Box<dyn universal_application::ExternalFrontend>
+                    }),
+                };
             let resolver = match dependency_plugin {
                 Some(plugin_id) => Some(
-                    dynamic_dependency_resolver(plugin_id)
+                    dynamic_dependency_resolver(&plugin_id)
                         .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
                 ),
                 None => None,
             };
             let validator = match validator_plugin {
                 Some(plugin_id) => Some(
-                    dynamic_validator(plugin_id).map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
+                    dynamic_validator(&plugin_id)
+                        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?,
                 ),
                 None => None,
             };
@@ -2126,9 +2195,7 @@ fn run_convert(
                 || backend.is_some()
             {
                 let plugins = universal_application::ModulePluginSet {
-                    frontend: frontend
-                        .as_ref()
-                        .map(|frontend| frontend as &dyn universal_application::ExternalFrontend),
+                    frontend: frontend.as_deref(),
                     backend: backend
                         .as_ref()
                         .map(|backend| backend as &dyn universal_application::ExternalBackend),
@@ -2890,8 +2957,8 @@ fn run_validate(
     let targets = output_validation_targets(path);
     let frontend_present = frontend.join("package.json").is_file();
     let python_backend_present = targets.python_backend_present;
-    let rust_backend_present = !targets.rust_models.is_empty();
-    let go_backend_present = targets.go_backend_present;
+    let rust_backend_present = !targets.rust_models.is_empty() || !targets.rust_crates.is_empty();
+    let go_backend_present = !targets.go_modules.is_empty();
     let backend_present = python_backend_present || rust_backend_present || go_backend_present;
     let node = if frontend_present {
         version_of("node", "--version")
@@ -2950,111 +3017,24 @@ fn run_validate(
             }
         }
         for rust_model in &targets.rust_models {
-            let rust_model_name = rust_model.file_name().ok_or_else(|| {
-                (
-                    EXIT_INTERNAL_ERROR,
-                    format!(
-                        "Rust validation target has no file name: {}",
-                        rust_model.display()
-                    ),
-                )
-            })?;
-            let rust_model_name_display = rust_model_name.to_string_lossy().into_owned();
-            let rust_model_target = rust_model
-                .strip_prefix(path)
-                .unwrap_or(rust_model)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let rust_model_directory = rust_model.parent().ok_or_else(|| {
-                (
-                    EXIT_INTERNAL_ERROR,
-                    format!(
-                        "Rust validation target has no parent directory: {}",
-                        rust_model.display()
-                    ),
-                )
-            })?;
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
-                .as_nanos();
-            let temporary_output = std::env::temp_dir().join(format!(
-                ".universal-rust-validation-{}-{nonce}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&temporary_output)
-                .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
-            let arguments = vec![
-                "--edition=2021".to_string(),
-                "--crate-type=lib".to_string(),
-                "--emit=metadata".to_string(),
-                "--crate-name=universal_validation".to_string(),
-                "--error-format=json".to_string(),
-                "--out-dir".to_string(),
-                temporary_output.to_string_lossy().into_owned(),
-                rust_model_name_display.clone(),
-            ];
-            let outcome = run_tool_command(&ToolCommandSpec {
-                program: "rustc",
-                arguments,
-                working_directory: rust_model_directory,
-                timeout: TOOL_EXECUTION_TIMEOUT,
-                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
-            });
-            let cleanup = std::fs::remove_dir_all(&temporary_output);
-            if let Err(error) = cleanup {
-                return Err((
-                    EXIT_INTERNAL_ERROR,
-                    format!(
-                        "failed to clean Rust validation output {}: {error}",
-                        temporary_output.display()
-                    ),
-                ));
-            }
-            let recorded_arguments = vec![
-                "--edition=2021".to_string(),
-                "--crate-type=lib".to_string(),
-                "--emit=metadata".to_string(),
-                "--crate-name=universal_validation".to_string(),
-                "--error-format=json".to_string(),
-                "--out-dir".to_string(),
-                "<temporary-directory>".to_string(),
-                rust_model_name_display.clone(),
-            ];
-            match outcome {
-                Ok(outcome) => {
-                    build_status = merge_build_status(
-                        &build_status,
-                        if outcome.success { "passed" } else { "failed" },
-                    );
-                    let mut record = tool_command_record(
-                        "rustc",
-                        &recorded_arguments,
-                        rust_model_directory,
-                        &outcome,
-                    );
-                    record["target"] = serde_json::json!(rust_model_target);
-                    commands.push(record);
-                }
-                Err(ToolCommandError::Missing) => {
-                    build_status = merge_build_status(&build_status, "toolchain-missing");
-                    let mut record =
-                        missing_tool_record("rustc", &recorded_arguments, rust_model_directory);
-                    record["target"] = serde_json::json!(rust_model_target);
-                    commands.push(record);
-                }
-                Err(ToolCommandError::Failed(error)) => {
-                    build_status = merge_build_status(&build_status, "failed");
-                    let mut record = failed_tool_record(
-                        "rustc",
-                        &recorded_arguments,
-                        rust_model_directory,
-                        &error,
-                    );
-                    record["target"] = serde_json::json!(rust_model_target);
-                    commands.push(record);
-                }
-            }
+            validate_rust_source(
+                rust_model,
+                path,
+                "universal_validation",
+                "2021",
+                &mut build_status,
+                &mut commands,
+            )?;
+        }
+        for rust_crate in &targets.rust_crates {
+            validate_rust_source(
+                &rust_crate.root,
+                path,
+                &rust_crate.crate_name,
+                &rust_crate.edition,
+                &mut build_status,
+                &mut commands,
+            )?;
         }
         if python_backend_present {
             let arguments = vec![
@@ -3106,12 +3086,12 @@ fn run_validate(
                 }
             }
         }
-        if go_backend_present {
+        for go_module in &targets.go_modules {
             let arguments = vec!["build".to_string(), "./...".to_string()];
             let outcome = run_tool_command(&ToolCommandSpec {
                 program: "go",
                 arguments: arguments.clone(),
-                working_directory: &path.join("backend"),
+                working_directory: go_module,
                 timeout: TOOL_EXECUTION_TIMEOUT,
                 max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
             });
@@ -3121,25 +3101,15 @@ fn run_validate(
                         &build_status,
                         if outcome.success { "passed" } else { "failed" },
                     );
-                    commands.push(tool_command_record(
-                        "go",
-                        &arguments,
-                        &path.join("backend"),
-                        &outcome,
-                    ));
+                    commands.push(tool_command_record("go", &arguments, go_module, &outcome));
                 }
                 Err(ToolCommandError::Missing) => {
                     build_status = merge_build_status(&build_status, "toolchain-missing");
-                    commands.push(missing_tool_record("go", &arguments, &path.join("backend")));
+                    commands.push(missing_tool_record("go", &arguments, go_module));
                 }
                 Err(ToolCommandError::Failed(error)) => {
                     build_status = merge_build_status(&build_status, "failed");
-                    commands.push(failed_tool_record(
-                        "go",
-                        &arguments,
-                        &path.join("backend"),
-                        &error,
-                    ));
+                    commands.push(failed_tool_record("go", &arguments, go_module, &error));
                 }
             }
         }
@@ -3213,29 +3183,211 @@ fn run_validate(
     }
 }
 
+/// One generated Rust module crate: the manifest plus the library root it
+/// declares, compiled with `rustc` without mutating the generated tree.
+struct RustCrateTarget {
+    root: std::path::PathBuf,
+    crate_name: String,
+    edition: String,
+}
+
 struct OutputValidationTargets {
     python_backend_present: bool,
     rust_models: Vec<std::path::PathBuf>,
-    go_backend_present: bool,
+    rust_crates: Vec<RustCrateTarget>,
+    go_modules: Vec<std::path::PathBuf>,
 }
 
 fn output_validation_targets(path: &Path) -> OutputValidationTargets {
     let backend = path.join("backend");
+    let shared = path.join("shared");
     let python_backend_present =
         backend.join("pyproject.toml").is_file() || backend.join("models.py").is_file();
-    let rust_models = [
-        backend.join("models.rs"),
-        path.join("shared").join("models.rs"),
-    ]
-    .into_iter()
-    .filter(|model| model.is_file())
-    .collect();
-    let go_backend_present = backend.join("go.mod").is_file();
+    let rust_models = [backend.join("models.rs"), shared.join("models.rs")]
+        .into_iter()
+        .filter(|model| model.is_file())
+        .collect();
+    let mut rust_crates = Vec::new();
+    let mut go_modules = Vec::new();
+    for directory in [&backend, &shared] {
+        if directory.join("Cargo.toml").is_file() {
+            if let Some(target) = rust_crate_target(directory) {
+                rust_crates.push(target);
+            }
+        }
+        if directory.join("go.mod").is_file() {
+            go_modules.push(directory.clone());
+        }
+    }
     OutputValidationTargets {
         python_backend_present,
         rust_models,
-        go_backend_present,
+        rust_crates,
+        go_modules,
     }
+}
+
+/// Resolve the library root a generated `Cargo.toml` declares (explicit
+/// `[lib] path`, then the module-conversion `lib.rs`, then Cargo's default).
+fn rust_crate_target(directory: &Path) -> Option<RustCrateTarget> {
+    let manifest_text = std::fs::read_to_string(directory.join("Cargo.toml")).ok()?;
+    let manifest = manifest_text.parse::<toml::Value>().ok()?;
+    let declared = manifest
+        .get("lib")
+        .and_then(|library| library.get("path"))
+        .and_then(toml::Value::as_str)
+        .map(|path| directory.join(path));
+    let root = [
+        declared,
+        Some(directory.join("lib.rs")),
+        Some(directory.join("src").join("lib.rs")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|candidate| candidate.is_file())?;
+    let package = manifest.get("package");
+    let package_name = package
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("universal_validation");
+    let mut crate_name = package_name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if crate_name.is_empty() {
+        crate_name.push_str("universal_validation");
+    } else if crate_name
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        crate_name.insert_str(0, "crate_");
+    }
+    let edition = package
+        .and_then(|package| package.get("edition"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("2021")
+        .to_string();
+    Some(RustCrateTarget {
+        root,
+        crate_name,
+        edition,
+    })
+}
+
+/// Compile one generated Rust source file as a metadata-only library and
+/// record the fixed command. Used for DTO model files and module crates.
+fn validate_rust_source(
+    source: &Path,
+    output_root: &Path,
+    crate_name: &str,
+    edition: &str,
+    build_status: &mut String,
+    commands: &mut Vec<serde_json::Value>,
+) -> Result<(), (i32, String)> {
+    let source_name = source.file_name().ok_or_else(|| {
+        (
+            EXIT_INTERNAL_ERROR,
+            format!(
+                "Rust validation target has no file name: {}",
+                source.display()
+            ),
+        )
+    })?;
+    let source_name_display = source_name.to_string_lossy().into_owned();
+    let source_target = source
+        .strip_prefix(output_root)
+        .unwrap_or(source)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let source_directory = source.parent().ok_or_else(|| {
+        (
+            EXIT_INTERNAL_ERROR,
+            format!(
+                "Rust validation target has no parent directory: {}",
+                source.display()
+            ),
+        )
+    })?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
+        .as_nanos();
+    let temporary_output = std::env::temp_dir().join(format!(
+        ".universal-rust-validation-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&temporary_output)
+        .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+    let arguments = vec![
+        format!("--edition={edition}"),
+        "--crate-type=lib".to_string(),
+        "--emit=metadata".to_string(),
+        format!("--crate-name={crate_name}"),
+        "--error-format=json".to_string(),
+        "--out-dir".to_string(),
+        temporary_output.to_string_lossy().into_owned(),
+        source_name_display.clone(),
+    ];
+    let outcome = run_tool_command(&ToolCommandSpec {
+        program: "rustc",
+        arguments,
+        working_directory: source_directory,
+        timeout: TOOL_EXECUTION_TIMEOUT,
+        max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+    });
+    let cleanup = std::fs::remove_dir_all(&temporary_output);
+    if let Err(error) = cleanup {
+        return Err((
+            EXIT_INTERNAL_ERROR,
+            format!(
+                "failed to clean Rust validation output {}: {error}",
+                temporary_output.display()
+            ),
+        ));
+    }
+    let recorded_arguments = vec![
+        format!("--edition={edition}"),
+        "--crate-type=lib".to_string(),
+        "--emit=metadata".to_string(),
+        format!("--crate-name={crate_name}"),
+        "--error-format=json".to_string(),
+        "--out-dir".to_string(),
+        "<temporary-directory>".to_string(),
+        source_name_display,
+    ];
+    match outcome {
+        Ok(outcome) => {
+            *build_status = merge_build_status(
+                build_status,
+                if outcome.success { "passed" } else { "failed" },
+            );
+            let mut record =
+                tool_command_record("rustc", &recorded_arguments, source_directory, &outcome);
+            record["target"] = serde_json::json!(source_target);
+            commands.push(record);
+        }
+        Err(ToolCommandError::Missing) => {
+            *build_status = merge_build_status(build_status, "toolchain-missing");
+            let mut record = missing_tool_record("rustc", &recorded_arguments, source_directory);
+            record["target"] = serde_json::json!(source_target);
+            commands.push(record);
+        }
+        Err(ToolCommandError::Failed(error)) => {
+            *build_status = merge_build_status(build_status, "failed");
+            let mut record =
+                failed_tool_record("rustc", &recorded_arguments, source_directory, &error);
+            record["target"] = serde_json::json!(source_target);
+            commands.push(record);
+        }
+    }
+    Ok(())
 }
 
 fn merge_build_status(current: &str, next: impl AsRef<str>) -> String {
@@ -4173,12 +4325,17 @@ fn probe_version(program: &str, argument: &str) -> serde_json::Value {
 
 fn probe_npm_version(argument: &str) -> serde_json::Value {
     let direct = probe_version("npm", argument);
-    if direct["status"] != "not-detected" {
+    if direct["status"] == "detected" {
         return direct;
     }
 
     #[cfg(windows)]
     {
+        // On Windows npm is a `.cmd` shim (or an extensionless shell script),
+        // so CreateProcess cannot run it directly: the direct probe reports
+        // `not-detected` or `probe-failed` depending on what PATH exposes.
+        // Probing the npm CLI entry point through Node.js needs no shell and
+        // is the authoritative check whenever the direct probe is inconclusive.
         probe_npm_via_node(argument, direct)
     }
     #[cfg(not(windows))]
@@ -4907,7 +5064,7 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     let source_selection = parse_multi_selection(&source_selection, components.len())
         .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
     println!(
-        "Note: conversion processes the whole project root; this selection only controls compatibility warnings."
+        "Note: conversion processes the whole project root; this selection controls compatibility warnings and the suggested source language."
     );
     let convertible_selected = source_selection
         .iter()
@@ -4961,6 +5118,36 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
             Ok(spec) => break spec,
             Err(message) => println!("Compatibility warning: {message}"),
         }
+    };
+
+    let source_language = if universal_application::is_module_spec(&spec) {
+        let suggested = source_selection
+            .iter()
+            .filter_map(|index| source_language_for_component(&components[*index - 1].0))
+            .collect::<BTreeSet<_>>();
+        let suggested = if suggested.len() == 1 {
+            suggested.into_iter().next()
+        } else {
+            None
+        };
+        let prompt = match suggested {
+            Some(language) => format!("Source language [{}]: ", language.id()),
+            None => {
+                "Source language (typescript, javascript, python, go) [auto-detect]: ".to_string()
+            }
+        };
+        let answer =
+            prompt_line(&prompt, Some("")).map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+        if answer.trim().is_empty() {
+            suggested
+        } else {
+            Some(
+                SourceLanguageSelection::parse(answer.trim())
+                    .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?,
+            )
+        }
+    } else {
+        None
     };
 
     let (resolver, validator) = if universal_application::is_module_spec(&spec) {
@@ -5072,13 +5259,17 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     }
 
     let (target, diagnostics, next_actions) = if universal_application::is_module_spec(&spec) {
-        let result = if resolver.is_some() || validator.is_some() {
+        let source_frontend = source_language.map(SourceLanguageFrontend::new);
+        let frontend = source_frontend
+            .as_ref()
+            .map(|frontend| frontend as &dyn universal_application::ExternalFrontend);
+        let result = if resolver.is_some() || validator.is_some() || frontend.is_some() {
             app.convert_typescript_module_for_spec_with_plugins(
                 root,
                 &spec,
                 &destination,
                 universal_application::ModulePluginSet {
-                    frontend: None,
+                    frontend,
                     backend: None,
                     dependency_resolver: resolver.as_ref().map(|resolver| {
                         resolver as &dyn universal_application::ExternalDependencyResolver
@@ -5130,10 +5321,14 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         validation_targets.python_backend_present
     );
     println!(
-        "  go backend present: {}",
-        validation_targets.go_backend_present
+        "  go module directories: {}",
+        validation_targets.go_modules.len()
     );
     println!("  rust models: {}", validation_targets.rust_models.len());
+    println!(
+        "  rust module crates: {}",
+        validation_targets.rust_crates.len()
+    );
     println!(
         "  build status: not-run (run `universal validate {} --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED` explicitly)",
         destination.display()
@@ -7131,7 +7326,9 @@ impl McpServer {
                 }
                 let targets = output_validation_targets(&path);
                 let frontend_present = path.join("frontend").join("package.json").is_file();
-                let rust_backend_present = !targets.rust_models.is_empty();
+                let rust_backend_present =
+                    !targets.rust_models.is_empty() || !targets.rust_crates.is_empty();
+                let go_backend_present = !targets.go_modules.is_empty();
                 serde_json::json!({
                     "ok": true,
                     "status": "inspected",
@@ -7141,8 +7338,8 @@ impl McpServer {
                     "frontend_present": frontend_present,
                     "python_backend_present": targets.python_backend_present,
                     "rust_backend_present": rust_backend_present,
-                    "go_backend_present": targets.go_backend_present,
-                    "backend_present": targets.python_backend_present || rust_backend_present || targets.go_backend_present,
+                    "go_backend_present": go_backend_present,
+                    "backend_present": targets.python_backend_present || rust_backend_present || go_backend_present,
                     "toolchains": {
                         "rust": if rust_backend_present {
                             version_of("rustc", "--version")
@@ -7164,7 +7361,7 @@ impl McpServer {
                         } else {
                             Some("not-required".to_string())
                         },
-                        "go": if targets.go_backend_present {
+                        "go": if go_backend_present {
                             version_of("go", "version")
                         } else {
                             Some("not-required".to_string())
@@ -7611,6 +7808,59 @@ impl universal_application::ExternalFrontend for PluginFrontend {
             .map_err(|error| error.to_string())?;
         universal_core::SemanticIr::from_json_value(&response["ir"])
             .map_err(|error| format!("plugin returned invalid semantic IR: {error}"))
+    }
+}
+
+/// Adapter that selects one built-in semantic frontend for a module
+/// conversion, so a project containing several source languages can be
+/// converted one language at a time. Its IR is validated by the host exactly
+/// like an external frontend's IR.
+struct SourceLanguageFrontend {
+    language: SourceLanguageSelection,
+}
+
+impl SourceLanguageFrontend {
+    fn new(language: SourceLanguageSelection) -> Self {
+        Self { language }
+    }
+}
+
+impl universal_application::ExternalFrontend for SourceLanguageFrontend {
+    fn id(&self) -> &str {
+        match self.language {
+            SourceLanguageSelection::TypeScript => "builtin-typescript",
+            SourceLanguageSelection::JavaScript => "builtin-javascript",
+            SourceLanguageSelection::Python => "builtin-python",
+            SourceLanguageSelection::Go => "builtin-go",
+        }
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<universal_core::SemanticIr, String> {
+        let selected = sources
+            .iter()
+            .filter(|(path, _)| self.language.matches_path(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Err(format!(
+                "no {} source files were found in the project",
+                self.language.id()
+            ));
+        }
+        let extracted = match self.language {
+            SourceLanguageSelection::TypeScript | SourceLanguageSelection::JavaScript => {
+                universal_project::extract_typescript_semantic_ir(&selected)
+            }
+            SourceLanguageSelection::Python => {
+                universal_project::extract_python_semantic_ir(&selected)
+            }
+            SourceLanguageSelection::Go => universal_project::extract_go_semantic_ir(&selected),
+        };
+        extracted.map_err(|error| error.to_string())
     }
 }
 
@@ -9286,7 +9536,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[cfg(windows)]
     #[test]
     fn npm_is_probed_through_node_without_a_shell() {
         let Some(node_executable) = resolve_executable("node") else {
@@ -9297,14 +9546,16 @@ mod tests {
         };
 
         let report = probe_npm_version("--version");
-        assert_eq!(report["status"], "detected");
+        assert_eq!(report["status"], "detected", "npm probe report: {report}");
         assert_eq!(
             report["executable_identity"]["path"],
-            node_executable.to_string_lossy().as_ref()
+            node_executable.to_string_lossy().as_ref(),
+            "npm probe report: {report}"
         );
         assert_eq!(
             report["tool_entry_point"]["path"],
-            npm_cli.to_string_lossy().as_ref()
+            npm_cli.to_string_lossy().as_ref(),
+            "npm probe report: {report}"
         );
         assert_eq!(
             report["tool_entry_point"]["sha256"].as_str().map(str::len),

@@ -231,6 +231,17 @@ fn rejects_malformed_json_and_missing_results_and_terminates_the_plugin() {
 }
 
 #[test]
+fn reports_a_plugin_that_exits_without_answering() {
+    let mut process =
+        PluginProcess::spawn(&fixture_executable(), DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+    let error = process.request("close", None).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Protocol(message) if message.contains("closed its output")),
+        "{error}"
+    );
+}
+
+#[test]
 fn rejects_invalid_utf8_output() {
     let mut process =
         PluginProcess::spawn(&fixture_executable(), DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
@@ -489,4 +500,172 @@ fn rejects_junctions_in_bundles_and_refuses_to_remove_outside_directories() {
     assert!(outside.join("payload.txt").is_file());
     let _ = std::fs::remove_dir(&store_junction);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn retains_replaced_bundles_and_rolls_back_and_forward() {
+    let root = temporary_root();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+
+    let mut first = manifest();
+    first["version"] = serde_json::json!("0.1.0");
+    let bundle_v1 = write_named_bundle(&root, "v1", &first);
+    let installed = store.install(&bundle_v1, false).unwrap();
+    let v1_digest = installed.fingerprint().unwrap();
+
+    let mut second = manifest();
+    second["version"] = serde_json::json!("0.2.0");
+    let bundle_v2 = write_named_bundle(&root, "v2", &second);
+    let installed = store.install(&bundle_v2, true).unwrap();
+    assert_eq!(installed.manifest.version, "0.2.0");
+    let v2_digest = installed.fingerprint().unwrap();
+    assert_ne!(v1_digest, v2_digest);
+
+    let history = store.history("fixture-plugin").unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].fingerprint.as_deref(), Some(v1_digest.as_str()));
+
+    let rolled = store.rollback("fixture-plugin").unwrap();
+    assert_eq!(rolled.manifest.version, "0.1.0");
+    assert_eq!(
+        bundle_fingerprint(&store.discover().unwrap()[0]).unwrap(),
+        v1_digest
+    );
+
+    // The replaced bundle was retained, so a second rollback returns to it.
+    let forward = store.rollback("fixture-plugin").unwrap();
+    assert_eq!(forward.manifest.version, "0.2.0");
+    assert_eq!(
+        bundle_fingerprint(&store.discover().unwrap()[0]).unwrap(),
+        v2_digest
+    );
+
+    // History is bounded and hidden from discovery.
+    for index in 0..5 {
+        let mut version = manifest();
+        version["version"] = serde_json::json!(format!("1.0.{index}"));
+        let bundle = write_named_bundle(&root, &format!("extra-{index}"), &version);
+        store.install(&bundle, true).unwrap();
+    }
+    assert!(store.history("fixture-plugin").unwrap().len() <= 3);
+    assert_eq!(store.discover().unwrap().len(), 1);
+
+    // Removing the plugin also removes its history.
+    store.remove("fixture-plugin").unwrap();
+    assert!(store.history("fixture-plugin").unwrap().is_empty());
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn trust_policy_pins_bundle_digests_and_refuses_unknown_plugins() {
+    let root = temporary_root();
+    let bundle = write_bundle(&root, &manifest());
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    assert!(store.trust_policy().is_empty());
+    let installed = store.install(&bundle, false).unwrap();
+    let digest = installed.fingerprint().unwrap();
+    store.remove("fixture-plugin").unwrap();
+
+    let policy = root.join("plugins").join(".trust.json");
+    std::fs::write(
+        &policy,
+        format!(
+            r#"{{"schema_version":1,"plugins":{{"fixture-plugin":{{"pinned":["{}"]}}}}}}"#,
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(
+        matches!(error, PluginRuntimeError::Unsupported(_)),
+        "{error}"
+    );
+    assert!(error
+        .to_string()
+        .contains("does not match any pinned digest"));
+
+    // Unlisted ids are refused while a policy exists.
+    let mut other = manifest();
+    other["id"] = serde_json::json!("other-plugin");
+    let other = write_named_bundle(&root, "other", &other);
+    let error = store.install(&other, false).unwrap_err();
+    assert!(error.to_string().contains("not listed in the trust policy"));
+
+    // The pinned digest is accepted, and verify_installed re-checks it.
+    std::fs::write(
+        &policy,
+        format!(
+            r#"{{"schema_version":1,"plugins":{{"fixture-plugin":{{"pinned":["{digest}"]}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    store.install(&bundle, false).unwrap();
+    assert_eq!(store.verify_installed("fixture-plugin").unwrap(), digest);
+
+    // Tampering after installation is detected by verify_installed.
+    std::fs::write(store.root().join("fixture-plugin/bin/fixture"), b"tampered").unwrap();
+    assert!(store.verify_installed("fixture-plugin").is_err());
+
+    // Malformed policies are refused when the store is opened.
+    std::fs::write(&policy, r#"{"schema_version":2,"plugins":{}}"#).unwrap();
+    assert!(PluginStore::open(root.join("plugins")).is_err());
+    std::fs::write(
+        &policy,
+        r#"{"schema_version":1,"plugins":{"x":{"pinned":["zz"]}}}"#,
+    )
+    .unwrap();
+    assert!(PluginStore::open(root.join("plugins")).is_err());
+
+    // A policy path that is not a regular file is refused, not followed.
+    std::fs::remove_file(&policy).unwrap();
+    std::fs::create_dir(&policy).unwrap();
+    assert!(PluginStore::open(root.join("plugins")).is_err());
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn version_history_junctions_are_refused_and_never_redirect_retention() {
+    use std::process::Command;
+
+    let root = temporary_root();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    let bundle = write_bundle(&root, &manifest());
+    store.install(&bundle, false).unwrap();
+
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let history_parent = store.root().join(".versions");
+    std::fs::create_dir(&history_parent).unwrap();
+    let junction = history_parent.join("fixture-plugin");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not create junction");
+
+    let mut second = manifest();
+    second["version"] = serde_json::json!("0.2.0");
+    let bundle_v2 = write_named_bundle(&root, "v2", &second);
+    let error = store.install(&bundle_v2, true).unwrap_err();
+    assert!(
+        matches!(error, PluginRuntimeError::InvalidManifest(_)),
+        "{error}"
+    );
+    // The installed bundle is untouched and nothing was written outside.
+    assert_eq!(store.discover().unwrap()[0].manifest.version, "0.1.0");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+    let _ = std::fs::remove_dir(&junction);
+    store.install(&bundle_v2, true).unwrap();
+    assert_eq!(store.discover().unwrap()[0].manifest.version, "0.2.0");
+    assert_eq!(store.history("fixture-plugin").unwrap().len(), 1);
+
+    std::fs::remove_dir_all(root).unwrap();
 }

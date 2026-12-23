@@ -753,6 +753,7 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                 BinaryOperator::Subtract => format!("uniSub({left}, {right})"),
                 BinaryOperator::Multiply => format!("uniMul({left}, {right})"),
                 BinaryOperator::Divide => format!("(float64({left}) / float64({right}))"),
+                BinaryOperator::FloorDivide => format!("uniDivFloor({left}, {right})"),
                 BinaryOperator::Modulo => format!("uniRemFloor({left}, {right})"),
                 BinaryOperator::Remainder => format!("uniRemTrunc({left}, {right})"),
                 BinaryOperator::Equal => format!("({left} == {right})"),
@@ -832,6 +833,11 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
             let then_code = coerce_expression(then_value, &ty, ctx)?;
             let else_code = coerce_expression(else_value, &ty, ctx)?;
             format!("func() {ty} {{ if {test} {{ return {then_code} }}; return {else_code} }}()")
+        }
+        ExpressionKind::Contains { .. } => {
+            return unsupported(
+                "map/set membership: Go map and set types are not represented by this backend",
+            )
         }
         ExpressionKind::Await { .. }
         | ExpressionKind::Object { .. }
@@ -1680,6 +1686,30 @@ func uniMul[T int64 | float64](a, b T) T {
 		return any(int64(0)).(T)
 	default:
 		return any(x.(float64) * any(b).(float64)).(T)
+	}
+}
+
+// uniDivFloor is Python's `//`: the quotient rounds toward negative infinity,
+// and a zero divisor panics as Python raises.
+func uniDivFloor[T int64 | float64](a, b T) T {
+	switch x := any(a).(type) {
+	case int64:
+		y := any(b).(int64)
+		if y == 0 {
+			panic("integer division by zero")
+		}
+		q := x / y
+		r := x % y
+		if r != 0 && (r < 0) != (y < 0) {
+			q--
+		}
+		return any(q).(T)
+	default:
+		y := any(b).(float64)
+		if y == 0 {
+			panic("float division by zero")
+		}
+		return any(math.Floor(x.(float64) / y)).(T)
 	}
 }
 

@@ -155,6 +155,70 @@ fn python_app_converted_to_go_matches_python() {
 }
 
 #[test]
+fn python_floor_division_matches_go() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.py"),
+        "def floor_div(a: int, b: int) -> int:\n    return a // b\n\ndef floor_div_float(a: float, b: float) -> float:\n    return a // b\n",
+    )
+    .unwrap();
+    let out = root.join("go");
+    let result = convert(&src, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let cases = [(-7, 2), (7, -2), (-7, -2), (7, 2), (0, 5), (-1, 8)];
+    let mut body = String::new();
+    let mut py = String::from("exec(open('m.py').read())\n");
+    for (a, b) in cases {
+        body.push_str(&format!(
+            "\tfmt.Println(floor_div(int64({a}), int64({b})))\n"
+        ));
+        py.push_str(&format!("print(floor_div({a}, {b}))\n"));
+    }
+    body.push_str("\tif floor_div_float(-7.5, 2.0) != -4.0 { panic(\"float floor division\") }\n\tif floor_div_float(7.5, -2.0) != -4.0 { panic(\"float floor division\") }\n");
+    std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
+    std::fs::write(root.join("driver.py"), py).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg("driver.py")
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let binary = build_driver(&root, &out, &body);
+    let golang = Command::new(binary).output().unwrap();
+    assert!(
+        golang.status.success(),
+        "{}",
+        String::from_utf8_lossy(&golang.stderr)
+    );
+    let python_lines = String::from_utf8_lossy(&python.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let go_lines = String::from_utf8_lossy(&golang.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(python_lines, go_lines);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn go_integer_overflow_panics_instead_of_wrapping() {
     if !go_available() {
         return;

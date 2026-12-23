@@ -337,6 +337,7 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
                 BinaryOperator::Subtract => "subtract",
                 BinaryOperator::Multiply => "multiply",
                 BinaryOperator::Divide => "divide",
+                BinaryOperator::FloorDivide => "floor-divide",
                 BinaryOperator::Modulo => "modulo",
                 BinaryOperator::Remainder => "remainder",
                 BinaryOperator::Equal => "equal",
@@ -405,6 +406,16 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
         ExpressionKind::Set { elements } => serde_json::json!({
             "kind": "set",
             "elements": elements.iter().map(expression_json).collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Contains {
+            collection,
+            value,
+            set,
+        } => serde_json::json!({
+            "kind": "contains",
+            "collection": expression_json(collection),
+            "value": expression_json(value),
+            "set": set,
         }),
         ExpressionKind::New { callee, arguments } => serde_json::json!({
             "kind": "new",
@@ -857,6 +868,14 @@ pub enum ExpressionKind {
     Set {
         elements: Vec<Expression>,
     },
+    /// Membership: `value in collection` / `collection.has(value)`.
+    /// `set` selects a set (`contains`) instead of a map (`contains_key` on the
+    /// key) for targets whose collection APIs differ.
+    Contains {
+        collection: Box<Expression>,
+        value: Box<Expression>,
+        set: bool,
+    },
     New {
         callee: Box<Expression>,
         arguments: Vec<Expression>,
@@ -900,6 +919,9 @@ pub enum BinaryOperator {
     Subtract,
     Multiply,
     Divide,
+    /// Floor division: the quotient rounded toward negative infinity
+    /// (Python's `//`), which differs from truncating integer division.
+    FloorDivide,
     /// Floor modulo: the result has the sign of the divisor (Python's `%`).
     Modulo,
     /// Truncating remainder: the result has the sign of the dividend
@@ -1485,6 +1507,12 @@ impl<'a> Validator<'a> {
                 for element in elements {
                     self.collect_expression(element);
                 }
+            }
+            ExpressionKind::Contains {
+                collection, value, ..
+            } => {
+                self.collect_expression(collection);
+                self.collect_expression(value);
             }
             ExpressionKind::New { callee, arguments } => {
                 self.collect_expression(callee);
@@ -2346,6 +2374,7 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                 "subtract" => BinaryOperator::Subtract,
                 "multiply" => BinaryOperator::Multiply,
                 "divide" => BinaryOperator::Divide,
+                "floor-divide" => BinaryOperator::FloorDivide,
                 "modulo" => BinaryOperator::Modulo,
                 "remainder" => BinaryOperator::Remainder,
                 "equal" => BinaryOperator::Equal,
@@ -2505,6 +2534,26 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                         ir_expression(element, &format!("{kind_path}.elements[{index}]"))
                     })
                     .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        "contains" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "collection", "value", "set"],
+                &kind_path,
+            )?;
+            ExpressionKind::Contains {
+                collection: Box::new(ir_expression(
+                    ir_required(kind_object, "collection", &kind_path)?,
+                    &format!("{kind_path}.collection"),
+                )?),
+                value: Box::new(ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+                set: ir_required(kind_object, "set", &kind_path)?
+                    .as_bool()
+                    .ok_or_else(|| format!("{kind_path}.set must be a boolean"))?,
             }
         }
         "new" => {
@@ -3056,6 +3105,12 @@ fn walk_expression(expression: &Expression, visit: &mut dyn FnMut(Option<&str>, 
                 walk_expression(element, visit);
             }
         }
+        ExpressionKind::Contains {
+            collection, value, ..
+        } => {
+            walk_expression(collection, visit);
+            walk_expression(value, visit);
+        }
         ExpressionKind::New { callee, arguments } => {
             walk_expression(callee, visit);
             for argument in arguments {
@@ -3262,6 +3317,12 @@ pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) 
                 for element in elements {
                     expr(element, rename);
                 }
+            }
+            ExpressionKind::Contains {
+                collection, value, ..
+            } => {
+                expr(collection, rename);
+                expr(value, rename);
             }
             ExpressionKind::Conditional {
                 condition,
@@ -3905,6 +3966,24 @@ mod tests {
                 ],
             },
         };
+        let contains = Expression {
+            id: "expr::contains".to_owned(),
+            span: span(10, 11),
+            kind: ExpressionKind::Contains {
+                collection: Box::new(Expression {
+                    id: "expr::contains-collection".to_owned(),
+                    span: span(10, 11),
+                    kind: ExpressionKind::Identifier {
+                        declaration_id: "binding-set".to_owned(),
+                    },
+                }),
+                value: Box::new(literal(
+                    "contains-value",
+                    LiteralValue::Integer("3".to_owned()),
+                )),
+                set: true,
+            },
+        };
         let DeclarationKind::Function(function) = &mut ir.modules[0].declarations[1].kind else {
             unreachable!("valid_ir has a function second");
         };
@@ -3942,6 +4021,13 @@ mod tests {
                             initializer: Some(set),
                         },
                     },
+                    Statement {
+                        id: "check-set".to_owned(),
+                        span: span(10, 11),
+                        kind: StatementKind::Expression {
+                            expression: contains,
+                        },
+                    },
                     body,
                 ],
             },
@@ -3969,6 +4055,14 @@ mod tests {
             statements[1]["kind"]["initializer"]["kind"]["elements"][0]["kind"]["value"]["value"],
             "3"
         );
+        assert_eq!(
+            statements[2]["kind"]["expression"]["kind"]["kind"],
+            "contains"
+        );
+        assert_eq!(
+            statements[2]["kind"]["expression"]["kind"]["set"],
+            serde_json::json!(true)
+        );
 
         let restored = SemanticIr::from_json_value(&value).unwrap();
         assert_eq!(restored, ir);
@@ -3979,6 +4073,13 @@ mod tests {
             ["kind"]["initializer"]["kind"]["entries"][0]["extra"] = serde_json::json!(true);
         let error = SemanticIr::from_json_value(&tampered).unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
+
+        // Strictness: a non-boolean `set` discriminator is rejected.
+        let mut tampered = value.clone();
+        tampered["modules"][0]["declarations"][1]["kind"]["body"]["kind"]["statements"][2]
+            ["kind"]["expression"]["kind"]["set"] = serde_json::json!("yes");
+        let error = SemanticIr::from_json_value(&tampered).unwrap_err();
+        assert!(error.contains("must be a boolean"), "{error}");
     }
 
     #[test]

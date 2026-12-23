@@ -975,8 +975,9 @@ impl<'a> PythonLowering<'a> {
                     "-" => BinaryOperator::Subtract,
                     "*" => BinaryOperator::Multiply,
                     "/" => BinaryOperator::Divide,
+                    "//" => BinaryOperator::FloorDivide,
                     "%" => BinaryOperator::Modulo,
-                    "//" | "**" | "&" | "|" | "^" | "<<" | ">>" | "@" => {
+                    "**" | "&" | "|" | "^" | "<<" | ">>" | "@" => {
                         return Err(python_location(
                             self.file,
                             operator,
@@ -1053,6 +1054,49 @@ impl<'a> PythonLowering<'a> {
                 let operator = node.child(1).ok_or_else(|| {
                     python_location(self.file, node, "comparison has no operator")
                 })?;
+                // Membership on a Map/Set is an order-independent query that the
+                // IR represents; other collections keep the explicit refusal.
+                if matches!(operator.kind(), "in" | "not in") {
+                    let collection_kind =
+                        self.receiver_type(operands[1])
+                            .and_then(|ty| match ty.kind {
+                                TypeRefKind::Map { .. } => Some(false),
+                                TypeRefKind::Set(_) => Some(true),
+                                _ => None,
+                            });
+                    let Some(is_set) = collection_kind else {
+                        return Err(python_location(
+                            self.file,
+                            node,
+                            "membership comparisons are supported only for Map/Set collections",
+                        ));
+                    };
+                    let span = source_span(&self.file.path, node);
+                    let contains = ExpressionKind::Contains {
+                        collection: Box::new(self.lower_expression(operands[1])?),
+                        value: Box::new(self.lower_expression(operands[0])?),
+                        set: is_set,
+                    };
+                    return Ok(Expression {
+                        id: format!("{span:?}"),
+                        span,
+                        kind: if operator.kind() == "not in" {
+                            ExpressionKind::Unary {
+                                operator: UnaryOperator::Not,
+                                operand: Box::new(Expression {
+                                    id: format!(
+                                        "{:?}::membership",
+                                        source_span(&self.file.path, node)
+                                    ),
+                                    span: source_span(&self.file.path, node),
+                                    kind: contains,
+                                }),
+                            }
+                        } else {
+                            contains
+                        },
+                    });
+                }
                 let operator = match operator.kind() {
                     "==" => BinaryOperator::Equal,
                     "!=" => BinaryOperator::NotEqual,

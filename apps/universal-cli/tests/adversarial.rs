@@ -411,3 +411,257 @@ fn junctioned_source_outside_the_project_is_not_read_into_output() {
     let _ = std::fs::remove_dir(src.join("linked"));
     std::fs::remove_dir_all(r).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn case_folded_existing_output_is_never_overwritten() {
+    let r = root();
+    let src = r.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("m.py"), GOOD).unwrap();
+    let out = r.join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("keep.txt"), "precious").unwrap();
+
+    // NTFS is case-insensitive: `OUT` names the same directory as `out`.
+    let case_variant = r.join("OUT");
+    let result = convert(&src, &spec(&r), &case_variant);
+    assert!(!result.status.success());
+    assert_eq!(
+        std::fs::read_to_string(out.join("keep.txt")).unwrap(),
+        "precious"
+    );
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    std::fs::remove_dir_all(r).unwrap();
+}
+
+#[test]
+fn approval_challenges_are_action_bound_expiring_and_consumed_once() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    fn send(stdin: &mut std::process::ChildStdin, request: serde_json::Value) {
+        writeln!(stdin, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn receive(reader: &mut BufReader<std::process::ChildStdout>) -> serde_json::Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(
+            !line.is_empty(),
+            "MCP server closed stdout before responding"
+        );
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn call(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        id: u64,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
+        send(
+            stdin,
+            serde_json::json!({
+                "jsonrpc":"2.0",
+                "id":id,
+                "method":"tools/call",
+                "params":{"name":name,"arguments":arguments}
+            }),
+        );
+        receive(reader)
+    }
+
+    let r = root();
+    let state_root = r.join("state");
+    let state_name = state_environment(&r).0;
+    let destination = r.join("output");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(destination.join("old.txt"), "old").unwrap();
+    let backup = r.join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::write(backup.join("restored.txt"), "restored").unwrap();
+    let other = r.join("other");
+    std::fs::create_dir(&other).unwrap();
+
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
+    let target = |backup: &Path, destination: &Path| {
+        format!(
+            "backup={}\ndestination={}",
+            canonical(backup).to_string_lossy(),
+            canonical(destination).to_string_lossy()
+        )
+    };
+    let restore_arguments = |backup: &Path, destination: &Path, challenge_id: &str| {
+        serde_json::json!({
+            "backup_id": backup.to_str().unwrap(),
+            "destination": destination.to_str().unwrap(),
+            "challenge_id": challenge_id
+        })
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args(["mcp", "--stdio"])
+        .current_dir(&r)
+        .env(state_name, &state_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "method":"initialize",
+            "params":{
+                "protocolVersion":"2025-11-25",
+                "capabilities":{},
+                "clientInfo":{"name":"adversarial-approval","version":"0.1"}
+            }
+        }),
+    );
+    assert_eq!(receive(&mut reader)["id"], 1);
+    send(
+        &mut stdin,
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    );
+
+    let response = call(
+        &mut stdin,
+        &mut reader,
+        2,
+        "universal_approve_plan",
+        serde_json::json!({
+            "action":"restore-backup",
+            "exact_target": target(&backup, &destination)
+        }),
+    );
+    let challenge_id = response["result"]["structuredContent"]["approval_challenge"]
+        ["challenge_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Action/target binding: a different destination is rejected un-consumed.
+    let mismatched = call(
+        &mut stdin,
+        &mut reader,
+        3,
+        "universal_restore_backup",
+        restore_arguments(&backup, &other, &challenge_id),
+    );
+    assert!(
+        serde_json::to_string(&mismatched)
+            .unwrap()
+            .contains("does not match the requested action and exact target"),
+        "{mismatched}"
+    );
+
+    // Locate the workspace-scoped approval file.
+    let identity = {
+        let mut identity = canonical(&r).to_string_lossy().into_owned();
+        if cfg!(windows) {
+            identity = identity.to_lowercase();
+        }
+        identity
+    };
+    use sha2::{Digest, Sha256};
+    let workspace_hash = Sha256::digest(identity.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let approvals = state_root
+        .join("universal")
+        .join("approvals-v1")
+        .join(&workspace_hash);
+    let challenge_path = approvals.join(format!("{challenge_id}.json"));
+    let original: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&challenge_path).unwrap()).unwrap();
+
+    // Expiry is enforced from the recorded timestamp.
+    let mut expired_record = original.clone();
+    expired_record["expires_at_unix_ms"] = serde_json::json!(1);
+    std::fs::write(
+        &challenge_path,
+        serde_json::to_vec_pretty(&expired_record).unwrap(),
+    )
+    .unwrap();
+    let expired = call(
+        &mut stdin,
+        &mut reader,
+        4,
+        "universal_restore_backup",
+        restore_arguments(&backup, &destination, &challenge_id),
+    );
+    assert!(
+        serde_json::to_string(&expired)
+            .unwrap()
+            .contains("has expired"),
+        "{expired}"
+    );
+
+    // A challenge that the local CLI has not approved is refused.
+    std::fs::write(
+        &challenge_path,
+        serde_json::to_vec_pretty(&original).unwrap(),
+    )
+    .unwrap();
+    let ungranted = call(
+        &mut stdin,
+        &mut reader,
+        5,
+        "universal_restore_backup",
+        restore_arguments(&backup, &destination, &challenge_id),
+    );
+    assert!(
+        serde_json::to_string(&ungranted)
+            .unwrap()
+            .contains("has not been granted"),
+        "{ungranted}"
+    );
+
+    // A granted challenge is consumed exactly once even when the restore
+    // itself fails (the backup is not a UNIVERSAL backup).
+    std::fs::write(
+        approvals.join(format!("{challenge_id}.approved")),
+        b"approved\n",
+    )
+    .unwrap();
+    let first = call(
+        &mut stdin,
+        &mut reader,
+        6,
+        "universal_restore_backup",
+        restore_arguments(&backup, &destination, &challenge_id),
+    );
+    assert!(
+        serde_json::to_string(&first)
+            .unwrap()
+            .contains("not a UNIVERSAL backup"),
+        "{first}"
+    );
+    let replay = call(
+        &mut stdin,
+        &mut reader,
+        7,
+        "universal_restore_backup",
+        restore_arguments(&backup, &destination, &challenge_id),
+    );
+    assert!(
+        serde_json::to_string(&replay)
+            .unwrap()
+            .contains("already been consumed"),
+        "{replay}"
+    );
+
+    drop(stdin);
+    drop(reader);
+    let _ = child.wait();
+    std::fs::remove_dir_all(r).unwrap();
+}

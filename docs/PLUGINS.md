@@ -33,6 +33,30 @@ universal plugins conformance <plugin-id>
 
 Replacing an installed plugin and removing one require the same explicit destructive flags and typed confirmations as other destructive operations. An installed backend plugin participates in conversion when a spec target uses `framework = "plugin:<plugin-id>"`: the host sends the validated semantic IR over the protocol and accepts only generated files whose relative paths pass the same output contract as built-in backends. The MCP server exposes plugin listing and metadata only; it has no install, remove, or conformance execution tool. The universal-plugin-conformance crate remains the fixture runner for in-process plugin authors.
 
+Replacing a plugin retains the previous bundle in a hidden version history inside the store (`.versions/<plugin-id>/`, at most three bundles, excluded from discovery). `universal_plugin_runtime::PluginStore::history` lists them and `PluginStore::rollback` restores the newest one; the bundle being replaced is retained too, so a second rollback returns to it. `universal plugins rollback` is not wired into the CLI yet; the runtime API is the supported surface until it is.
+
+### Trust model and digest pinning
+
+A plugin bundle's identity is its SHA-256 bundle digest (`bundle_fingerprint`). This is integrity, not publisher authentication: it proves a bundle is byte-identical to a reviewed artifact, not who built it.
+
+Pinning is enforced by an optional policy file `.trust.json` in the plugin store root:
+
+```json
+{
+  "schema_version": 1,
+  "plugins": {
+    "fixture-plugin": { "pinned": ["<64-hex sha256>", "<other allowed sha256>"] }
+  }
+}
+```
+
+- With no policy file, installation is permissive (the default, and a recorded residual risk).
+- With a policy file, every install or replace must name a listed plugin and match one of its pinned digests. Unlisted plugins and mismatched digests are refused before staging.
+- `PluginStore::verify_installed` recomputes an installed bundle's digest and re-checks the policy, so post-install substitution is detectable.
+- Pin a digest only after reviewing the exact bundle. Multiple digests allow a deliberate upgrade window; remove old pins afterwards.
+
+Signature-based authenticity (publisher keys, signed bundles) is not implemented. Exact dependency request if the owner wants it: `ed25519-dalek` 2.x (BSD-3-Clause) for Ed25519 verification plus `sha2` (already present) for the bundle digest; `Cargo.toml` is outside this bundle, so no dependency was added. Without it, the digest-pinning model above is the documented trust story.
+
 ### Runtime protocol methods
 
 | Method | Direction | Result |
@@ -94,7 +118,17 @@ Bundle integrity: `universal_plugin_runtime::bundle_fingerprint` (and
 `InstalledPlugin::fingerprint`) computes a SHA-256 identity over the installed
 bundle. It detects substitution or corruption but is not a signature. The digest is
 reported in dynamic plugin records (`bundle_sha256`) and participates in conversion
-config fingerprints, manifests, provenance and reports.
+config fingerprints, manifests, provenance and reports. Optional digest pinning
+(`.trust.json`, described above) turns the digest into an enforced install policy;
+without a policy file no pinning is applied.
+
+WASI/WASM sandboxing (for example Wasmtime with preopened directories, no
+network, no process spawning, and fuel/memory/time limits) was evaluated and is
+deferred. It needs new dependencies (`wasmtime`, `wasmtime-wasi`), a new bundle
+format and host functions, and changes to CLI dispatch. The exact dependency
+request and the risk decision are recorded in
+[`THREAT-MODEL.md`](THREAT-MODEL.md). Do not claim that plugins are sandboxed
+until OS-enforced isolation is actually configured and tested.
 
 Use `universal plugins` to inspect the built-in records and [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md)
 to see which operations are actually implemented.

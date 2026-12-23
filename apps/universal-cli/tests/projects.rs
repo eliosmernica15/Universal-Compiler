@@ -203,13 +203,13 @@ fn wizard_converts_a_project_through_multi_select_targets() {
         .spawn()
         .unwrap();
     // Convert, select the TypeScript component, choose the Rust module target,
-    // decline dependency-resolver and validator plugins, accept the default
-    // output directory, and confirm.
+    // accept the suggested source language, decline dependency-resolver and
+    // validator plugins, accept the default output directory, and confirm.
     child
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(b"2\n2\n4\n\n\n\ny\n")
+        .write_all(b"2\n2\n4\n\n\n\n\ny\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
 

@@ -103,6 +103,12 @@ const MAX_MODULE_OUTPUT_CACHE_ENTRIES: usize = 16;
 const MAX_MODULE_OUTPUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// In-memory output-cache key layout. Bump when the material mixed into a key changes.
 const MODULE_OUTPUT_CACHE_SCHEMA_VERSION: u32 = 1;
+/// On-disk output-cache entry layout. Bump when the stored entry shape changes.
+const MODULE_OUTPUT_DISK_SCHEMA_VERSION: u32 = 1;
+const MAX_MODULE_OUTPUT_DISK_ENTRIES: usize = 64;
+const MAX_MODULE_OUTPUT_DISK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MODULE_OUTPUT_DISK_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MODULE_OUTPUT_DISK_SCAN_ENTRIES: usize = 10_000;
 /// Conservative estimate of cached IR bytes per source byte (see `extract_module_ir_cached`).
 const IR_BYTES_PER_SOURCE_BYTE: usize = 64;
 
@@ -347,33 +353,49 @@ fn output_entry_size(files: &[GeneratedFile]) -> usize {
 
 /// Looks up one target output and verifies its integrity before reuse.
 ///
-/// A hit requires the key to match, every per-file content digest to match, and
-/// the payload digest to match. Anything else evicts the entry and reports a miss.
+/// The in-memory deque is the first level; a miss falls back to the persistent
+/// on-disk cache. A hit requires the key to match, every per-file content digest
+/// to match, and the payload digest to match. Anything else evicts the entry and
+/// reports a miss.
 fn module_output_cache_lookup(
     cache: &Mutex<VecDeque<ModuleOutputCacheEntry>>,
     counters: &crate::CacheCounters,
     key: &str,
     ir_digest: &str,
 ) -> Option<Vec<GeneratedFile>> {
-    let mut entries = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let position = entries.iter().position(|entry| entry.key == key)?;
-    let entry = entries.remove(position)?;
-    let intact = entry.ir_digest == ir_digest
-        && entry.file_digests == generated_file_digests(&entry.files)
-        && entry.payload_digest == generated_payload_digest(&entry.files, &entry.file_digests);
-    if !intact {
-        crate::CacheCounters::record(&counters.corrupted);
-        return None;
+    {
+        let mut entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+            let entry = entries.remove(position)?;
+            let intact = entry.ir_digest == ir_digest
+                && entry.file_digests == generated_file_digests(&entry.files)
+                && entry.payload_digest
+                    == generated_payload_digest(&entry.files, &entry.file_digests);
+            if intact {
+                let files = entry.files.clone();
+                entries.push_back(entry);
+                crate::CacheCounters::record(&counters.hits);
+                return Some(files);
+            }
+            crate::CacheCounters::record(&counters.corrupted);
+        }
     }
-    let files = entry.files.clone();
-    entries.push_back(entry);
-    crate::CacheCounters::record(&counters.hits);
+    let files = module_output_disk_lookup(key, ir_digest, counters)?;
+    module_output_memory_insert(
+        cache,
+        counters,
+        key.to_string(),
+        ir_digest.to_string(),
+        files.clone(),
+    );
     Some(files)
 }
 
-fn module_output_cache_store(
+/// Adds one verified entry to the bounded in-memory deque without counting it
+/// as a cache miss (a disk hit already counted a hit).
+fn module_output_memory_insert(
     cache: &Mutex<VecDeque<ModuleOutputCacheEntry>>,
     counters: &crate::CacheCounters,
     key: String,
@@ -382,7 +404,6 @@ fn module_output_cache_store(
 ) {
     let serialized_size = output_entry_size(&files);
     if serialized_size > MAX_MODULE_OUTPUT_CACHE_BYTES {
-        crate::CacheCounters::record(&counters.bypassed);
         return;
     }
     let file_digests = generated_file_digests(&files);
@@ -414,7 +435,348 @@ fn module_output_cache_store(
         payload_digest,
         serialized_size,
     });
+}
+
+fn module_output_cache_store(
+    cache: &Mutex<VecDeque<ModuleOutputCacheEntry>>,
+    counters: &crate::CacheCounters,
+    key: String,
+    ir_digest: String,
+    files: Vec<GeneratedFile>,
+) {
+    let serialized_size = output_entry_size(&files);
+    if serialized_size > MAX_MODULE_OUTPUT_CACHE_BYTES {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    module_output_disk_store(&key, &ir_digest, &files, counters);
+    module_output_memory_insert(cache, counters, key, ir_digest, files);
     crate::CacheCounters::record(&counters.misses);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test override of the persistent cache root, so unit tests never read
+    /// or write the real user cache. Each test runs on its own thread.
+    static MODULE_OUTPUT_DISK_ROOT_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_module_output_disk_root<T>(root: std::path::PathBuf, action: impl FnOnce() -> T) -> T {
+    MODULE_OUTPUT_DISK_ROOT_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(root));
+    let result = action();
+    MODULE_OUTPUT_DISK_ROOT_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    result
+}
+
+/// One entry of the persistent module-output cache as stored on disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ModuleOutputDiskEntry {
+    schema_version: u32,
+    key: String,
+    ir_digest: String,
+    file_digests: Vec<String>,
+    payload_digest: String,
+    files: Vec<ModuleOutputDiskFile>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ModuleOutputDiskFile {
+    relative_path: String,
+    contents: String,
+}
+
+/// Persistent cache root. It lives under the shared `UNIVERSAL` cache directory
+/// so `universal cache clear` (which removes that directory) also clears it.
+fn module_output_disk_root() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(root) = MODULE_OUTPUT_DISK_ROOT_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return root;
+    }
+    std::env::temp_dir()
+        .join(".universal-cache")
+        .join("module-output")
+}
+
+fn module_output_disk_entries_root() -> std::path::PathBuf {
+    module_output_disk_root().join("v1")
+}
+
+fn module_output_disk_schema_path() -> std::path::PathBuf {
+    module_output_disk_root().join("schema.json")
+}
+
+fn module_output_disk_schema_status() -> &'static str {
+    match fs::read(module_output_disk_schema_path()) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("schema_version")
+                    .and_then(serde_json::Value::as_u64)
+            }) {
+            Some(version) if version == u64::from(MODULE_OUTPUT_DISK_SCHEMA_VERSION) => "current",
+            Some(version) if version < u64::from(MODULE_OUTPUT_DISK_SCHEMA_VERSION) => "stale",
+            Some(_) => "future",
+            None => "unreadable",
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+        Err(_) => "unreadable",
+    }
+}
+
+/// Applies the on-disk schema policy. A missing marker initializes the current
+/// version and keeps existing entries (each entry validates itself). A stale
+/// marker discards the entries. A future or unreadable marker makes the disk
+/// cache bypass itself rather than guessing at an unknown layout.
+fn migrate_module_output_disk_schema() -> bool {
+    let root = module_output_disk_root();
+    match module_output_disk_schema_status() {
+        "current" => true,
+        "missing" => {
+            let _ = fs::create_dir_all(&root);
+            let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": MODULE_OUTPUT_DISK_SCHEMA_VERSION,
+                "description": "UNIVERSAL persistent module output cache schema"
+            }))
+            .unwrap_or_default();
+            fs::write(module_output_disk_schema_path(), bytes).is_ok()
+        }
+        "stale" => {
+            let _ = fs::remove_dir_all(root.join("v1"));
+            let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": MODULE_OUTPUT_DISK_SCHEMA_VERSION,
+                "description": "UNIVERSAL persistent module output cache schema"
+            }))
+            .unwrap_or_default();
+            fs::write(module_output_disk_schema_path(), bytes).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn module_output_disk_entry_path(key: &str) -> std::path::PathBuf {
+    module_output_disk_entries_root().join(format!("{key}.json"))
+}
+
+/// Reads one disk entry and verifies every integrity digest before reuse.
+fn module_output_disk_lookup(
+    key: &str,
+    ir_digest: &str,
+    counters: &crate::CacheCounters,
+) -> Option<Vec<GeneratedFile>> {
+    if !migrate_module_output_disk_schema() {
+        crate::CacheCounters::record(&counters.bypassed);
+        return None;
+    }
+    let path = module_output_disk_entry_path(key);
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            crate::CacheCounters::record(&counters.corrupted);
+            return None;
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_MODULE_OUTPUT_DISK_ENTRY_BYTES {
+        let _ = fs::remove_file(&path);
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    }
+    let Some(entry) = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ModuleOutputDiskEntry>(&bytes).ok())
+    else {
+        let _ = fs::remove_file(&path);
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    };
+    let files = entry
+        .files
+        .into_iter()
+        .map(|file| GeneratedFile {
+            relative_path: file.relative_path,
+            contents: file.contents,
+        })
+        .collect::<Vec<_>>();
+    let intact = entry.schema_version == MODULE_OUTPUT_DISK_SCHEMA_VERSION
+        && entry.key == key
+        && entry.ir_digest == ir_digest
+        && entry.file_digests == generated_file_digests(&files)
+        && entry.payload_digest == generated_payload_digest(&files, &entry.file_digests)
+        && validate_generated_files(&files).is_ok();
+    if !intact {
+        let _ = fs::remove_file(&path);
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    }
+    crate::CacheCounters::record(&counters.hits);
+    Some(files)
+}
+
+/// Writes one disk entry atomically (temporary file, fsync, rename) and then
+/// enforces the entry/byte bounds with oldest-first eviction.
+fn module_output_disk_store(
+    key: &str,
+    ir_digest: &str,
+    files: &[GeneratedFile],
+    counters: &crate::CacheCounters,
+) {
+    if output_entry_size(files) as u64 > MAX_MODULE_OUTPUT_DISK_ENTRY_BYTES {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    if !migrate_module_output_disk_schema() {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    let file_digests = generated_file_digests(files);
+    let entry = ModuleOutputDiskEntry {
+        schema_version: MODULE_OUTPUT_DISK_SCHEMA_VERSION,
+        key: key.to_string(),
+        ir_digest: ir_digest.to_string(),
+        payload_digest: generated_payload_digest(files, &file_digests),
+        file_digests,
+        files: files
+            .iter()
+            .map(|file| ModuleOutputDiskFile {
+                relative_path: file.relative_path.clone(),
+                contents: file.contents.clone(),
+            })
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&entry) else {
+        crate::CacheCounters::record(&counters.corrupted);
+        return;
+    };
+    if bytes.len() as u64 > MAX_MODULE_OUTPUT_DISK_ENTRY_BYTES {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    let entries_root = module_output_disk_entries_root();
+    if fs::create_dir_all(&entries_root).is_err() {
+        return;
+    }
+    let destination = module_output_disk_entry_path(key);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = entries_root.join(format!("{key}.json.tmp-{}-{nonce}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        match fs::rename(&temporary, &destination) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&destination)?;
+                fs::rename(&temporary, &destination)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return;
+    }
+    enforce_module_output_disk_bounds(&entries_root);
+}
+
+/// Bounded scan of disk entries: `(path, bytes, modified seconds)` oldest first.
+fn scan_module_output_disk_entries(entries_root: &Path) -> Vec<(std::path::PathBuf, u64, u64)> {
+    let mut entries = Vec::new();
+    let Ok(directory) = fs::read_dir(entries_root) else {
+        return entries;
+    };
+    for entry in directory
+        .flatten()
+        .take(MAX_MODULE_OUTPUT_DISK_SCAN_ENTRIES)
+    {
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().ends_with(".json") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_secs());
+        entries.push((entry.path(), metadata.len(), modified));
+    }
+    entries.sort_by(|left, right| {
+        left.2
+            .cmp(&right.2)
+            .then_with(|| left.0.file_name().cmp(&right.0.file_name()))
+    });
+    entries
+}
+
+/// Removes temporary files left by a crashed writer (older than one hour, so a
+/// live writer's file is never touched).
+fn cleanup_stale_module_output_disk_temporaries(entries_root: &Path) {
+    let Ok(directory) = fs::read_dir(entries_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in directory
+        .flatten()
+        .take(MAX_MODULE_OUTPUT_DISK_SCAN_ENTRIES)
+    {
+        let name = entry.file_name();
+        if !name.to_string_lossy().contains(".json.tmp-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age.as_secs() > 3600);
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn enforce_module_output_disk_bounds(entries_root: &Path) -> usize {
+    cleanup_stale_module_output_disk_temporaries(entries_root);
+    let mut entries = scan_module_output_disk_entries(entries_root);
+    let mut total_bytes = entries.iter().map(|entry| entry.1).sum::<u64>();
+    let mut removed = 0;
+    while entries.len() > MAX_MODULE_OUTPUT_DISK_ENTRIES
+        || total_bytes > MAX_MODULE_OUTPUT_DISK_BYTES
+    {
+        let Some((path, bytes, _)) = entries.first().cloned() else {
+            break;
+        };
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+        entries.remove(0);
+    }
+    if removed > 0 {
+        for _ in 0..removed {
+            crate::CacheCounters::record(&MODULE_OUTPUT_COUNTERS.evicted);
+        }
+    }
+    removed
 }
 
 /// Key for one target's generated file set.
@@ -593,6 +955,9 @@ fn record_value_kind(names: &mut BTreeMap<String, String>, id: &str, ty: &TypeRe
     if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Integer)) {
         names.insert(format!("@int:{id}"), String::new());
     }
+    if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Float)) {
+        names.insert(format!("@float:{id}"), String::new());
+    }
     if matches!(ty.kind, TypeRefKind::Optional(_)) {
         names.insert(format!("@opt:{id}"), String::new());
     }
@@ -750,6 +1115,17 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                 DeclarationKind::Interface(interface) => {
                     for type_parameter in &interface.type_parameters {
                         names.insert(type_parameter.id.clone(), type_parameter.name.clone());
+                    }
+                    if !interface.type_parameters.is_empty() {
+                        names.insert(
+                            format!("{}#typeparams", declaration.id),
+                            interface
+                                .type_parameters
+                                .iter()
+                                .map(|parameter| parameter.id.as_str())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        );
                     }
                     let mut method_names = Vec::new();
                     for member in &interface.members {
@@ -936,6 +1312,26 @@ fn python_type_var(
     }
 }
 
+/// Rust bounds must name a trait with its type arguments. The IR records a
+/// bound as a declaration ID only, so a bound on a generic interface cannot be
+/// rendered honestly and is refused instead of emitting `T: Sized` for
+/// `trait Sized<T>` (which does not compile).
+fn rust_bound_names(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    for id in &parameter.bounds {
+        if names.contains_key(&format!("{id}#typeparams")) {
+            return Err(PluginError::Unsupported(format!(
+                "type parameter `{}` is bounded by generic interface `{}`; the IR records the bound without its type arguments, so no compiling Rust trait bound can be named",
+                parameter.name,
+                names.get(id).map(String::as_str).unwrap_or(id)
+            )));
+        }
+    }
+    bound_names(parameter, names)
+}
+
 fn rust_bounded(
     parameter: &universal_core::TypeParameter,
     names: &BTreeMap<String, String>,
@@ -945,7 +1341,7 @@ fn rust_bounded(
         .iter()
         .map(|part| part.to_string())
         .collect::<Vec<_>>();
-    parts.extend(bound_names(parameter, names)?);
+    parts.extend(rust_bound_names(parameter, names)?);
     Ok(if parts.is_empty() {
         parameter.name.clone()
     } else {
@@ -953,11 +1349,44 @@ fn rust_bounded(
     })
 }
 
+/// Rust `HashMap`/`HashSet` require `Eq + Hash` keys/elements. Only primitives
+/// that satisfy that are mapped; `f64` (and user types without `Hash`) would
+/// produce code that cannot compile at the first insert or lookup.
+fn is_rust_hashable(ty: &TypeRef) -> bool {
+    matches!(
+        &ty.kind,
+        TypeRefKind::Primitive(
+            PrimitiveType::String
+                | PrimitiveType::Integer
+                | PrimitiveType::Boolean
+                | PrimitiveType::Unit
+        )
+    )
+}
+
 fn rust_parameter_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
-    if let TypeRefKind::Named(id) = &ty.kind {
-        if names.contains_key(&format!("{id}#methods")) {
+    match &ty.kind {
+        TypeRefKind::Named(id) if names.contains_key(&format!("{id}#methods")) => {
             return Some(format!("impl {}", names.get(id)?));
         }
+        // A parameterized interface is still a trait: `impl Sized<String>` keeps
+        // the instantiation visible in argument position.
+        TypeRefKind::Generic { base, arguments } => {
+            if let TypeRefKind::Named(id) = &base.kind {
+                if names.contains_key(&format!("{id}#methods")) {
+                    return Some(format!(
+                        "impl {}<{}>",
+                        names.get(id)?,
+                        arguments
+                            .iter()
+                            .map(|argument| rust_type(argument, names))
+                            .collect::<Option<Vec<_>>>()?
+                            .join(", ")
+                    ));
+                }
+            }
+        }
+        _ => {}
     }
     rust_type(ty, names)
 }
@@ -993,12 +1422,20 @@ fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
-        TypeRefKind::Map { key, value } => format!(
-            "std::collections::HashMap<{}, {}>",
-            rust_type(key, names)?,
-            rust_type(value, names)?
-        ),
+        TypeRefKind::Map { key, value } => {
+            if !is_rust_hashable(key) {
+                return None;
+            }
+            format!(
+                "std::collections::HashMap<{}, {}>",
+                rust_type(key, names)?,
+                rust_type(value, names)?
+            )
+        }
         TypeRefKind::Set(element) => {
+            if !is_rust_hashable(element) {
+                return None;
+            }
             format!("std::collections::HashSet<{}>", rust_type(element, names)?)
         }
         TypeRefKind::Union(_) | TypeRefKind::Intersection(_) | TypeRefKind::Function { .. } => {
@@ -1052,7 +1489,29 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 BinaryOperator::Add => "+",
                 BinaryOperator::Subtract => "-",
                 BinaryOperator::Multiply => "*",
+                // JavaScript numbers are IEEE doubles: a zero divisor yields
+                // Infinity/NaN instead of raising. Python raises, so TypeScript
+                // and JavaScript sources go through a generated helper that
+                // reproduces the IEEE result. Python/Go sources keep native `/`
+                // (Python raises; Go integer division panics).
+                BinaryOperator::Divide
+                    if names
+                        .get("@source-language")
+                        .is_some_and(|language| matches!(
+                            language.as_str(),
+                            "typescript" | "javascript"
+                        )) =>
+                {
+                    return Some(format!(
+                        "_universal_div({}, {})",
+                        python_expression(left, names)?,
+                        python_expression(right, names)?
+                    ));
+                }
                 BinaryOperator::Divide => "/",
+                // Python's floor division is native and keeps its exact
+                // rounding toward negative infinity.
+                BinaryOperator::FloorDivide => "//",
                 BinaryOperator::Modulo => "%",
                 BinaryOperator::Remainder => {
                     return Some(format!(
@@ -1147,6 +1606,15 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 )
             }
         }
+        // Python `in` checks map keys for a dict and elements for a set, which
+        // is exactly JavaScript `Map.has`/`Set.has`.
+        ExpressionKind::Contains {
+            collection, value, ..
+        } => format!(
+            "({} in {})",
+            python_expression(value, names)?,
+            python_expression(collection, names)?
+        ),
         ExpressionKind::New { callee, arguments } => format!(
             "{}({})",
             python_expression(callee, names)?,
@@ -1242,7 +1710,13 @@ fn literal_is_zero(expression: &Expression) -> bool {
 /// strings, collections and `None`, whose truthiness differs between the two
 /// languages, so only syntactically boolean expressions are accepted until
 /// types are tracked.
-fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+/// Conditions that are already boolean in the source. `and`/`or` return an
+/// operand in the source languages, so they only equal Rust's `&&`/`||` when
+/// both operands are boolean here.
+fn rust_boolean_condition(
+    expression: &Expression,
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
     match &expression.kind {
         ExpressionKind::Literal {
             value: LiteralValue::Boolean(_),
@@ -1261,25 +1735,80 @@ fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> 
             operator: universal_core::UnaryOperator::Not,
             operand,
         } => Some(format!("!({})", rust_condition(operand, names)?)),
-        // With two provably boolean operands `and`/`or` equal Rust's `&&`/`||`.
         ExpressionKind::Binary {
             operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
             left,
             right,
         } => Some(format!(
             "({} {} {})",
-            rust_condition(left, names)?,
+            rust_boolean_condition(left, names)?,
             if matches!(operator, BinaryOperator::And) {
                 "&&"
             } else {
                 "||"
             },
-            rust_condition(right, names)?
+            rust_boolean_condition(right, names)?
         )),
         ExpressionKind::Identifier { declaration_id }
             if names.contains_key(&boolean_marker(declaration_id)) =>
         {
             names.get(declaration_id).cloned()
+        }
+        // Map/set membership renders as a Rust `bool` expression.
+        ExpressionKind::Contains { .. } => rust_expression(expression, names),
+        _ => None,
+    }
+}
+
+/// Rust `if`/`while`/`!` need a `bool`. Source truthiness is reproduced only
+/// where the languages agree: numbers are truthy exactly when non-zero and
+/// strings exactly when non-empty. Collections and optionals differ and stay
+/// refused.
+fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+    if let Some(condition) = rust_boolean_condition(expression, names) {
+        return Some(condition);
+    }
+    let marker = |id: &str, kind: &str| names.contains_key(&format!("{kind}:{id}"));
+    match &expression.kind {
+        ExpressionKind::Literal {
+            value: LiteralValue::Integer(value),
+        } => Some(format!("({value} != 0)")),
+        ExpressionKind::Literal {
+            value: LiteralValue::Float(value),
+        } => Some(format!("({value} != 0.0)")),
+        ExpressionKind::Literal {
+            value: LiteralValue::String(value),
+        } => Some(format!(
+            "(!{}.is_empty())",
+            serde_json::to_string(value).ok()?
+        )),
+        ExpressionKind::Identifier { declaration_id } if marker(declaration_id, "@int") => {
+            Some(format!("({} != 0)", names.get(declaration_id)?))
+        }
+        ExpressionKind::Identifier { declaration_id } if marker(declaration_id, "@float") => {
+            Some(format!("({} != 0.0)", names.get(declaration_id)?))
+        }
+        ExpressionKind::Identifier { declaration_id } if marker(declaration_id, "@str") => {
+            Some(format!("(!{}.is_empty())", names.get(declaration_id)?))
+        }
+        ExpressionKind::Call { callee, .. } => match &callee.kind {
+            ExpressionKind::Identifier { declaration_id } if marker(declaration_id, "@int") => {
+                Some(format!("({}() != 0)", names.get(declaration_id)?))
+            }
+            ExpressionKind::Identifier { declaration_id } if marker(declaration_id, "@float") => {
+                Some(format!("({}() != 0.0)", names.get(declaration_id)?))
+            }
+            ExpressionKind::Identifier { declaration_id } if marker(declaration_id, "@str") => {
+                Some(format!("(!{}().is_empty())", names.get(declaration_id)?))
+            }
+            _ => None,
+        },
+        ExpressionKind::Length { float, .. } => {
+            let rendered = rust_expression(expression, names)?;
+            Some(format!(
+                "({rendered} != {})",
+                if *float { "0.0" } else { "0" }
+            ))
         }
         _ => None,
     }
@@ -1449,6 +1978,9 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 // Python's `%` floors (the result follows the divisor's sign),
                 // while Rust's `%` truncates; JavaScript/Go `%` truncate. The
                 // numeric adapter reproduces each exact behavior.
+                // Python `//` rounds toward negative infinity for both integer
+                // and float operands and raises on a zero divisor.
+                BinaryOperator::FloorDivide => format!("numeric::div_floor({left}, {right})"),
                 BinaryOperator::Modulo => format!("numeric::rem({left}, {right})"),
                 BinaryOperator::Remainder => format!("numeric::rem_trunc({left}, {right})"),
                 // Python integers are unbounded; fixed-width Rust integers would wrap
@@ -1474,7 +2006,9 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                         BinaryOperator::Modulo | BinaryOperator::Remainder => {
                             unreachable!("handled above")
                         }
-                        BinaryOperator::Divide => unreachable!("handled above"),
+                        BinaryOperator::Divide | BinaryOperator::FloorDivide => {
+                            unreachable!("handled above")
+                        }
                     }
                 ),
             }
@@ -1505,8 +2039,19 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
         // `String` indexing has no faithful Rust equivalent and element types are not
         // tracked, so only non-string targets are accepted and the element is cloned.
         ExpressionKind::Index { target, index } => {
-            if is_string_expression(target, names) || is_negative_index(index) {
+            if is_negative_index(index) {
                 return None;
+            }
+            // Python indexes a string by code point; Rust's `chars().nth` is
+            // the same unit (JavaScript's UTF-16 indexing is a documented
+            // restriction of this row). An out-of-range index panics, as
+            // Python raises IndexError.
+            if is_string_expression(target, names) {
+                return Some(format!(
+                    "{}.chars().nth(usize::try_from(({}) as i64).expect(\"negative index\")).expect(\"string index out of bounds\").to_string()",
+                    rust_expression(target, names)?,
+                    rust_expression(index, names)?
+                ));
             }
             if let ExpressionKind::Identifier { declaration_id } = &target.kind {
                 if names.contains_key(&format!("@set:{declaration_id}")) {
@@ -1573,8 +2118,31 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
         // Object/map/set literals are insertion-ordered in the source; Rust's
         // HashMap, BTreeMap and HashSet all reorder, so there is no faithful std
         // representation and these are refused rather than reordered silently.
+        // An empty collection has no order to lose, so it is safe to construct;
+        // entries would make iteration order observable and stay refused.
+        ExpressionKind::Map { entries } if entries.is_empty() => {
+            "std::collections::HashMap::new()".to_string()
+        }
+        ExpressionKind::Set { elements } if elements.is_empty() => {
+            "std::collections::HashSet::new()".to_string()
+        }
         ExpressionKind::Object { .. } | ExpressionKind::Map { .. } | ExpressionKind::Set { .. } => {
             return None
+        }
+        ExpressionKind::Contains {
+            collection,
+            value,
+            set,
+        } => {
+            let collection = rust_expression(collection, names)?;
+            let value = rust_expression(value, names)?;
+            // A map is queried by key and a set by value; both borrow the
+            // collection, so it stays usable afterwards.
+            if *set {
+                format!("({collection}).contains(&({value}))")
+            } else {
+                format!("({collection}).contains_key(&({value}))")
+            }
         }
     })
 }
@@ -2563,17 +3131,18 @@ fn rust_trait(
     interface: &universal_core::InterfaceDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PluginError> {
-    if !interface.type_parameters.is_empty() {
-        return Err(PluginError::Unsupported(format!(
-            "generic interface `{}` has no Rust trait rendering: the instantiation of its type parameters is not modeled",
-            declaration.name
-        )));
-    }
     for id in &interface.extends {
         if !names.contains_key(&format!("{id}#methods")) {
             return Err(PluginError::Unsupported(format!(
                 "interface `{}` extends a declaration that is not an interface",
                 declaration.name
+            )));
+        }
+        if names.contains_key(&format!("{id}#typeparams")) {
+            return Err(PluginError::Unsupported(format!(
+                "generic interface `{}` extends generic interface `{}`; the IR records the base without its type arguments, so no compiling Rust supertrait can be named",
+                declaration.name,
+                names.get(id).map(String::as_str).unwrap_or(id)
             )));
         }
     }
@@ -2586,11 +3155,27 @@ fn rust_trait(
             ))
         })?);
     }
-    let header = if supertraits.is_empty() {
-        format!("pub trait {} {{", declaration.name)
+    // The interface's own parameters are real Rust trait generics; their
+    // instantiation for implementors is inferred from the implemented methods
+    // (see `rust_class`).
+    let generics = if interface.type_parameters.is_empty() {
+        String::new()
     } else {
         format!(
-            "pub trait {}: {} {{",
+            "<{}>",
+            interface
+                .type_parameters
+                .iter()
+                .map(|parameter| rust_bounded(parameter, names, &[]))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ")
+        )
+    };
+    let header = if supertraits.is_empty() {
+        format!("pub trait {}{generics} {{", declaration.name)
+    } else {
+        format!(
+            "pub trait {}{generics}: {} {{",
             declaration.name,
             supertraits.join(" + ")
         )
@@ -2839,10 +3424,199 @@ fn rust_method(
     Ok(lines)
 }
 
+/// Structural type equality that ignores source spans.
+fn same_type_shape(left: &TypeRef, right: &TypeRef) -> bool {
+    match (&left.kind, &right.kind) {
+        (TypeRefKind::Primitive(a), TypeRefKind::Primitive(b)) => a == b,
+        (TypeRefKind::Named(a), TypeRefKind::Named(b)) => a == b,
+        (TypeRefKind::Array(a), TypeRefKind::Array(b)) => same_type_shape(a, b),
+        (TypeRefKind::Optional(a), TypeRefKind::Optional(b)) => same_type_shape(a, b),
+        (TypeRefKind::Tuple(a), TypeRefKind::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_type_shape(x, y))
+        }
+        (
+            TypeRefKind::Function {
+                parameters: ap,
+                result: ar,
+            },
+            TypeRefKind::Function {
+                parameters: bp,
+                result: br,
+            },
+        ) => {
+            ap.len() == bp.len()
+                && ap.iter().zip(bp).all(|(x, y)| same_type_shape(x, y))
+                && same_type_shape(ar, br)
+        }
+        (TypeRefKind::Union(a), TypeRefKind::Union(b))
+        | (TypeRefKind::Intersection(a), TypeRefKind::Intersection(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_type_shape(x, y))
+        }
+        (
+            TypeRefKind::Generic {
+                base: ab,
+                arguments: aa,
+            },
+            TypeRefKind::Generic {
+                base: bb,
+                arguments: ba,
+            },
+        ) => {
+            same_type_shape(ab, bb)
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba).all(|(x, y)| same_type_shape(x, y))
+        }
+        (TypeRefKind::Map { key: ak, value: av }, TypeRefKind::Map { key: bk, value: bv }) => {
+            same_type_shape(ak, bk) && same_type_shape(av, bv)
+        }
+        (TypeRefKind::Set(a), TypeRefKind::Set(b)) => same_type_shape(a, b),
+        _ => false,
+    }
+}
+
+/// Solves interface type parameters against a concrete implementation.
+///
+/// `pattern` comes from the interface method (a type parameter is a `Named`
+/// reference to the parameter's declaration ID); `concrete` comes from the
+/// implementing class method. A consistent solution is required: the same
+/// parameter bound to two different shapes refuses.
+fn bind_type_parameter(
+    pattern: &TypeRef,
+    concrete: &TypeRef,
+    parameters: &std::collections::BTreeSet<String>,
+    bindings: &mut BTreeMap<String, TypeRef>,
+) -> bool {
+    if let TypeRefKind::Named(id) = &pattern.kind {
+        if parameters.contains(id) {
+            return match bindings.get(id) {
+                Some(existing) => same_type_shape(existing, concrete),
+                None => {
+                    bindings.insert(id.clone(), concrete.clone());
+                    true
+                }
+            };
+        }
+    }
+    match (&pattern.kind, &concrete.kind) {
+        (TypeRefKind::Array(a), TypeRefKind::Array(b))
+        | (TypeRefKind::Optional(a), TypeRefKind::Optional(b)) => {
+            bind_type_parameter(a, b, parameters, bindings)
+        }
+        (TypeRefKind::Tuple(a), TypeRefKind::Tuple(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| bind_type_parameter(x, y, parameters, bindings))
+        }
+        (TypeRefKind::Union(a), TypeRefKind::Union(b))
+        | (TypeRefKind::Intersection(a), TypeRefKind::Intersection(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| bind_type_parameter(x, y, parameters, bindings))
+        }
+        (
+            TypeRefKind::Generic {
+                base: ab,
+                arguments: aa,
+            },
+            TypeRefKind::Generic {
+                base: bb,
+                arguments: ba,
+            },
+        ) => {
+            bind_type_parameter(ab, bb, parameters, bindings)
+                && aa.len() == ba.len()
+                && aa
+                    .iter()
+                    .zip(ba)
+                    .all(|(x, y)| bind_type_parameter(x, y, parameters, bindings))
+        }
+        (TypeRefKind::Map { key: ak, value: av }, TypeRefKind::Map { key: bk, value: bv }) => {
+            bind_type_parameter(ak, bk, parameters, bindings)
+                && bind_type_parameter(av, bv, parameters, bindings)
+        }
+        (TypeRefKind::Set(a), TypeRefKind::Set(b)) => {
+            bind_type_parameter(a, b, parameters, bindings)
+        }
+        _ => same_type_shape(pattern, concrete),
+    }
+}
+
+/// Infers the type arguments of one implemented generic interface from the
+/// class methods, in the interface's declaration order.
+fn infer_trait_arguments(
+    interface: &universal_core::InterfaceDeclaration,
+    class: &universal_core::ClassDeclaration,
+    trait_name: &str,
+    class_name: &str,
+    names: &BTreeMap<String, String>,
+) -> Result<String, PluginError> {
+    if interface.type_parameters.is_empty() {
+        return Ok(String::new());
+    }
+    let parameters = interface
+        .type_parameters
+        .iter()
+        .map(|parameter| parameter.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut bindings = BTreeMap::new();
+    for member in &interface.members {
+        let ClassMemberKind::Method(signature) = &member.kind else {
+            continue;
+        };
+        let Some(implementation) = class.members.iter().find_map(|candidate| {
+            if candidate.name != member.name {
+                return None;
+            }
+            match &candidate.kind {
+                ClassMemberKind::Method(function) => Some(function),
+                _ => None,
+            }
+        }) else {
+            continue;
+        };
+        let signature_parameters = signature
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.name != "this");
+        let implementation_parameters = implementation
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.name != "this");
+        for (pattern, concrete) in signature_parameters.zip(implementation_parameters) {
+            bind_type_parameter(&pattern.ty, &concrete.ty, &parameters, &mut bindings);
+        }
+        bind_type_parameter(
+            &signature.return_type,
+            &implementation.return_type,
+            &parameters,
+            &mut bindings,
+        );
+    }
+    let arguments = interface
+        .type_parameters
+        .iter()
+        .map(|parameter| {
+            bindings
+                .get(&parameter.id)
+                .and_then(|ty| rust_type(ty, names))
+                .ok_or_else(|| {
+                    PluginError::Unsupported(format!(
+                        "cannot infer type argument `{}` of generic interface `{trait_name}` implemented by `{class_name}`: the implementing methods never determine it",
+                        parameter.name
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!("<{}>", arguments.join(", ")))
+}
+
 fn rust_class(
     declaration: &Declaration,
     class: &universal_core::ClassDeclaration,
     names: &BTreeMap<String, String>,
+    interfaces: &BTreeMap<String, &universal_core::InterfaceDeclaration>,
 ) -> Result<Vec<String>, PluginError> {
     if !class.extends.is_empty() {
         return Err(PluginError::Unsupported(format!(
@@ -3024,7 +3798,16 @@ fn rust_class(
                     declaration.name
                 ))
             })?;
-        trait_impls.push((trait_name.clone(), methods));
+        // A generic trait must be named with its instantiation. The IR drops the
+        // explicit arguments at `implements`, so they are solved from the
+        // implementing method signatures.
+        let instantiation = match interfaces.get(id) {
+            Some(interface) => {
+                infer_trait_arguments(interface, class, trait_name, &declaration.name, names)?
+            }
+            None => String::new(),
+        };
+        trait_impls.push((format!("{trait_name}{instantiation}"), methods));
     }
     let in_trait = |name: &str| {
         trait_impls
@@ -3238,6 +4021,12 @@ fn collect_expression_references(
             for element in elements {
                 collect_expression_references(element, references);
             }
+        }
+        ExpressionKind::Contains {
+            collection, value, ..
+        } => {
+            collect_expression_references(collection, references);
+            collect_expression_references(value, references);
         }
         ExpressionKind::New { callee, arguments } => {
             collect_expression_references(callee, references);
@@ -3590,7 +4379,13 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
     let mut renamed = ir.clone();
     universal_core::rename_identifiers(&mut renamed, &python_safe_name);
     let ir = &renamed;
-    let names = declaration_names(ir);
+    let mut names = declaration_names(ir);
+    // Source-language semantics that the IR operator alone cannot express,
+    // such as JavaScript's IEEE division by zero.
+    names.insert(
+        "@source-language".to_string(),
+        ir.metadata.source_language.clone(),
+    );
     let symbols = module_symbols(ir);
     let mut paths = BTreeMap::new();
     for module in &ir.modules {
@@ -3711,6 +4506,21 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
                 "\n\ndef _universal_rem(a, b):\n    \"\"\"Truncating remainder (JavaScript/Go `%`), operands evaluated once.\"\"\"\n    if b == 0:\n        if isinstance(a, int) and isinstance(b, int):\n            raise ZeroDivisionError(\"integer modulo by zero\")\n        return float(\"nan\")\n    r = a % b\n    if r != 0 and (r < 0) != (a < 0):\n        r -= b\n    return r\n",
             );
         }
+        if contents.contains("_universal_div(") {
+            if module
+                .declarations
+                .iter()
+                .any(|declaration| declaration.name == "_universal_div")
+            {
+                return Err(PluginError::Unsupported(format!(
+                    "module `{}` declares `_universal_div`, which the IEEE division helper needs",
+                    module.name
+                )));
+            }
+            contents.push_str(
+                "\n\ndef _universal_div(a, b):\n    \"\"\"JavaScript division: IEEE-754 results, so a zero divisor is infinity, not an error.\"\"\"\n    import math\n\n    if b == 0:\n        if a != a or a == 0:\n            return float(\"nan\")\n        sign = math.copysign(1.0, float(a)) * math.copysign(1.0, float(b))\n        return math.copysign(float(\"inf\"), sign)\n    return a / b\n",
+            );
+        }
         files.push(GeneratedFile {
             relative_path: format!("backend/{path}"),
             contents,
@@ -3785,6 +4595,7 @@ fn rust_module_identifier(source_id: &str) -> Result<String, PluginError> {
 fn emit_rust_declaration(
     declaration: &Declaration,
     names: &BTreeMap<String, String>,
+    interfaces: &BTreeMap<String, &universal_core::InterfaceDeclaration>,
     lines: &mut Vec<String>,
 ) -> Result<(), PluginError> {
     match &declaration.kind {
@@ -3835,7 +4646,7 @@ fn emit_rust_declaration(
             lines.push(rust_function(declaration, function, names)?);
         }
         DeclarationKind::Class(class) => {
-            lines.extend(rust_class(declaration, class, names)?);
+            lines.extend(rust_class(declaration, class, names, interfaces)?);
         }
         DeclarationKind::Interface(interface) => {
             lines.extend(rust_trait(declaration, interface, names)?);
@@ -3885,6 +4696,18 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
         "@source-language".to_string(),
         ir.metadata.source_language.clone(),
     );
+    // Interface declarations by ID, for generic-trait instantiation inference.
+    let interfaces = ir
+        .modules
+        .iter()
+        .flat_map(|module| module.declarations.iter())
+        .filter_map(|declaration| match &declaration.kind {
+            DeclarationKind::Interface(interface) => {
+                Some((declaration.id.clone(), interface.as_ref()))
+            }
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
     let symbols = module_symbols(ir);
     let mut module_names = BTreeMap::new();
     for module in &ir.modules {
@@ -3959,7 +4782,7 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
                     declaration.name, module.name
                 )));
             }
-            emit_rust_declaration(declaration, &names, &mut lines)?;
+            emit_rust_declaration(declaration, &names, &interfaces, &mut lines)?;
             lines.push(String::new());
         }
         let mut contents = lines.join("\n");
@@ -3999,6 +4822,7 @@ pub(super) trait Number: Copy {
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
+    fn div_floor(self, other: Self) -> Self;
     fn rem(self, other: Self) -> Self;
     fn rem_trunc(self, other: Self) -> Self;
 }
@@ -4012,6 +4836,12 @@ impl Number for i64 {
     }
     fn mul(self, other: Self) -> Self {
         self.checked_mul(other).expect(\"integer overflow in multiplication\")
+    }
+    fn div_floor(self, other: Self) -> Self {
+        assert!(other != 0, \"integer division by zero\");
+        let q = self.checked_div(other).expect(\"integer overflow in division\");
+        let r = self.wrapping_rem(other);
+        if r != 0 && (r < 0) != (other < 0) { q - 1 } else { q }
     }
     fn rem(self, other: Self) -> Self {
         assert!(other != 0, \"integer modulo by zero\");
@@ -4034,6 +4864,10 @@ impl Number for f64 {
     fn mul(self, other: Self) -> Self {
         self * other
     }
+    fn div_floor(self, other: Self) -> Self {
+        assert!(other != 0.0, \"float division by zero\");
+        (self / other).floor()
+    }
     fn rem(self, other: Self) -> Self {
         let r = self % other;
         if r != 0.0 && (r < 0.0) != (other < 0.0) { r + other } else { r }
@@ -4053,6 +4887,10 @@ pub(super) fn sub<T: Number>(left: T, right: T) -> T {
 
 pub(super) fn mul<T: Number>(left: T, right: T) -> T {
     left.mul(right)
+}
+
+pub(super) fn div_floor<T: Number>(left: T, right: T) -> T {
+    left.div_floor(right)
 }
 
 pub(super) fn rem<T: Number>(left: T, right: T) -> T {
@@ -6979,10 +7817,6 @@ export function classify(value: number): string {
                 "export function first(values: number[]): number { return values[-1]; }\n",
             ),
             (
-                "string index",
-                "export function first(s: string): string { return s[0]; }\n",
-            ),
-            (
                 "logical operand",
                 "export function pick(a: number, b: number): number { return a && b; }\n",
             ),
@@ -6995,8 +7829,10 @@ export function classify(value: number): string {
                 "export function probe(values: number[]): number[] { let copy: number[] = values; return copy; }\n",
             ),
             (
-                "non-boolean condition",
-                "export function check(value: number): number { if (value) { return 1; } return 0; }\n",
+                // Optional truthiness differs: JavaScript tests null-ness only
+                // for objects, but `0` and `""` are falsy too.
+                "optional condition",
+                "export function check(value: number | null): number { if (value) { return 1; } return 0; }\n",
             ),
         ];
         for (index, (label, text)) in cases.iter().enumerate() {
@@ -7025,6 +7861,19 @@ export function classify(value: number): string {
         let generated = fs::read_to_string(boolean_output.join("backend/models.rs")).unwrap();
         assert!(generated.contains("if flag {"), "{generated}");
 
+        // Number truthiness agrees between the languages and is now lowered.
+        fs::write(
+            source.join("models.ts"),
+            "export function check(value: number): number { if (value) { return 1; } return 0; }\n",
+        )
+        .unwrap();
+        let numeric_output = root.join("numeric-condition");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &rust_spec, &numeric_output)
+            .unwrap();
+        let generated = fs::read_to_string(numeric_output.join("backend/models.rs")).unwrap();
+        assert!(generated.contains("if (value != 0.0) {"), "{generated}");
+
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -7052,13 +7901,14 @@ export function classify(value: number): string {
                 "big integer",
                 "def big() -> int:\n    return 9223372036854775808\n",
             ),
+            // Optional and collection truthiness differ from Rust's needs.
             (
-                "numeric if",
-                "def check(value: int) -> int:\n    if value:\n        return 1\n    return 0\n",
+                "optional if",
+                "def check(value: int | None) -> int:\n    if value:\n        return 1\n    return 0\n",
             ),
             (
-                "numeric while",
-                "def count(value: int) -> int:\n    while value:\n        value = value - 1\n    return 0\n",
+                "collection while",
+                "def count(values: list[int]) -> int:\n    while values:\n        values = []\n    return 0\n",
             ),
         ];
         for (index, (label, text)) in cases.iter().enumerate() {
@@ -7511,116 +8361,197 @@ export function classify(value: number): string {
             format!("{SOURCE}export function unique_marker_9f3(): number {{ return 903; }}\n"),
         )
         .unwrap();
-        let first = UniversalApplication
-            .convert_typescript_module_for_spec(&source, &spec(), &root.join("first"))
-            .unwrap();
-        let second = UniversalApplication
-            .convert_typescript_module_for_spec(&source, &spec(), &root.join("second"))
-            .unwrap();
+        // A private on-disk root keeps the first conversion a real miss even
+        // when a previous test run left entries in the shared cache.
+        with_module_output_disk_root(root.join("disk-cache"), || {
+            let first = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &spec(), &root.join("first"))
+                .unwrap();
+            let second = UniversalApplication
+                .convert_typescript_module_for_spec(&source, &spec(), &root.join("second"))
+                .unwrap();
 
-        assert!(
-            first.data.output_cache_status.contains("miss"),
-            "{}",
-            first.data.output_cache_status
-        );
-        assert!(
-            second.data.output_cache_status.contains("hit"),
-            "{}",
-            second.data.output_cache_status
-        );
-        assert_eq!(second.data.ir_cache_status, "hit");
-        assert_eq!(
-            first.data.output_fingerprint,
-            second.data.output_fingerprint
-        );
-        assert_eq!(
-            read_output_tree(&root.join("first")),
-            read_output_tree(&root.join("second")),
-            "a cache hit must publish exactly the clean-build bytes"
-        );
+            assert!(
+                first.data.output_cache_status.contains("miss"),
+                "{}",
+                first.data.output_cache_status
+            );
+            assert!(
+                second.data.output_cache_status.contains("hit"),
+                "{}",
+                second.data.output_cache_status
+            );
+            assert_eq!(second.data.ir_cache_status, "hit");
+            assert_eq!(
+                first.data.output_fingerprint,
+                second.data.output_fingerprint
+            );
+            assert_eq!(
+                read_output_tree(&root.join("first")),
+                read_output_tree(&root.join("second")),
+                "a cache hit must publish exactly the clean-build bytes"
+            );
+        });
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn corrupted_output_cache_entries_are_never_reused() {
-        let cache = Mutex::new(VecDeque::new());
-        let counters = crate::CacheCounters::new();
-        let files = vec![GeneratedFile {
-            relative_path: "backend/models.py".to_string(),
-            contents: "value = 1\n".to_string(),
-        }];
-        module_output_cache_store(
-            &cache,
-            &counters,
-            "key".to_string(),
-            "ir".to_string(),
-            files.clone(),
-        );
-        assert_eq!(
-            module_output_cache_lookup(&cache, &counters, "key", "ir"),
-            Some(files.clone())
-        );
-        assert_eq!(crate::CacheCounters::value(&counters.hits), 1);
+        let root = temp_dir();
+        with_module_output_disk_root(root.clone(), || {
+            let cache = Mutex::new(VecDeque::new());
+            let counters = crate::CacheCounters::new();
+            let files = vec![GeneratedFile {
+                relative_path: "backend/models.py".to_string(),
+                contents: "value = 1\n".to_string(),
+            }];
+            module_output_cache_store(
+                &cache,
+                &counters,
+                "key".to_string(),
+                "ir".to_string(),
+                files.clone(),
+            );
+            // The disk level serves a fresh process even when memory is empty.
+            let cold_cache = Mutex::new(VecDeque::new());
+            assert_eq!(
+                module_output_cache_lookup(&cold_cache, &counters, "key", "ir"),
+                Some(files.clone())
+            );
+            assert_eq!(
+                module_output_cache_lookup(&cache, &counters, "key", "ir"),
+                Some(files.clone())
+            );
+            assert!(crate::CacheCounters::value(&counters.hits) >= 2);
 
-        cache.lock().unwrap()[0].files[0].contents = "value = 2\n".to_string();
-        assert_eq!(
-            module_output_cache_lookup(&cache, &counters, "key", "ir"),
-            None
-        );
-        assert_eq!(crate::CacheCounters::value(&counters.corrupted), 1);
+            cache.lock().unwrap()[0].files[0].contents = "value = 2\n".to_string();
+            // The tampered memory entry is discarded; the verified disk copy is
+            // returned instead of the corrupted contents.
+            assert_eq!(
+                module_output_cache_lookup(&cache, &counters, "key", "ir"),
+                Some(files.clone())
+            );
+            assert!(crate::CacheCounters::value(&counters.corrupted) >= 1);
 
-        // A mismatched IR digest is refused even with an intact file payload.
-        module_output_cache_store(
-            &cache,
-            &counters,
-            "key2".to_string(),
-            "ir-a".to_string(),
-            files.clone(),
-        );
-        assert_eq!(
-            module_output_cache_lookup(&cache, &counters, "key2", "ir-a"),
-            Some(files.clone())
-        );
-        assert_eq!(
-            module_output_cache_lookup(&cache, &counters, "key2", "ir-b"),
-            None
-        );
+            // Corrupting the disk entry as well makes the lookup fail.
+            let entry = module_output_disk_entry_path("key");
+            let mut stored: serde_json::Value =
+                serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+            stored["files"][0]["contents"] = serde_json::json!("value = 3\n");
+            fs::write(&entry, serde_json::to_vec(&stored).unwrap()).unwrap();
+            cache.lock().unwrap().clear();
+            assert_eq!(
+                module_output_cache_lookup(&cache, &counters, "key", "ir"),
+                None
+            );
+            assert!(!entry.exists(), "a corrupt entry must be deleted");
+
+            // A mismatched IR digest is refused even with an intact file payload.
+            module_output_cache_store(
+                &cache,
+                &counters,
+                "key2".to_string(),
+                "ir-a".to_string(),
+                files.clone(),
+            );
+            assert_eq!(
+                module_output_cache_lookup(&cache, &counters, "key2", "ir-a"),
+                Some(files.clone())
+            );
+            assert_eq!(
+                module_output_cache_lookup(&cache, &counters, "key2", "ir-b"),
+                None
+            );
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn module_output_disk_schema_migrates_stale_entries_and_bypasses_future_ones() {
+        let root = temp_dir();
+        with_module_output_disk_root(root.clone(), || {
+            // Missing marker: initialized, existing entries are kept (each one
+            // validates itself before reuse).
+            fs::create_dir_all(module_output_disk_entries_root()).unwrap();
+            fs::write(module_output_disk_entries_root().join("entry.json"), "{}").unwrap();
+            assert!(migrate_module_output_disk_schema());
+            assert_eq!(module_output_disk_schema_status(), "current");
+            assert!(module_output_disk_entries_root()
+                .join("entry.json")
+                .exists());
+
+            // Stale marker: entries are discarded and the marker is rewritten.
+            fs::write(
+                module_output_disk_schema_path(),
+                serde_json::json!({ "schema_version": 0 }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(module_output_disk_schema_status(), "stale");
+            assert!(migrate_module_output_disk_schema());
+            assert_eq!(module_output_disk_schema_status(), "current");
+            assert!(!module_output_disk_entries_root()
+                .join("entry.json")
+                .exists());
+
+            // Future marker: the cache bypasses itself instead of guessing.
+            fs::write(
+                module_output_disk_schema_path(),
+                serde_json::json!({ "schema_version": 999 }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(module_output_disk_schema_status(), "future");
+            assert!(!migrate_module_output_disk_schema());
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn output_cache_is_bounded_and_evicts_oldest_entries() {
-        let cache = Mutex::new(VecDeque::new());
-        let counters = crate::CacheCounters::new();
-        for index in 0..(MAX_MODULE_OUTPUT_CACHE_ENTRIES + 2) {
-            module_output_cache_store(
+        let root = temp_dir();
+        with_module_output_disk_root(root.clone(), || {
+            let cache = Mutex::new(VecDeque::new());
+            let counters = crate::CacheCounters::new();
+            for index in 0..(MAX_MODULE_OUTPUT_CACHE_ENTRIES + 2) {
+                module_output_cache_store(
+                    &cache,
+                    &counters,
+                    format!("key-{index}"),
+                    "ir".to_string(),
+                    vec![GeneratedFile {
+                        relative_path: "backend/m.py".to_string(),
+                        contents: format!("value = {index}\n"),
+                    }],
+                );
+            }
+            assert_eq!(
+                cache.lock().unwrap().len(),
+                MAX_MODULE_OUTPUT_CACHE_ENTRIES,
+                "the entry cap must be enforced"
+            );
+            assert!(crate::CacheCounters::value(&counters.evicted) >= 2);
+            assert!(
+                cache
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry.key != "key-0"),
+                "the oldest entry must have been evicted from memory"
+            );
+            // The evicted entry is still served by the persistent level.
+            assert!(module_output_cache_lookup(&cache, &counters, "key-0", "ir").is_some());
+            assert!(module_output_cache_lookup(
                 &cache,
                 &counters,
-                format!("key-{index}"),
-                "ir".to_string(),
-                vec![GeneratedFile {
-                    relative_path: "backend/m.py".to_string(),
-                    contents: format!("value = {index}\n"),
-                }],
+                &format!("key-{}", MAX_MODULE_OUTPUT_CACHE_ENTRIES + 1),
+                "ir"
+            )
+            .is_some());
+            assert!(
+                scan_module_output_disk_entries(&module_output_disk_entries_root()).len()
+                    <= MAX_MODULE_OUTPUT_DISK_ENTRIES
             );
-        }
-        assert_eq!(
-            cache.lock().unwrap().len(),
-            MAX_MODULE_OUTPUT_CACHE_ENTRIES,
-            "the entry cap must be enforced"
-        );
-        assert!(crate::CacheCounters::value(&counters.evicted) >= 2);
-        assert_eq!(
-            module_output_cache_lookup(&cache, &counters, "key-0", "ir"),
-            None,
-            "the oldest entry must have been evicted"
-        );
-        assert!(module_output_cache_lookup(
-            &cache,
-            &counters,
-            &format!("key-{}", MAX_MODULE_OUTPUT_CACHE_ENTRIES + 1),
-            "ir"
-        )
-        .is_some());
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     struct FixtureFrontend {
@@ -7813,6 +8744,70 @@ export function classify(value: number): string {
             .unwrap();
         let generated = fs::read_to_string(typescript_output.join("backend/models.rs")).unwrap();
         assert!(!generated.contains("numeric::div_float"), "{generated}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rust_generic_interface_renders_a_generic_trait_with_an_inferred_impl() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("m.ts"),
+            "export interface Sized<T> {\n  identity(value: T): T;\n}\n\nexport class SizedText implements Sized {\n  identity(value: string): string {\n    return value;\n  }\n}\n\nexport function sized_text(s: string): string {\n  const sized: SizedText = new SizedText();\n  return sized.identity(s);\n}\n",
+        )
+        .unwrap();
+        let rust_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "generic-interface".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let output = root.join("generated");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &rust_spec, &output)
+            .unwrap();
+        let generated = fs::read_to_string(output.join("backend/m.rs")).unwrap();
+        assert!(generated.contains("pub trait Sized<T>"), "{generated}");
+        assert!(
+            generated.contains("impl Sized<String> for SizedText"),
+            "{generated}"
+        );
+
+        // Behavior evidence: the generated trait, impl and callers compile and
+        // the converted function returns what the TypeScript source returns.
+        fs::write(
+            root.join("check.rs"),
+            "#[path = \"generated/backend/m.rs\"]\nmod m;\nfn main() {\n    assert_eq!(m::sized_text(\"hello\".to_string()), \"hello\");\n    assert_eq!(m::sized_text(String::new()), \"\");\n}\n",
+        )
+        .unwrap();
+        let executable = root.join("check.exe");
+        let compile = std::process::Command::new("rustc")
+            .args(["--edition=2021", "-A", "warnings", "-o"])
+            .arg(&executable)
+            .arg(root.join("check.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(&executable).output().unwrap();
+        assert!(
+            run.status.success(),
+            "generated Rust failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
