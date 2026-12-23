@@ -373,13 +373,14 @@ fn prepare_private_cache_directory(root: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        // `is_symlink` does not report every reparse point (a junction is a
-        // directory reparse point), so also require the path to resolve to
-        // itself.
-        let Ok(canonical) = root.canonicalize() else {
-            return false;
-        };
-        if !same_windows_path(&canonical, root) {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // A junction is a directory reparse point and is not reported as a
+        // symlink, so check the attribute directly. Only the final component
+        // matters: the cache root itself must not be redirected. A canonical
+        // path comparison would also reject legitimate short names or a
+        // junctioned parent (e.g. on CI machines).
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return false;
         }
     }
@@ -406,18 +407,6 @@ fn prepare_private_cache_directory(root: &Path) -> bool {
         }
         Err(_) => false,
     }
-}
-
-#[cfg(windows)]
-fn same_windows_path(left: &Path, right: &Path) -> bool {
-    fn normalize(path: &Path) -> String {
-        let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
-        match text.strip_prefix(r"\\?\") {
-            Some(rest) => rest.to_string(),
-            None => text,
-        }
-    }
-    normalize(left) == normalize(right)
 }
 
 /// Writes cache metadata atomically without following a link at the
