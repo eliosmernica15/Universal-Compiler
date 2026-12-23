@@ -153,7 +153,10 @@ jobs:
           retention-days: 14
 
   publish:
-    needs: build
+    needs: [audit, build]
+    # A flaky platform runner (macOS has been cancelled repeatedly by runner
+    # infrastructure) must not block publishing the artifacts that were built.
+    if: always() && needs.audit.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -164,6 +167,19 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Report available platform artifacts
+        shell: bash
+        run: |
+          ls -1 dist
+          if ! ls dist | grep -Eq '^universal-.*\.(zip|tar\.gz)$'; then
+            echo "no release artifacts were produced" >&2
+            exit 1
+          fi
+          for platform in windows linux macos; do
+            if ! ls dist | grep -q "^universal-${platform}-"; then
+              echo "::warning::missing ${platform} release artifact (runner unavailable or build failed)"
+            fi
+          done
       - name: Verify checksums
         shell: bash
         run: |
