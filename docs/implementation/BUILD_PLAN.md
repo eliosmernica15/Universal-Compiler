@@ -931,7 +931,21 @@ commits.
   macOS green in the final release run after repeated runner-capacity cancellations.
 - Final local gate on the merged tree (Windows, Rust 1.99.1): fmt, check, Clippy
   `-D warnings`, `cargo deny`, `cargo audit` clean; workspace suite green.
-- Remaining follow-ups, none blocking the release: workspace version string (`0.1.0`)
-  vs release tag alignment; WASI plugin sandbox (deferred by decision); plugin signing;
-  independent external security review; further language frontends and framework mappings;
-  per-file incremental compilation; MCP plugin dispatch for conversion jobs.
+- Remaining follow-ups, none blocking the release: macOS release artifact for `v0.2.0`
+  (runner capacity), WASI plugin sandbox (deferred by decision), independent external
+  security review, further language frontends and framework mappings.
+
+## Checkpoint: final wave - Java frontend, plugin signing, per-file reuse, MCP dispatch, 0.2.0 (2026-12-23)
+
+Merged to `main` as PR #5 (merge commit `42e35c64`), released as `v0.2.0`:
+- Java source frontend with JDK oracle evidence (Java -> Python/Rust/Go) and a precise
+  supported subset/refusal list; wired into the CLI source-language selection and the
+  cached IR extractor.
+- Ed25519 plugin bundle signatures with a trust policy, verified at install and load.
+- Per-file incremental output reuse with dependency-aware invalidation.
+- MCP conversion jobs accept `source_language` and the four plugin selectors.
+- Workspace version aligned to 0.2.0.
+Release `v0.2.0` published Windows and Linux artifacts (SBOMs, checksums, attestations).
+The macOS build job was repeatedly cancelled by GitHub macOS runner capacity (no runner
+assigned, 15-minute cancellations); it has passed on other runs (including `v0.1.2`).
+This is runner infrastructure, not a code failure.
