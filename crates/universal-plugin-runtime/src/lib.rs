@@ -38,7 +38,12 @@ pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const PLUGIN_API_VERSION: u32 = 1;
 pub const MAX_PLUGIN_MESSAGE_BYTES: usize = 1024 * 1024;
-pub const MAX_PLUGIN_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound for an installed plugin bundle. Native entry points are
+/// executables and debug builds embed DWARF (the WASI runtime is linked into
+/// the same debug binary on Unix), so this must accommodate large debug
+/// binaries; WASI `.wasm` bundles are far smaller. It still bounds disk and
+/// scan cost.
+pub const MAX_PLUGIN_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_PLUGIN_BUNDLE_FILES: usize = 4096;
 pub const MAX_PLUGIN_MANIFEST_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_PLUGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
