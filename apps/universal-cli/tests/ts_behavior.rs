@@ -88,11 +88,16 @@ fn render(case: &Case, string: impl Fn(&str) -> String, number: impl Fn(f64) -> 
 }
 
 fn root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let r = std::env::temp_dir().join(format!(".universal-tsb-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::env::temp_dir().join(format!(
+        ".universal-tsb-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&r).unwrap();
     r
 }

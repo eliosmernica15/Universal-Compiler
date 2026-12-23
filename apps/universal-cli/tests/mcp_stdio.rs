@@ -2,12 +2,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 fn temporary_root() -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-mcp-stdio-test-{}-{nonce}",
+        ".universal-mcp-stdio-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();

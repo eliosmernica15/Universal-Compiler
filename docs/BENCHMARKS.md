@@ -145,8 +145,8 @@ The compiler caches are bounded and inspectable:
 - `universal cache stats [--json]` reports the persistent plan cache (entries, bytes, limits,
   schema status, root) and this process's in-memory cache counters.
 - `universal cache inspect [--json]` lists plan-cache entries with size and modification time.
-- `universal cache clear --confirm UNIVERSAL-CACHE-CLEAR-CONFIRMED [--json]` removes the persistent
-  plan cache.
+- `universal cache clear --confirm UNIVERSAL-CACHE-CLEAR-CONFIRMED [--json]` removes the shared
+  persistent cache directory (plan cache and module-output disk cache).
 
 Cache keys mix the source (whole-project content digest), the frontend/backend plugin manifests,
 the target configuration, the compiler version, the IR schema and IR version, the plugin API
@@ -154,7 +154,10 @@ version, a cache-key schema version and the host OS/architecture. In-memory entr
 digest-checked before reuse and are evicted oldest-first when the entry or byte cap is reached.
 The module IR cache (32 entries / 32 MiB) and the module output cache (16 entries / 16 MiB) also
 verify a payload digest before reuse: a tampered or corrupted entry is discarded and recomputed,
-never returned. The output cache key additionally binds the whole-IR digest, the project name,
+never returned. The module output cache falls back to a persistent on-disk level (64 entries /
+64 MiB, 16 MiB per entry) under the shared cache directory, so reuse survives across processes;
+disk entries carry their own schema marker and are digest-verified before reuse.
+The output cache key additionally binds the whole-IR digest, the project name,
 the output strategy, the target role/configuration and the identity, version and bundle SHA-256
 of every plugin that can influence output. The persistent plan cache is capped at 256 entries /
 64 MiB, entries are fully compared before a hit is reported, writes are atomic, and a schema

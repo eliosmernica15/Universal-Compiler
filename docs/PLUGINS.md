@@ -28,12 +28,13 @@ universal plugins                                  # built-in records + installe
 universal plugins info <plugin-id>
 universal plugins install <bundle-path> [--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED]
 universal plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED
+universal plugins rollback <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED
 universal plugins conformance <plugin-id>
 ```
 
 Replacing an installed plugin and removing one require the same explicit destructive flags and typed confirmations as other destructive operations. An installed backend plugin participates in conversion when a spec target uses `framework = "plugin:<plugin-id>"`: the host sends the validated semantic IR over the protocol and accepts only generated files whose relative paths pass the same output contract as built-in backends. The MCP server exposes plugin listing and metadata only; it has no install, remove, or conformance execution tool. The universal-plugin-conformance crate remains the fixture runner for in-process plugin authors.
 
-Replacing a plugin retains the previous bundle in a hidden version history inside the store (`.versions/<plugin-id>/`, at most three bundles, excluded from discovery). `universal_plugin_runtime::PluginStore::history` lists them and `PluginStore::rollback` restores the newest one; the bundle being replaced is retained too, so a second rollback returns to it. `universal plugins rollback` is not wired into the CLI yet; the runtime API is the supported surface until it is.
+Replacing a plugin retains the previous bundle in a hidden version history inside the store (`.versions/<plugin-id>/`, at most three bundles, excluded from discovery). `universal_plugin_runtime::PluginStore::history` lists them and `universal plugins rollback <plugin-id>` (or `PluginStore::rollback`) restores the newest one; the bundle being rolled back from is retained too, so a second rollback returns to it. Rollback requires `--allow-destructive` and the exact `UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED` confirmation, like the other destructive plugin operations.
 
 ### Trust model and digest pinning
 

@@ -98,12 +98,14 @@ impl ClientHandler for AcceptanceClient {
 type AcceptanceService = RunningService<RoleClient, AcceptanceClient>;
 
 fn temporary_root() -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-mcp-client-test-{}-{nonce}",
+        ".universal-mcp-client-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();

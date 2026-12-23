@@ -136,6 +136,8 @@ struct ModuleOutputCacheEntry {
 
 static MODULE_OUTPUT_CACHE: OnceLock<Mutex<VecDeque<ModuleOutputCacheEntry>>> = OnceLock::new();
 static MODULE_OUTPUT_COUNTERS: crate::CacheCounters = crate::CacheCounters::new();
+/// Counters for the persistent level only; the in-memory row reports the rest.
+static MODULE_OUTPUT_DISK_COUNTERS: crate::CacheCounters = crate::CacheCounters::new();
 
 fn module_ir_cache() -> &'static Mutex<VecDeque<ModuleIrCacheEntry>> {
     MODULE_IR_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -184,6 +186,23 @@ pub(crate) fn module_cache_snapshots() -> Vec<crate::CacheSnapshot> {
             evicted: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.evicted),
             corrupted: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.corrupted),
             schema_version: MODULE_OUTPUT_CACHE_SCHEMA_VERSION,
+        });
+    }
+    {
+        let disk = module_output_disk_snapshot();
+        snapshots.push(crate::CacheSnapshot {
+            name: "module-output-disk".to_string(),
+            persistent: true,
+            entries: disk.entries,
+            bytes: disk.bytes.min(usize::MAX as u64) as usize,
+            max_entries: disk.max_entries,
+            max_bytes: disk.max_bytes.min(usize::MAX as u64) as usize,
+            hits: crate::CacheCounters::value(&MODULE_OUTPUT_DISK_COUNTERS.hits),
+            misses: crate::CacheCounters::value(&MODULE_OUTPUT_DISK_COUNTERS.misses),
+            bypassed: crate::CacheCounters::value(&MODULE_OUTPUT_DISK_COUNTERS.bypassed),
+            evicted: crate::CacheCounters::value(&MODULE_OUTPUT_DISK_COUNTERS.evicted),
+            corrupted: crate::CacheCounters::value(&MODULE_OUTPUT_DISK_COUNTERS.corrupted),
+            schema_version: disk.schema_version,
         });
     }
     snapshots
@@ -382,7 +401,7 @@ fn module_output_cache_lookup(
             crate::CacheCounters::record(&counters.corrupted);
         }
     }
-    let files = module_output_disk_lookup(key, ir_digest, counters)?;
+    let files = module_output_disk_lookup(key, ir_digest)?;
     module_output_memory_insert(
         cache,
         counters,
@@ -449,7 +468,7 @@ fn module_output_cache_store(
         crate::CacheCounters::record(&counters.bypassed);
         return;
     }
-    module_output_disk_store(&key, &ir_digest, &files, counters);
+    module_output_disk_store(&key, &ir_digest, &files);
     module_output_memory_insert(cache, counters, key, ir_digest, files);
     crate::CacheCounters::record(&counters.misses);
 }
@@ -526,6 +545,57 @@ fn module_output_disk_schema_status() -> &'static str {
     }
 }
 
+/// State of the persistent module-output cache on disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleOutputDiskSnapshot {
+    pub root: String,
+    pub schema_version: u32,
+    pub schema_status: String,
+    pub entries: usize,
+    pub bytes: u64,
+    pub max_entries: usize,
+    pub max_bytes: u64,
+}
+
+/// One entry of the persistent module-output cache.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleOutputDiskEntryInfo {
+    pub key: String,
+    pub bytes: u64,
+    pub modified_unix_seconds: u64,
+}
+
+/// Current state of the persistent module-output cache.
+pub fn module_output_disk_snapshot() -> ModuleOutputDiskSnapshot {
+    let entries = scan_module_output_disk_entries(&module_output_disk_entries_root());
+    ModuleOutputDiskSnapshot {
+        root: module_output_disk_root().to_string_lossy().into_owned(),
+        schema_version: MODULE_OUTPUT_DISK_SCHEMA_VERSION,
+        schema_status: module_output_disk_schema_status().to_string(),
+        entries: entries.len(),
+        bytes: entries.iter().map(|entry| entry.1).sum(),
+        max_entries: MAX_MODULE_OUTPUT_DISK_ENTRIES,
+        max_bytes: MAX_MODULE_OUTPUT_DISK_BYTES,
+    }
+}
+
+/// Persistent module-output entries in eviction order (oldest first).
+pub fn module_output_disk_entries() -> Vec<ModuleOutputDiskEntryInfo> {
+    scan_module_output_disk_entries(&module_output_disk_entries_root())
+        .into_iter()
+        .map(
+            |(path, bytes, modified_unix_seconds)| ModuleOutputDiskEntryInfo {
+                key: path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                bytes,
+                modified_unix_seconds,
+            },
+        )
+        .collect()
+}
+
 /// Applies the on-disk schema policy. A missing marker initializes the current
 /// version and keeps existing entries (each entry validates itself). A stale
 /// marker discards the entries. A future or unreadable marker makes the disk
@@ -561,11 +631,8 @@ fn module_output_disk_entry_path(key: &str) -> std::path::PathBuf {
 }
 
 /// Reads one disk entry and verifies every integrity digest before reuse.
-fn module_output_disk_lookup(
-    key: &str,
-    ir_digest: &str,
-    counters: &crate::CacheCounters,
-) -> Option<Vec<GeneratedFile>> {
+fn module_output_disk_lookup(key: &str, ir_digest: &str) -> Option<Vec<GeneratedFile>> {
+    let counters = &MODULE_OUTPUT_DISK_COUNTERS;
     if !migrate_module_output_disk_schema() {
         crate::CacheCounters::record(&counters.bypassed);
         return None;
@@ -617,12 +684,8 @@ fn module_output_disk_lookup(
 
 /// Writes one disk entry atomically (temporary file, fsync, rename) and then
 /// enforces the entry/byte bounds with oldest-first eviction.
-fn module_output_disk_store(
-    key: &str,
-    ir_digest: &str,
-    files: &[GeneratedFile],
-    counters: &crate::CacheCounters,
-) {
+fn module_output_disk_store(key: &str, ir_digest: &str, files: &[GeneratedFile]) {
+    let counters = &MODULE_OUTPUT_DISK_COUNTERS;
     if output_entry_size(files) as u64 > MAX_MODULE_OUTPUT_DISK_ENTRY_BYTES {
         crate::CacheCounters::record(&counters.bypassed);
         return;
@@ -773,7 +836,7 @@ fn enforce_module_output_disk_bounds(entries_root: &Path) -> usize {
     }
     if removed > 0 {
         for _ in 0..removed {
-            crate::CacheCounters::record(&MODULE_OUTPUT_COUNTERS.evicted);
+            crate::CacheCounters::record(&MODULE_OUTPUT_DISK_COUNTERS.evicted);
         }
     }
     removed
@@ -8422,7 +8485,15 @@ export function classify(value: number): string {
                 module_output_cache_lookup(&cache, &counters, "key", "ir"),
                 Some(files.clone())
             );
-            assert!(crate::CacheCounters::value(&counters.hits) >= 2);
+            assert_eq!(
+                crate::CacheCounters::value(&counters.hits),
+                1,
+                "a memory hit is counted on the in-memory level"
+            );
+            assert!(
+                crate::CacheCounters::value(&MODULE_OUTPUT_DISK_COUNTERS.hits) >= 1,
+                "the disk hit is counted on the persistent level"
+            );
 
             cache.lock().unwrap()[0].files[0].contents = "value = 2\n".to_string();
             // The tampered memory entry is discarded; the verified disk copy is

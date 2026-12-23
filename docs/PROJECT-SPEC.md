@@ -73,8 +73,9 @@ by the shared role; each must match one of the two target combinations above.
 
 A wider subset is converted through the semantic IR. The source project must contain exactly
 one of the supported source languages: TypeScript/TSX, Python, JSDoc-typed JavaScript or Go
-(`read_module_sources`; a project containing several source languages is refused, and the
-CLI/MCP expose no source-language override). Module targets:
+(`read_module_sources`; a project containing several source languages is refused unless the
+CLI `convert --source-language` option selects one). The MCP server exposes no
+source-language override. Module targets:
 
 - `[targets.backend]` with `language = "python"`, `framework = "dataclasses"`, optional
   `platform = "server"`: a multi-file Python package under `backend/` preserving the source

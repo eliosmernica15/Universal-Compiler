@@ -8142,4 +8142,56 @@ export interface User {
         );
         assert_eq!(normalize_manifest_path("", "./a/./b/../c"), "a/c");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// The bounded YAML subset parser reads untrusted lockfile text, so it
+        /// must never panic on arbitrary input.
+        #[test]
+        fn yaml_subset_parser_never_panics(text in proptest::arbitrary::any::<String>()) {
+            let _ = parse_yaml_subset(&text, "proptest");
+        }
+
+        /// A flat mapping rendered as YAML parses back to exactly its entries.
+        #[test]
+        fn yaml_subset_parses_flat_mappings_round_trip(
+            entries in proptest::collection::btree_map(
+                "[a-z][a-z0-9_]{0,8}",
+                "[A-Za-z0-9_.-]{0,16}",
+                0..12
+            )
+        ) {
+            let text = entries
+                .iter()
+                .map(|(key, value)| format!("{key}: {value}\n"))
+                .collect::<String>();
+            let parsed = parse_yaml_subset(&text, "proptest").unwrap();
+            let mapping = parsed.as_mapping().unwrap();
+            let expected = entries
+                .iter()
+                .map(|(key, value)| (key.clone(), YamlValue::Scalar(value.clone())))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(mapping, &expected);
+        }
+
+        /// Indentation beyond the documented bound is rejected instead of
+        /// overflowing the stack.
+        #[test]
+        fn yaml_subset_depth_is_bounded(depth in 0usize..200) {
+            let mut text = String::new();
+            for level in 0..depth {
+                text.push_str(&"  ".repeat(level));
+                text.push_str(&format!("k{level}:\n"));
+            }
+            text.push_str(&"  ".repeat(depth));
+            text.push_str("leaf: value\n");
+            let parsed = parse_yaml_subset(&text, "proptest");
+            if depth > MAX_YAML_DEPTH {
+                assert!(parsed.is_err(), "depth {depth} was accepted");
+            } else {
+                assert!(parsed.is_ok(), "depth {depth} failed: {parsed:?}");
+            }
+        }
+    }
 }

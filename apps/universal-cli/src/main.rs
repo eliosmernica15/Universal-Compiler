@@ -141,6 +141,7 @@ enum Commands {
     PluginInfo(String),
     PluginInstall(PathBuf, bool, Option<String>),
     PluginRemove(String, bool, Option<String>),
+    PluginRollback(String, bool, Option<String>),
     PluginConformance(String),
     Compare(PathBuf, PathBuf, bool),
     Compatibility(String, String),
@@ -219,6 +220,7 @@ fn print_help() {
            plugins [info <plugin-id>]\n\
            plugins install <bundle-path> [--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED]\n\
            plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED\n\
+           plugins rollback <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED\n\
            plugins conformance <plugin-id>\n\
            compare <path-a> <path-b> [--json]\n\
            compatibility <source> <target>\n\
@@ -390,6 +392,13 @@ fn parse_cli() -> Result<Option<Commands>, String> {
                 confirmation.clone(),
             )
         }
+        "plugins" if positionals.len() == 2 && positionals[0] == "rollback" => {
+            Commands::PluginRollback(
+                positionals[1].clone(),
+                allow_destructive,
+                confirmation.clone(),
+            )
+        }
         "plugins" if positionals.len() == 2 && positionals[0] == "conformance" => {
             Commands::PluginConformance(positionals[1].clone())
         }
@@ -548,6 +557,7 @@ fn parse_cli() -> Result<Option<Commands>, String> {
                 | Commands::CacheClear(..)
                 | Commands::PluginInstall(..)
                 | Commands::PluginRemove(..)
+                | Commands::PluginRollback(..)
         )
     {
         return Err("--confirm is not valid for this command".to_string());
@@ -562,9 +572,13 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         return Err("--editor is valid only for `init`".to_string());
     }
     if !matches!(command, Commands::Convert(..)) {
-        if let Some(option) = ["--frontend-plugin", "--validator-plugin"]
-            .iter()
-            .find(|option| options.contains_key(**option))
+        if let Some(option) = [
+            "--frontend-plugin",
+            "--validator-plugin",
+            "--source-language",
+        ]
+        .iter()
+        .find(|option| options.contains_key(**option))
         {
             return Err(format!("{option} is valid only for `convert`"));
         }
@@ -586,6 +600,7 @@ fn parse_cli() -> Result<Option<Commands>, String> {
             command,
             Commands::PluginInstall(..)
                 | Commands::PluginRemove(..)
+                | Commands::PluginRollback(..)
                 | Commands::Replace(..)
                 | Commands::Restore(..)
         )
@@ -1186,6 +1201,35 @@ async fn run() -> Result<(), (i32, String)> {
                 "status": "removed",
                 "schema_version": 1,
                 "plugin_id": plugin_id
+            }));
+            Ok(())
+        }
+        Some(Commands::PluginRollback(plugin_id, allowed, confirmation)) => {
+            if !allowed {
+                return Err((
+                    EXIT_INVALID_ARGUMENT,
+                    "--allow-destructive is required to roll back an installed plugin".to_string(),
+                ));
+            }
+            if confirmation.as_deref() != Some("UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED") {
+                return Err((
+                    EXIT_INVALID_ARGUMENT,
+                    "--confirm UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED is required".to_string(),
+                ));
+            }
+            let store = plugin_store().map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?;
+            let rolled_back = store.rollback(&plugin_id).map_err(|error| match error {
+                universal_plugin_runtime::PluginRuntimeError::NotFound(_) => {
+                    (EXIT_UNSUPPORTED, error.to_string())
+                }
+                _ => (EXIT_FAILED_PREFLIGHT, error.to_string()),
+            })?;
+            print_json(&serde_json::json!({
+                "ok": true,
+                "status": "rolled-back",
+                "schema_version": 1,
+                "plugin": rolled_back.manifest,
+                "directory": rolled_back.directory
             }));
             Ok(())
         }
@@ -4098,6 +4142,22 @@ fn run_cache_stats(json: bool) -> Result<(), (i32, String)> {
         "  plan cache root: {}",
         plan_cache["root"].as_str().unwrap_or("unavailable")
     );
+    let module_output_disk = &report["module_output_disk"];
+    println!(
+        "  module-output disk cache (persistent): {} entries, {} bytes (limits: {} entries / {} bytes)",
+        module_output_disk["entries"],
+        module_output_disk["bytes"],
+        module_output_disk["max_entries"],
+        module_output_disk["max_bytes"]
+    );
+    println!(
+        "  module-output disk schema: v{} ({})",
+        module_output_disk["schema_version"], module_output_disk["schema_status"]
+    );
+    println!(
+        "  module-output disk root: {}",
+        module_output_disk["root"].as_str().unwrap_or("unavailable")
+    );
     for snapshot in report["in_process"].as_array().into_iter().flatten() {
         println!(
             "  {}: {} entries, {} bytes, hits={}, misses={}, bypassed={}, evicted={}, corrupted={}",
@@ -4141,17 +4201,22 @@ fn cache_report_value() -> serde_json::Value {
         "environment": universal_application::cache_environment(),
         "in_process": in_process,
         "in_process_note": "In-memory caches belong to the running process; a CLI invocation starts empty.",
-        "plan_cache": universal_application::plan_cache_snapshot()
+        "plan_cache": universal_application::plan_cache_snapshot(),
+        "module_output_disk": universal_application::module_output_disk_snapshot()
     })
 }
 
 fn run_cache_inspect(json: bool) -> Result<(), (i32, String)> {
     let entries = universal_application::plan_cache_entries();
     let snapshot = universal_application::plan_cache_snapshot();
+    let module_output_entries = universal_application::module_output_disk_entries();
+    let module_output = universal_application::module_output_disk_snapshot();
     let report = serde_json::json!({
         "schema_version": 1,
         "plan_cache": snapshot,
         "entries": entries,
+        "module_output_disk": module_output,
+        "module_output_disk_entries": module_output_entries,
     });
     if json {
         print_json(&report);
@@ -4170,6 +4235,23 @@ fn run_cache_inspect(json: bool) -> Result<(), (i32, String)> {
     if entries.len() > 50 {
         println!("  ... {} more entries", entries.len() - 50);
     }
+    println!(
+        "Module-output disk cache: {} entries, {} bytes at {} (schema v{}: {})",
+        module_output.entries,
+        module_output.bytes,
+        module_output.root,
+        module_output.schema_version,
+        module_output.schema_status
+    );
+    for entry in module_output_entries.iter().take(50) {
+        println!(
+            "  {} ({} bytes, modified {})",
+            entry.key, entry.bytes, entry.modified_unix_seconds
+        );
+    }
+    if module_output_entries.len() > 50 {
+        println!("  ... {} more entries", module_output_entries.len() - 50);
+    }
     Ok(())
 }
 
@@ -4180,20 +4262,23 @@ fn run_cache_clear(json: bool, confirmation: Option<&str>) -> Result<(), (i32, S
             format!("--confirm {CACHE_CLEAR_CONFIRMATION} is required to clear caches"),
         ));
     }
+    let module_output_entries = universal_application::module_output_disk_snapshot().entries;
     let removed = universal_application::clear_plan_cache()
         .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
     let report = serde_json::json!({
         "ok": true,
         "schema_version": 1,
         "cleared_plan_cache_entries": removed,
+        "cleared_module_output_entries": module_output_entries,
         "in_memory": "not-applicable: process-local caches are empty until work runs"
     });
     if json {
         print_json(&report);
     } else {
         println!(
-            "Cleared {removed} persistent plan-cache entr{}.",
-            if removed == 1 { "y" } else { "ies" }
+            "Cleared {removed} persistent plan-cache entr{} and {module_output_entries} module-output entr{}.",
+            if removed == 1 { "y" } else { "ies" },
+            if module_output_entries == 1 { "y" } else { "ies" }
         );
     }
     Ok(())
@@ -4361,6 +4446,18 @@ fn probe_xcodebuild(argument: &str) -> serde_json::Value {
 }
 
 #[cfg(windows)]
+/// Node's module loader mis-handles `\\?\` verbatim paths on Windows (it can
+/// try to resolve the drive letter as a bare path), so the npm entry point is
+/// passed to the child process as an ordinary drive path.
+fn child_module_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+#[cfg(windows)]
 fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json::Value {
     let Some(node_executable) = resolve_executable("node") else {
         return fallback;
@@ -4375,7 +4472,7 @@ fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json
     };
 
     let mut command = std::process::Command::new(&node_executable);
-    command.arg(&npm_cli).arg(argument);
+    command.arg(child_module_path(&npm_cli)).arg(argument);
     let captured = match run_captured_command(command, TOOL_PROBE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES) {
         Ok(captured) => captured,
         Err(error) => {

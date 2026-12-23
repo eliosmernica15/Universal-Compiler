@@ -10,11 +10,16 @@ fn fixture() -> PathBuf {
 }
 
 fn root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let r = std::env::temp_dir().join(format!(".universal-go-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::env::temp_dir().join(format!(
+        ".universal-go-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&r).unwrap();
     r
 }
@@ -303,7 +308,9 @@ fn go_tagless_switch_matches_real_go_in_python() {
     let module = std::fs::read_dir(out.join("backend"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "py"))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
+        .filter(|path| path.file_name().is_some_and(|name| name != "__init__.py"))
+        .min()
         .expect("generated Python module");
     let module_name = module.file_stem().unwrap().to_string_lossy().to_string();
     let mut driver = format!("from {module_name} import *\n");

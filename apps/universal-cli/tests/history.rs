@@ -2,12 +2,14 @@ use std::process::Command;
 
 #[test]
 fn history_command_lists_persistent_report_manifests() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-history-test-{}-{nonce}",
+        ".universal-history-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let report = root.join("nested").join("output");

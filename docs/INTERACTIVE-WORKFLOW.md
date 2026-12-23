@@ -34,15 +34,19 @@ The conversion workflow walks the complete supported path:
    selected module target is the backend and the second is the shared target. Incompatible
    combinations (mixing DTO and module targets) are refused with a warning instead of being
    silently dropped.
-4. Dependency mappings for the selected target ecosystems are printed with their explicit
+4. For module conversion the wizard asks for a source language
+   (`typescript`, `javascript`, `python` or `go`), suggesting one when the selected
+   components map to a single frontend; an empty answer accepts the suggestion or
+   auto-detection. This is the same selection as `convert --source-language`.
+5. Dependency mappings for the selected target ecosystems are printed with their explicit
    equivalence class (direct, adapter, manual, unsupported) and a note.
-5. An optional dependency-resolver and output-validator plugin can be selected for module
+6. An optional dependency-resolver and output-validator plugin can be selected for module
    conversion.
-6. A deterministic conversion plan is generated and previewed with its compatibility,
+7. A deterministic conversion plan is generated and previewed with its compatibility,
    operations, unsupported features, and diagnostics.
-7. The output directory is confirmed, and the conversion runs only after explicit
+8. The output directory is confirmed, and the conversion runs only after explicit
    confirmation. An existing directory is never replaced.
-8. The generated output is inspected (frontend/backend presence for Python, Rust and Go) and
+9. The generated output is inspected (frontend/backend presence for Python, Rust and Go) and
    the report and manifest paths are printed. Build and test status remain `not-run` until the
    separate confirmed validation command is run.
 

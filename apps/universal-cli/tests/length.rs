@@ -10,12 +10,16 @@ fn spec(target: &str) -> PathBuf {
 }
 
 fn tmp(label: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!(".universal-{label}-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-{label}-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     root
 }

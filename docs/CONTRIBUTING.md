@@ -15,7 +15,7 @@ cargo audit
 ```
 
 The current verified baseline is recorded in `docs/implementation/BUILD_PLAN.md`
-(Windows, Rust 1.99.1: 351 tests, 0 failures).
+(Windows, Rust 1.99.1: 385 tests, 0 failures).
 
 Changes to supported behavior should include focused tests and update the CLI reference,
 supported matrix, and relevant safety or format documentation. Keep conversion claims limited

@@ -43,6 +43,8 @@ universal parse [path] [--json]
 universal languages | targets | frameworks
 universal plugins [info <plugin-id>]
 universal plugins install <bundle-path> [--allow-destructive --confirm UNIVERSAL-PLUGIN-REPLACE-CONFIRMED]
+universal plugins remove <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-REMOVE-CONFIRMED
+universal plugins rollback <plugin-id> --allow-destructive --confirm UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED
 universal plugins conformance <plugin-id>
 universal compare <path-a> <path-b> [--json]
 universal compatibility <source> <target>
@@ -50,7 +52,7 @@ universal spec validate <file> [--json]
 universal plan [path] --spec <file> [--json]
 universal preview [path] --spec <file> [--json]
 universal watch [path] --spec <file> [--once] [--json]
-universal convert [path] --spec <file> [--output <new-path>] [--json]
+universal convert [path] --spec <file> [--output <new-path>] [--source-language <typescript|javascript|python|go>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]
 universal validate <output-path> [--json]
 universal validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED
 universal replace <output-path> --spec <file> --allow-destructive --confirm <text>

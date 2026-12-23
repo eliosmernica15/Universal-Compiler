@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Latest pass: semantic depth, plugin trust, product/CI
+- New IR `FloorDivide` and `Contains` nodes (python `//`, membership) with frontend
+  lowering and Python/Rust/Go rendering; Python `//` and dict/set membership are
+  behavior-tested against real Python.
+- TypeScript `Map`/`Set` annotations now resolve, `size`/`has(...)` convert, and empty
+  `new Map()`/`new Set()` produce empty expressions; other member operations remain refused.
+  Rust renders generic interfaces (`trait Sized<T>` plus an inferred `impl`) and indexes
+  strings by code point; number/string truthiness converts in Rust.
+- TypeScript→Python division emits an IEEE-faithful helper, so a zero divisor yields
+  `Infinity`/`-Infinity`/`NaN` like JavaScript instead of raising.
+- Plugin trust policy: optional `.trust.json` pins reviewed bundle digests per plugin id,
+  refuses unlisted installs once present, and `verify_installed` re-checks a live bundle.
+  Replaced bundles are retained (at most three) in `.versions/<id>/`; `universal plugins
+  rollback <id>` restores the newest with a typed confirmation, and a second rollback is
+  the undo. Version-history junctions are refused.
+- Transaction journal phase writes are atomic replacements, so a swapped symlink at the
+  journal path is replaced instead of followed.
+- `universal convert --source-language <typescript|javascript|python|go>` (and the wizard
+  prompt) selects one built-in frontend for a mixed-language project; the MCP server has
+  no override. `validate --run` now also compiles generated Rust module crates and Go
+  output published under `shared/`.
+- Persistent on-disk module-output cache: the in-memory cache falls back to a bounded,
+  integrity-checked disk level (64 entries / 64 MiB), so output reuse survives across
+  processes. `universal cache stats|inspect` report it and `cache clear` removes it.
+- Test hardening: temp-path helpers in the CLI integration tests and the component test
+  suites now include a process-wide atomic counter so coarse clocks cannot collide; new
+  property tests cover the YAML subset parser (no panic, flat-mapping round trip, bounded
+  nesting depth).
+
 ### Conversion
 - Added a **Go module target**: TypeScript, JavaScript (JSDoc), Python and Go sources
   convert to a Go package with a small generated runtime, checked integer
@@ -9,8 +38,9 @@
   switch grouping and pointer-receiver classes.
 - Added **Go as a source language** (Tree-sitter Go) and **JavaScript with JSDoc
   types** (`.js`/`.mjs`, including simple arrow functions and nullable types).
-  A project mixing source languages is refused; no source-language override exists
-  in the CLI or MCP.
+  A project mixing source languages is refused by default; the CLI
+  `convert --source-language <typescript|javascript|python|go>` option (and the
+  wizard prompt) selects one frontend, while the MCP server has no override.
 - The Python, Rust and Go backends now handle exceptions (`throw`/`try`/`catch`/
   `finally`), nullable parameters, array length and index reads, grouped switch cases
   and boolean `and`/`or` where the source meaning is preserved; Python renders ordered

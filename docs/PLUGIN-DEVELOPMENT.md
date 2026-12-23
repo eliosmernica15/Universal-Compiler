@@ -434,7 +434,8 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
   publisher authentication.
 - Upgrade/rollback: replacing a plugin retains up to three previous bundles under
   `.versions/<id>/` in the store. `PluginStore::history` and
-  `PluginStore::rollback` expose them; the CLI rollback command is not wired yet.
+  `PluginStore::rollback` expose them, and `universal plugins rollback <id>` runs
+  the same operation from the CLI with a typed confirmation.
 
 ## 7. Compatibility policy
 

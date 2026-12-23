@@ -2,12 +2,14 @@ use std::process::Command;
 
 #[test]
 fn convert_command_generates_both_selected_dto_targets() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-convert-test-{}-{nonce}",
+        ".universal-convert-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let source = root.join("source");
@@ -85,19 +87,26 @@ strategy = "new-directory"
 
 #[test]
 fn convert_command_runs_a_semantic_module_conversion() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-module-convert-test-{}-{nonce}",
+        ".universal-module-convert-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let source = root.join("source");
     std::fs::create_dir_all(&source).unwrap();
+    // Unique content keeps this run's output-cache key distinct from entries
+    // earlier runs left in the persistent disk cache, so the expected miss is real.
+    let marker = format!("marker_{nonce}");
     std::fs::write(
         source.join("models.ts"),
-        "export interface User { id: number; name: string; }\nexport function add(a: number, b: number): number {\n  return a + b;\n}\n",
+        format!(
+            "export interface User {{ id: number; name: string; {marker}: boolean; }}\nexport function add(a: number, b: number): number {{\n  return a + b;\n}}\n"
+        ),
     )
     .unwrap();
     let spec = root.join("universal.toml");

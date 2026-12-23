@@ -763,9 +763,10 @@ Re-verified by the orchestrator: `cargo test --workspace` **342 tests, 0 failure
   `Protocol[T]`; Go `uniRemFloor`/`uniRemTrunc` and string-index refusal. Rust and Go refuse
   map/set expressions rather than silently reordering them.
 - `move_check` treats loop iterables as moves unless iterated by reference.
-- Deliberate limits documented: TS `new Map`/`new Set` refused (no member-operation IR);
+- Deliberate limits documented at that time: TS `new Map`/`new Set` refused (no member-operation IR);
   generic interfaces render only in the Python target (Rust cannot name the trait
-  instantiation; Go forbids type parameters on interfaces).
+  instantiation; Go forbids type parameters on interfaces). Later superseded for `size`/`has`,
+  empty `new Map()`/`new Set()` and Rust generic interfaces (see the Wave 4 checkpoint).
 
 ## Checkpoint: master-plan Wave 3b - pipeline/product completion (2026-12-23)
 
@@ -779,7 +780,8 @@ and `cargo audit` clean on Windows with Rust 1.99.1.
   digest. Per-file and payload digests are re-verified before reuse; corrupted entries are
   discarded. The module IR cache now also verifies a stored digest. Hit/miss appears in the
   conversion result, CLI output and `universal cache stats`; a determinism test proves a hit
-  publishes byte-identical output to a clean build.
+  publishes byte-identical output to a clean build. A persistent on-disk level (64 entries /
+  64 MiB) was added in Wave 4, so reuse also survives across processes.
 - **Plugin bundle digest:** frontend/backend default `version()`/`bundle_digest()` plus
   `PluginBundleIdentity` for resolver/validator digests all feed `config_fingerprint`, the
   manifest, provenance, report and dynamic plugin catalog; a test proves the fingerprint changes
@@ -793,7 +795,41 @@ and `cargo audit` clean on Windows with Rust 1.99.1.
   results recorded in `docs/BENCHMARKS.md` with environment metadata.
 - **Float division:** Python-source float division now uses a checked Rust adapter (zero divisor
   panics, matching `ZeroDivisionError`); TypeScript/Go sources keep IEEE infinity semantics. The
-  TypeScript→Python zero-division divergence is reported, not claimed fixed.
+  TypeScript→Python zero-division divergence was reported here; it was later fixed in Wave 4 with
+  an IEEE-faithful Python helper.
+
+## Checkpoint: master-plan Wave 4 - semantics, plugin/discovery/security, product/CI (2026-12-23)
+
+Re-verified in this pass: `cargo test --workspace --locked` **385 tests, 0 failures** (46 test-result
+suites including doc tests); fmt, check, Clippy `-D warnings`, `cargo deny check` and `cargo audit`
+clean on Windows with Rust 1.99.1.
+
+- **Compiler semantics:** floor division (`//`) is a first-class IR node (`FloorDivide`) rendered
+  as native Python `//`, Rust `numeric::div_floor` and Go `uniDivFloor`, with zero-divisor and
+  `i64::MIN / -1` handling, behavior-tested against real Python; membership (`in`) lowers to the
+  new IR `Contains` node for Python dict/set and renders `contains_key`/`contains` in Rust; Rust
+  string indexing uses `chars().nth(..)`; Rust accepts number/string truthiness; TypeScript
+  `Map`/`Set` annotations resolve and `size`/`has` convert (empty `new Map()`/`new Set()`
+  included; Go refuses `has` because its map/set types are not represented); TypeScript→Python
+  division uses an IEEE-faithful helper; Rust renders generic interfaces as a generic trait
+  with an inferred `impl`.
+- **Plugin, discovery and security:** optional `.trust.json` digest pinning; retained version
+  history (three bundles) with `PluginStore::history`/`rollback`, `universal plugins rollback` and
+  junction refusal; atomic journal phase writes (a swapped symlink is replaced, never followed);
+  case-folded output-collision and approval expiry/action-binding adversarial tests; fresh-eyes
+  review recorded in `THREAT-MODEL.md`; manifest adapters for Maven (parent/profiles/imported
+  BOMs), Gradle version catalogs, a bounded YAML subset, Yarn classic/Berry, pnpm and Bun
+  lockfile inventories, and manifest path normalization.
+- **Product/CI:** `convert --source-language` and the wizard prompt (rejected on other commands);
+  `validate --run` compiles generated Rust module crates and Go output under `shared/`;
+  third-party CI actions are pinned to full commit SHAs with a fuzz-smoke job, benchmark compile
+  check, SBOM artifact upload, timeouts and failure-log artifacts; the persistent on-disk
+  module-output cache gives cross-process output reuse and is reported by `cache stats|inspect`.
+- **Flaky-test hardening and Phase L depth:** 33 temp-path helper sites in CLI integration tests
+  gained a process-wide atomic counter (coarse clocks can no longer collide), the module-output
+  convert test uses unique source content so a warm persistent cache cannot turn its expected
+  miss into a hit, and new proptest properties cover the YAML subset parser (no panic on
+  arbitrary text, flat-mapping round trip, bounded nesting depth).
 
 ## Master progress board (2026-12-23)
 
@@ -803,42 +839,41 @@ reproduced; percentages are not estimated from commit counts.
 
 | Phase | Objective | Current state | Evidence |
 |---|---|---|---|
-| A | Reconcile repository, docs, baseline and current CI | VERIFIED locally / BLOCKED for CI | 351-test baseline reproduced on Windows (below); docs reconciled in this pass; remote CI never starts (Phase N). |
-| B | Semantic correctness across current pairs | IN PROGRESS | Behavior harness (`tests/fixtures/behavior_harness`), `behavior.rs`, `ts_behavior.rs`, `ts_nullable.rs`, `length.rs`, `go_backend.rs`, `go_frontend.rs`, `js_frontend.rs`; per-construct table in `docs/SEMANTIC-COMPATIBILITY.md`. Open: TS→Python zero division, full audit of every advertised subset. |
-| C | IR completeness and source mapping | IN PROGRESS | Versioned IR with strict readers, spans and source map; Wave 3a added `Modulo`/`Remainder`, map/set expressions, `LocalBinding.mutable`, generic interface parameters. Open: ownership metadata, TS `new Map`/`new Set` member operations, richer pattern matching. |
+| A | Reconcile repository, docs, baseline and current CI | VERIFIED locally / BLOCKED for CI | 385-test baseline reproduced on Windows (below); docs reconciled in this pass; remote CI never starts (Phase N). |
+| B | Semantic correctness across current pairs | IN PROGRESS | Behavior harness (`tests/fixtures/behavior_harness`), `behavior.rs`, `ts_behavior.rs`, `ts_nullable.rs`, `length.rs`, `go_backend.rs`, `go_frontend.rs`, `js_frontend.rs`; per-construct table in `docs/SEMANTIC-COMPATIBILITY.md`. Open: full audit of every advertised subset, Python→Rust float zero division. |
+| C | IR completeness and source mapping | IN PROGRESS | Versioned IR with strict readers, spans and source map; Wave 3a added `Modulo`/`Remainder`, map/set expressions, `LocalBinding.mutable`, generic interface parameters; Wave 4 added `FloorDivide` and `Contains`. Open: ownership metadata, Map/Set operations beyond `size`/`has`, richer pattern matching. |
 | D | Frontend language roadmap | IN PROGRESS | Semantic frontends for TypeScript, Python, JavaScript (JSDoc) and Go; other languages identified only. No Rust source frontend, no C#/Java/Kotlin/Swift frontend. |
 | E | Backends and full project conversion | IN PROGRESS | Python, Rust and Go module backends; Pydantic and Rust DTO backends; two scaffolds. Multi-file project conversion with inventory exists; general semantics-preserving conversion does not. |
-| F | Plugin runtime, sandbox and extension ecosystem | IN PROGRESS | Runtime dispatch for frontend/backend/resolver/validator; provider kinds manifest/conformance only; WASI sandbox deferred; plugin signing absent. |
+| F | Plugin runtime, sandbox and extension ecosystem | IN PROGRESS | Runtime dispatch for frontend/backend/resolver/validator; install/replace/remove/rollback with retained version history; optional `.trust.json` digest pinning; provider kinds manifest/conformance only; WASI sandbox deferred; plugin signing absent. |
 | G | MCP completeness and independent clients | IN PROGRESS | 36 tools, SEP-2663 tasks, progress, elicitation, workspace authorization, independent rmcp-client acceptance tests (`mcp_client.rs`, `mcp_jobs.rs`, `mcp_stdio.rs`). Destructive operations remain local-only; no coding-agent integration test. |
-| H | CLI workflow and product completeness | IN PROGRESS | Full command surface in `universal --help`; wizard, watch, preview, jobs, cache, report, recover. |
-| I | Discovery/dependency/framework intelligence | IN PROGRESS | Manifest adapters, dependency graph, framework evidence, explicit mapping table, plugin resolver. Package/module resolution is bounded; no package managers run. |
+| H | CLI workflow and product completeness | IN PROGRESS | Full command surface in `universal --help`; wizard, watch, preview, jobs, cache, report, recover; `plugins install/remove/rollback`; `convert --source-language`; `cache stats/inspect` reports the persistent module-output disk cache. |
+| I | Discovery/dependency/framework intelligence | IN PROGRESS | Manifest adapters (Cargo, npm/Yarn/pnpm/Bun, Python, Maven, Gradle, Go, .NET, SwiftPM, CMake/Meson, Dart/Flutter), bounded YAML subset, dependency graph, framework evidence, explicit mapping table, plugin resolver. Package/module resolution is bounded; no package managers run. |
 | J | Toolchain management and safe execution | IN PROGRESS | Detection, fingerprints, fixed-command execution policy implemented; installation UNAVAILABLE (owner action in `docs/TOOLCHAINS.md`). |
-| K | Incremental compilation and performance | IN PROGRESS | Plan cache, module IR cache, output-file reuse, benchmarks and a scaling gate. Per-file incremental compilation remains open. |
-| L | Tests, fuzzing and quality | IN PROGRESS | 351 tests, property tests, five fuzz targets (not run - need nightly/Unix), benchmarks, adversarial/determinism suites. Gate L is not complete until fuzzing has recorded execution. |
-| M | Security and transaction review | IN PROGRESS | `docs/THREAT-MODEL.md`, adversarial tests, journaled recovery. Independent security review outstanding; native plugins are trusted/unsandboxed by decision. |
-| N | Cross-platform CI and supply chain | BLOCKED | CI jobs never get a runner (GitHub Actions billing/settings). Owner action: fix Actions billing/settings, then pin third-party actions to commit SHAs. |
+| K | Incremental compilation and performance | IN PROGRESS | Plan cache, module IR cache, two-level output cache (in-memory plus persistent on-disk with cross-process reuse), benchmarks and a scaling gate. Per-file incremental compilation remains open. |
+| L | Tests, fuzzing and quality | IN PROGRESS | 385 tests, property tests (IR, frontends, specs, YAML subset), five fuzz targets with a CI smoke job (not run in this environment - need nightly/Unix), benchmarks, adversarial/determinism suites. Gate L is not complete until fuzzing has recorded execution. |
+| M | Security and transaction review | IN PROGRESS | `docs/THREAT-MODEL.md`, adversarial tests, journaled recovery, plugin digest pinning, retained rollback history and the Wave 4 fresh-eyes review. Independent external security review outstanding; native plugins are trusted/unsandboxed by decision. |
+| N | Cross-platform CI and supply chain | BLOCKED | Third-party actions are now pinned to full commit SHAs and the workflow has timeouts, a fuzz-smoke job, SBOM artifacts and failure logs (`ci.yml`). CI jobs still never get a runner (GitHub Actions billing/settings); owner action: fix Actions billing/settings. |
 | O | Release artifacts and installation | BLOCKED | Release workflow configured (native packages, checksums, SBOM, attestations) but no tagged release has run. Owner action: after a green CI, push a `v*` tag and verify artifacts, checksums and attestations; publish the release. |
-| P | Documentation/support matrix freeze | IMPLEMENTED | This pass reconciled README, matrix, build plan, architecture, CLI/MCP/plugin/toolchain/security docs, changelog and install docs; the architecture doc is no longer stale. Owner review pending. |
-| Q | PR, review and main merge | NOT STARTED | Not possible in this snapshot: there is no `.git` directory, remote or branch. Owner action: in the real clone, open the PR from `implementation/productionization` into `main`, obtain review/approval and merge under repository policy. |
+| P | Documentation/support matrix freeze | IMPLEMENTED | Wave 4 and this pass reconciled README, support matrix, semantic compatibility, architecture, CLI/MCP/plugin/threat-model docs, benchmarks, project spec, interactive workflow and changelog against the code (source-language selection, plugin rollback, two-level caches, Map/Set operations, floor division); the stale CLI-validation gap for `--source-language` was closed. Owner review pending. |
+| Q | PR, review and main merge | NOT STARTED | The workspace is a git clone at `implementation/productionization` (no local `main` ref), and the orchestrator/owner has not authorized a PR or merge. Owner action: open the PR into `main`, obtain review/approval and merge under repository policy. |
 | R | Post-merge verification | NOT STARTED | Owner action after Q: fetch origin, confirm the merge commit, run main CI and smoke tests, rebuild/verify release artifacts, tag the release and re-check README/matrix/changelog. |
 
 ## Still not done (current)
 
 Externally blocked phases:
 
-- **N - cross-platform CI.** Owner action: fix GitHub Actions billing/settings so jobs are
-  assigned a runner, then pin `actions/checkout`, `dtolnay/rust-toolchain`,
-  `Swatinem/rust-cache`, `actions/upload-artifact` and `actions/download-artifact` to full
-  commit SHAs. CI has never started a job, so Windows/Linux/macOS remote results are
-  unverified, not green.
+- **N - cross-platform CI.** Third-party actions are pinned to full commit SHAs in
+  `.github/workflows/`, but jobs are still never assigned a runner. Owner action: fix
+  GitHub Actions billing/settings. CI has never started a job, so Windows/Linux/macOS
+  remote results are unverified, not green.
 - **O - release artifacts and installation.** Owner action: after a green CI, create and push a
   `v*` tag, let the release workflow build the three native artifacts, verify their SHA-256
   checksums, SBOM and GitHub attestations, then publish the release. Until then, building from
   source is the only supported installation.
-- **Q - PR and merge.** Owner action: from the real clone, open the PR from
+- **Q - PR and merge.** Owner action: from the clone, open the PR from
   `implementation/productionization` into `main`, request review, and merge with the
-  repository's permitted strategy. This snapshot has no git metadata and no owner authorization
-  to merge.
+  repository's permitted strategy. The workspace is a git repository, but the orchestrator
+  owns git and no owner authorization to merge exists.
 - **R - post-merge verification.** Owner action: after Q, run the main-branch CI and smoke tests,
   rebuild and verify the tagged artifacts, and confirm README, matrix and changelog match the
   released behavior.
@@ -848,14 +883,19 @@ Open engineering items (not externally blocked):
 - WASI/WASM plugin sandboxing is deferred; native plugins remain trusted and unsandboxed until
   the owner accepts the risk or approves the new dependencies and bundle format.
 - Plugin signing: the bundle SHA-256 digest proves integrity, not publisher identity.
-- Generic interfaces render only in the Python target; Rust cannot name the trait instantiation
-  and Go forbids type parameters on interfaces.
-- TypeScript `new Map`/`new Set` member operations are refused (no IR representation).
-- TypeScript→Python float zero-division differs (IEEE infinity vs `ZeroDivisionError`).
+- Generic interfaces render in the Python and Rust targets (Rust infers the `impl` type
+  arguments from the implementing methods); Go forbids type parameters on interfaces.
+  Rust still refuses bounds on generic interfaces and a generic interface extending
+  another generic interface.
+- Map/Set operations beyond `size`/`has` (`get`, `set`, `add`, `delete`, `clear`,
+  iteration, indexing) are refused; the IR cannot represent them.
+- Python→Rust float division by zero still differs (Python raises, Rust yields infinity);
+  a literal zero divisor is refused. TypeScript→Python now reproduces IEEE results.
 - A real coding-agent MCP integration test is environment-blocked; an independent rmcp client
   is the current evidence.
 - No independent security review has been completed.
-- `cargo-fuzz` needs nightly and a Unix-like host; the targets exist but have not run on Windows.
+- `cargo-fuzz` needs nightly and a Unix-like host; the five targets exist and CI now has a
+  bounded fuzz-smoke job, but no fuzz run has executed in this environment (Windows).
 
 ## Final Phase L evidence pass (2026-12-23, this snapshot)
 
@@ -867,7 +907,7 @@ Commands were run from the workspace root in this snapshot; `cargo` commands use
 |---|---|
 | `cargo fmt --all -- --check` | exit 0, no changes |
 | `cargo check --workspace --all-targets --locked` | exit 0 |
-| `cargo test --workspace --locked` | 351 passed, 0 failed (45 test-result suites including doc tests) |
+| `cargo test --workspace --locked` | 385 passed, 0 failed (46 test-result suites including doc tests; re-run in Wave 4) |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0, no warnings |
 | `cargo deny check` | exit 0: advisories/bans/licenses/sources ok (warnings only: unused 0BSD/BSD-2-Clause/BSD-3-Clause/ISC allowances; duplicate `syn` and `windows-link` entries in the lock graph) |
 | `cargo audit` | exit 0: 158 locked crates scanned against 1683 advisories, no vulnerabilities |

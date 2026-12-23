@@ -2,12 +2,14 @@ use std::process::Command;
 
 #[test]
 fn validate_detects_generated_dtos_and_compiles_shared_rust_after_confirmation() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-validate-test-{}-{nonce}",
+        ".universal-validate-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let backend = root.join("backend");
@@ -100,12 +102,14 @@ fn validate_detects_generated_dtos_and_compiles_shared_rust_after_confirmation()
 
 #[test]
 fn validate_reports_missing_rust_toolchain_with_a_distinct_exit_code() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-validate-missing-toolchain-{}-{nonce}",
+        ".universal-validate-missing-toolchain-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let shared = root.join("shared");
@@ -142,12 +146,14 @@ fn validate_reports_missing_rust_toolchain_with_a_distinct_exit_code() {
 
 #[test]
 fn validate_compiles_generated_rust_module_crate() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-validate-rust-crate-{}-{nonce}",
+        ".universal-validate-rust-crate-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let backend = root.join("backend");
@@ -231,12 +237,14 @@ fn validate_compiles_generated_rust_module_crate() {
 
 #[test]
 fn validate_builds_go_output_published_under_shared() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-validate-go-shared-{}-{nonce}",
+        ".universal-validate-go-shared-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let shared = root.join("shared");
@@ -296,12 +304,14 @@ fn validate_builds_go_output_published_under_shared() {
 
 #[test]
 fn convert_source_language_selects_one_frontend_in_a_mixed_project() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-source-language-{}-{nonce}",
+        ".universal-source-language-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let source = root.join("source");
@@ -361,6 +371,19 @@ fn convert_source_language_selects_one_frontend_in_a_mixed_project() {
     assert!(String::from_utf8_lossy(&invalid.stderr)
         .contains("expected one of typescript, javascript, python, go"));
 
+    // The option belongs to `convert`; other commands reject it instead of ignoring it.
+    let misplaced = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args(["plan", "--source-language", "go"])
+        .output()
+        .unwrap();
+    assert_eq!(misplaced.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&misplaced.stderr)
+            .contains("--source-language is valid only for `convert`"),
+        "unexpected rejection: {}",
+        String::from_utf8_lossy(&misplaced.stderr)
+    );
+
     for language in ["typescript", "python"] {
         let selected_destination = root.join(format!("generated-{language}"));
         let selected = Command::new(env!("CARGO_BIN_EXE_universal"))
@@ -390,12 +413,14 @@ fn convert_source_language_selects_one_frontend_in_a_mixed_project() {
 
 #[test]
 fn python_validation_does_not_create_bytecode_in_generated_output() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-validate-python-{}-{nonce}",
+        ".universal-validate-python-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let backend = root.join("backend");

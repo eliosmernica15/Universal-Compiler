@@ -603,6 +603,61 @@ fn replacing_a_plugin_retains_the_previous_bundle_for_rollback() {
     assert!(history.is_dir(), "{}", history.display());
     assert_eq!(std::fs::read_dir(&history).unwrap().count(), 1);
 
+    // Rollback is destructive and needs the exact typed confirmation.
+    let unconfirmed = run(
+        &root,
+        state_name,
+        &state_root,
+        &["plugins", "rollback", "fixture-plugin", "--json"],
+    );
+    assert_eq!(unconfirmed.status.code(), Some(2));
+
+    let rolled = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "rollback",
+            "fixture-plugin",
+            "--allow-destructive",
+            "--confirm",
+            "UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED",
+            "--json",
+        ],
+    );
+    assert!(
+        rolled.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rolled.stderr)
+    );
+    let rolled: serde_json::Value = serde_json::from_slice(&rolled.stdout).unwrap();
+    assert_eq!(rolled["status"], "rolled-back");
+    assert_eq!(rolled["plugin"]["version"], "0.1.0");
+
+    // The bundle we rolled back from was retained too: a second rollback is an undo.
+    let forward = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "rollback",
+            "fixture-plugin",
+            "--allow-destructive",
+            "--confirm",
+            "UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED",
+            "--json",
+        ],
+    );
+    assert!(
+        forward.status.success(),
+        "second rollback failed: {}",
+        String::from_utf8_lossy(&forward.stderr)
+    );
+    let forward: serde_json::Value = serde_json::from_slice(&forward.stdout).unwrap();
+    assert_eq!(forward["plugin"]["version"], "0.2.0");
+
     std::fs::remove_dir_all(root).unwrap();
 }
 

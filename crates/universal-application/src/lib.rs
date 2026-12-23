@@ -29,8 +29,9 @@ mod go_backend;
 mod module_conversion;
 mod move_check;
 pub use module_conversion::{
-    is_module_spec, module_targets, ExternalBackend, ExternalFrontend, ModuleConversionResult,
-    ModulePluginSet, ModuleTarget, PluginBundleIdentity,
+    is_module_spec, module_output_disk_entries, module_output_disk_snapshot, module_targets,
+    ExternalBackend, ExternalFrontend, ModuleConversionResult, ModuleOutputDiskEntryInfo,
+    ModuleOutputDiskSnapshot, ModulePluginSet, ModuleTarget, PluginBundleIdentity,
 };
 
 mod dependency_mapping;
@@ -4900,7 +4901,7 @@ mod tests {
         let _ = DTO_EXTRACTION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
         let _ = DTO_GENERATION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
         let snapshots = cache_snapshots();
-        assert_eq!(snapshots.len(), 5);
+        assert_eq!(snapshots.len(), 6);
         let extraction = snapshots
             .iter()
             .find(|snapshot| snapshot.name == "typescript-dto-extraction")
@@ -4922,6 +4923,13 @@ mod tests {
         assert_eq!(module_output.max_entries, 16);
         assert_eq!(module_output.max_bytes, 16 * 1024 * 1024);
         assert!(!module_output.persistent);
+        let module_output_disk = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "module-output-disk")
+            .unwrap();
+        assert_eq!(module_output_disk.max_entries, 64);
+        assert_eq!(module_output_disk.max_bytes, 64 * 1024 * 1024);
+        assert!(module_output_disk.persistent);
         let plan = snapshots
             .iter()
             .find(|snapshot| snapshot.name == "plan")

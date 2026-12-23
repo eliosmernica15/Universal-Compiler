@@ -2,12 +2,14 @@ use std::process::Command;
 
 #[test]
 fn recover_inspects_then_rolls_back_an_interrupted_transaction() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-recover-test-{}-{nonce}",
+        ".universal-recover-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();

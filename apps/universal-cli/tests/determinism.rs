@@ -55,11 +55,16 @@ fn source_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn repeated_conversions_are_byte_identical_and_cache_status_is_reported() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(".universal-det-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-det-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let (first, cold) = run(&root.join("a"));
     let (second, warm) = run(&root.join("b"));

@@ -46,11 +46,16 @@ fn text(output: std::process::Output, who: &str) -> Vec<String> {
 
 #[test]
 fn nullable_parameters_match_node_in_python_and_rust() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(".universal-null-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-null-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
@@ -169,12 +174,16 @@ const PY_SOURCE: &str = "from typing import Optional\n\ndef pick(a: float, b: Op
 
 #[test]
 fn python_is_none_matches_real_python_in_rust() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!(".universal-pynull-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-pynull-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
@@ -243,12 +252,16 @@ const JS_SOURCE: &str = "/**\n * @param {number} a\n * @param {number|null} b\n 
 
 #[test]
 fn jsdoc_nullable_types_match_node_in_python_and_rust() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!(".universal-jsnull-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-jsnull-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();

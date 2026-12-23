@@ -36,9 +36,10 @@ command. Extension-based identification is never presented as parsing or convers
 | Swift | Yes (`.swift`) | No | No | No | IDENTIFIED ONLY. |
 
 One source language per conversion: a project containing several source languages is
-refused (`read_module_sources` in `crates/universal-project/src/lib.rs`). The CLI and MCP
-have no source-language override flag, so mixed-language projects cannot be converted
-through them.
+refused by default (`read_module_sources` in `crates/universal-project/src/lib.rs`). The CLI
+`convert --source-language <typescript|javascript|python|go>` option selects one built-in
+frontend and parses only files of that language, so a mixed-language project can be converted
+one language at a time; the MCP server has no source-language override.
 
 ## 2. Target backends
 
@@ -105,7 +106,7 @@ source spans (`crates/universal-core/src/semantic_ir.rs`).
 |---|---|---|
 | Modules, declarations (function, variable, type/struct/enum/alias, class, interface) | VERIFIED | `universal-core` tests `round_trips_structured_ir_through_json`, `rejects_malformed_or_unknown_ir_fields`, `validates_structured_ir_without_source_compilation`. |
 | Types (primitives, named, array, optional, tuple, function, union, intersection, generic, map, set) | VERIFIED | `round_trips_extended_type_expression_and_statement_nodes`, `round_trips_ordered_map_and_set_expressions_strictly`; map/set are type references, not member operations. |
-| Expressions (literal, identifier, call, binary, member, unary, index, await, length, array, object, map, set, new, conditional, lambda) | VERIFIED | Same round-trip/strict-reader tests; frontend lowering is per-language and partial. |
+| Expressions (literal, identifier, call, binary, member, unary, index, await, length, contains, floor-divide, array, object, map, set, new, conditional, lambda) | VERIFIED | Same round-trip/strict-reader tests; frontend lowering is per-language and partial. |
 | Statements (block, let, expression, return, if, while, assignment, for, for-each, throw, try, switch, break, continue) | VERIFIED | Same round-trip/strict-reader tests. |
 | Operator meaning (`Modulo` floor vs `Remainder` truncating) | VERIFIED | Behavior tests against Python, Node and Go (`SEMANTIC-COMPATIBILITY.md`). |
 | Source spans and source map | VERIFIED | `universal-core` `source_map_lists_every_identified_node_with_its_span`; `frontend_properties.rs::frontend_source_maps_stay_inside_their_sources`. |
@@ -113,7 +114,7 @@ source spans (`crates/universal-core/src/semantic_ir.rs`).
 | Type parameters and bounds (functions, classes, interfaces) | VERIFIED | `frontend_properties.rs` generic tests; rendering differs by target (see below). |
 | Stored-IR schema policy | VERIFIED | Current schema accepted, older invalidated, newer rejected (`stored_ir_policy_applies_to_frontend_output`). |
 | Ownership / mutability beyond local bindings | NOT IMPLEMENTED | Move checking exists in the Rust backend; no full ownership metadata in IR. |
-| TypeScript `new Map`/`new Set` member operations | NOT IMPLEMENTED | Refused (no IR representation for `get`/`set`/`add`/`has`). |
+| TypeScript `new Map`/`new Set` member operations | PARTIAL | `size` and `has(...)` lower to `length`/`contains` (behavior-tested against Node; Go refuses `has` because its map/set types are not represented); `get`/`set`/`add`/`delete`/`clear`, iteration and indexing are refused because the IR cannot represent them. |
 | Pattern matching beyond literal switch cases | NOT IMPLEMENTED | Python literal `match` lowers to `Switch`; richer patterns are refused. |
 
 ## 5. Framework mappings
@@ -173,16 +174,16 @@ Application tests, project scripts, installs and package managers are never run.
 |---|---|---|
 | Frontend scaffold (`frontend/package.json`) | `tsc --noEmit -p tsconfig.json` | Yes |
 | Rust DTO model (`backend/models.rs`, `shared/models.rs`) | `rustc --edition=2021 --crate-type=lib --emit=metadata ... --error-format=json` | Yes |
-| Rust module crate (`backend/Cargo.toml`, `backend/lib.rs`) | none | No - no fixed command is selected; tests compile it instead |
+| Rust module crate (`backend/Cargo.toml`, `backend/lib.rs`) | `rustc --edition=2021 --crate-type=lib ... backend/lib.rs` | Yes (`validate_compiles_generated_rust_module_crate`) |
 | Python backend (`backend/pyproject.toml` or `backend/models.py`) | `python -I -B -c <fixed ast.parse check>` | Yes |
 | Go backend (`backend/go.mod`) | `go build ./...` | Yes |
 
 Execution policy (exact executable, structured argv, allowlisted environment,
 300-second timeout, process-tree termination, 256 KiB output caps, parsed diagnostics)
 is documented in [`TOOLCHAINS.md`](TOOLCHAINS.md). `test_status` is always `not-run`.
-The Go check is selected only from `backend/go.mod`; Go output published under `shared/`
-is not built by `validate --run`. Likewise the Rust check covers DTO `models.rs` files,
-not a generated Rust module crate.
+The Go check is selected from `backend/go.mod` and from Go output published under
+`shared/` (`validate_builds_go_output_published_under_shared`). The Rust check covers
+DTO `models.rs` files and generated Rust module crates.
 
 ## 8. Behavior-test evidence
 
@@ -212,16 +213,16 @@ with a printed notice when it is absent; a skipped test is not evidence.
 | Persisted job, approval and recovery state | PARTIAL | Workspace-scoped MCP job records survive restarts; restore approval is expiring, one-time and action/target-bound, granted only from a local interactive terminal (`mcp_jobs.rs`). |
 | Operation reports and provenance | VERIFIED for scaffold, DTO and module operations | Deterministic manifest, diagnostics, provenance, Markdown report and (for project conversion) `project-inventory.json`; `determinism.rs::repeated_conversions_are_byte_identical_and_cache_status_is_reported`. |
 | Locked dependency SBOM | VERIFIED | `sbom.rs::sbom_command_emits_a_closed_cyclonedx_dependency_graph`; CycloneDX 1.5 from the embedded lockfile, not a per-platform binary SBOM. |
-| Plugin registry | PARTIAL | `universal plugins` lists five built-in records plus installed dynamic plugins; MCP can list and inspect but not install, remove or run conformance. |
+| Plugin registry | PARTIAL | `universal plugins` lists five built-in records plus installed dynamic plugins; install/replace/remove/rollback are local CLI operations with typed confirmations, and MCP can list and inspect but not change or run plugins. |
 | MCP server | PARTIAL | 36 tools, static resources, workflow prompts, SEP-2663 tasks, progress, MRTR elicitation, workspace authorization and independent rmcp-client tests. Destructive operations stay local; no coding-agent integration test. |
 | Toolchain installation | NOT IMPLEMENTED (UNAVAILABLE) | `universal toolchains install` fails closed; owner action documented in `TOOLCHAINS.md`. |
-| Output-file reuse | IMPLEMENTED, TESTED | Bounded in-memory target-output cache with digest verification; a determinism test proves a hit publishes byte-identical output. |
+| Output-file reuse | IMPLEMENTED, TESTED | Bounded in-memory target-output cache backed by a persistent on-disk module-output cache (64 entries / 64 MiB), with digest verification; determinism tests prove a hit publishes byte-identical output and that reuse works across processes. `universal cache stats\|inspect` report both levels. |
 | Coding-agent MCP integration | NOT IMPLEMENTED | Environment-blocked; the independent rmcp client is the current independent evidence. |
 
 ## 10. Platform limitations
 
 - This snapshot's complete baseline is Windows (MSVC) with Rust 1.99.1, Node 24.22.2,
-  Python 3.11.9 and Go 1.27.5: 351 tests, 0 failures, fmt/check/Clippy/`cargo deny`/
+  Python 3.11.9 and Go 1.27.5: 385 tests, 0 failures, fmt/check/Clippy/`cargo deny`/
   `cargo audit` clean (see `docs/implementation/BUILD_PLAN.md`).
 - Earlier Linux checkpoints (Rust 1.97.0) passed 165 tests at the first baseline and 179
   later; Linux and macOS have not been verified at this exact snapshot.

@@ -145,6 +145,10 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 fn state_environment(root: &Path) -> (&'static str, PathBuf) {
     if cfg!(windows) {
         ("LOCALAPPDATA", root.join("state"))
+    } else if cfg!(target_os = "macos") {
+        // macOS does not consult XDG_STATE_HOME: the product uses
+        // HOME/Library/Application Support.
+        ("HOME", root.join("home"))
     } else {
         ("XDG_STATE_HOME", root.join("state"))
     }
@@ -475,8 +479,7 @@ fn approval_challenges_are_action_bound_expiring_and_consumed_once() {
     }
 
     let r = root();
-    let state_root = r.join("state");
-    let state_name = state_environment(&r).0;
+    let (state_name, state_root) = state_environment(&r);
     let destination = r.join("output");
     std::fs::create_dir(&destination).unwrap();
     std::fs::write(destination.join("old.txt"), "old").unwrap();
@@ -576,7 +579,12 @@ fn approval_challenges_are_action_bound_expiring_and_consumed_once() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let approvals = state_root
+    let state_base = if cfg!(target_os = "macos") {
+        state_root.join("Library").join("Application Support")
+    } else {
+        state_root.clone()
+    };
+    let approvals = state_base
         .join("universal")
         .join("approvals-v1")
         .join(&workspace_hash);
