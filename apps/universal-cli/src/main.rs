@@ -69,6 +69,7 @@ enum SourceLanguageSelection {
     JavaScript,
     Python,
     Go,
+    Java,
 }
 
 impl SourceLanguageSelection {
@@ -78,8 +79,9 @@ impl SourceLanguageSelection {
             "javascript" => Ok(Self::JavaScript),
             "python" => Ok(Self::Python),
             "go" => Ok(Self::Go),
+            "java" => Ok(Self::Java),
             other => Err(format!(
-                "unsupported source language `{other}`; expected one of typescript, javascript, python, go"
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java"
             )),
         }
     }
@@ -90,6 +92,7 @@ impl SourceLanguageSelection {
             Self::JavaScript => "javascript",
             Self::Python => "python",
             Self::Go => "go",
+            Self::Java => "java",
         }
     }
 
@@ -104,6 +107,7 @@ impl SourceLanguageSelection {
             Self::JavaScript => matches!(extension, "js" | "mjs"),
             Self::Python => extension == "py",
             Self::Go => extension == "go" && !path.ends_with("_test.go"),
+            Self::Java => extension == "java",
         }
     }
 }
@@ -114,6 +118,7 @@ fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> 
         "JavaScript" => Some(SourceLanguageSelection::JavaScript),
         "Python" => Some(SourceLanguageSelection::Python),
         "Go" => Some(SourceLanguageSelection::Go),
+        "Java" | "Java/Kotlin" => Some(SourceLanguageSelection::Java),
         _ => None,
     }
 }
@@ -228,7 +233,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
@@ -730,7 +735,7 @@ fn compatibility_report(source: &str, target: &str) -> (&'static str, &'static s
     }
     if matches!(
         source.to_ascii_lowercase().as_str(),
-        "javascript" | "js" | "go"
+        "javascript" | "js" | "go" | "java"
     ) && matches!(
         target.to_ascii_lowercase().as_str(),
         "python-dataclasses" | "rust-module" | "go-module"
@@ -762,7 +767,10 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"javascript-modules","target":"go-module","status":"partial"},
         {"source":"go-modules","target":"python-dataclasses","status":"partial"},
         {"source":"go-modules","target":"rust-module","status":"partial"},
-        {"source":"go-modules","target":"go-module","status":"partial"}
+        {"source":"go-modules","target":"go-module","status":"partial"},
+        {"source":"java-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"java-modules","target":"rust-module","status":"partial"},
+        {"source":"java-modules","target":"go-module","status":"partial"}
     ])
 }
 
@@ -787,7 +795,8 @@ fn implemented_frontends() -> serde_json::Value {
         {"id":"typescript","status":"partial","notes":"Exported interfaces, type aliases, enums and typed functions with scope resolution; unsupported constructs block conversion."},
         {"id":"python","status":"partial","notes":"Typed modules, classes, dataclasses, enums and control flow; dynamic constructs are refused with location diagnostics."},
         {"id":"javascript","status":"partial","notes":"JSDoc-typed .js/.mjs through the TypeScript lowering; untyped JavaScript is refused."},
-        {"id":"go","status":"partial","notes":"Typed Go subset with pointer receivers; unsupported constructs block conversion."}
+        {"id":"go","status":"partial","notes":"Typed Go subset with pointer receivers; unsupported constructs block conversion."},
+        {"id":"java","status":"partial","notes":"Typed Java subset (classes, enums, fields, methods, constructors, control flow, primitives and String); packages, imports, generics, inheritance, interfaces, lambdas, arrays, null and exceptions are refused with location diagnostics."}
     ])
 }
 
@@ -2304,6 +2313,9 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
                     "  IR cache: {} | Output cache: {}",
                     result.data.ir_cache_status, result.data.output_cache_status
                 );
+                for decision in &result.data.output_cache_files {
+                    println!("    {decision}");
+                }
                 for file in &result.data.files {
                     println!("  - {file}");
                 }
@@ -4209,7 +4221,7 @@ fn cache_report_value() -> serde_json::Value {
         "policy": {
             "key_material": [
                 "file content digest",
-                "transitive dependency digests (whole-project fingerprint)",
+                "transitive dependency digests (whole-project fingerprint; per module for per-file keys)",
                 "compiler version",
                 "IR schema version and IR version",
                 "frontend/backend plugin identity, version and bundle SHA-256 digest",
@@ -4226,7 +4238,8 @@ fn cache_report_value() -> serde_json::Value {
         "in_process": in_process,
         "in_process_note": "In-memory caches belong to the running process; a CLI invocation starts empty.",
         "plan_cache": universal_application::plan_cache_snapshot(),
-        "module_output_disk": universal_application::module_output_disk_snapshot()
+        "module_output_disk": universal_application::module_output_disk_snapshot(),
+        "module_files_disk": universal_application::module_file_disk_snapshot()
     })
 }
 
@@ -4235,12 +4248,16 @@ fn run_cache_inspect(json: bool) -> Result<(), (i32, String)> {
     let snapshot = universal_application::plan_cache_snapshot();
     let module_output_entries = universal_application::module_output_disk_entries();
     let module_output = universal_application::module_output_disk_snapshot();
+    let module_file_entries = universal_application::module_file_disk_entries();
+    let module_files = universal_application::module_file_disk_snapshot();
     let report = serde_json::json!({
         "schema_version": 1,
         "plan_cache": snapshot,
         "entries": entries,
         "module_output_disk": module_output,
         "module_output_disk_entries": module_output_entries,
+        "module_files_disk": module_files,
+        "module_files_disk_entries": module_file_entries,
     });
     if json {
         print_json(&report);
@@ -4275,6 +4292,23 @@ fn run_cache_inspect(json: bool) -> Result<(), (i32, String)> {
     }
     if module_output_entries.len() > 50 {
         println!("  ... {} more entries", module_output_entries.len() - 50);
+    }
+    println!(
+        "Per-file module cache: {} entries, {} bytes at {} (schema v{}: {})",
+        module_files.entries,
+        module_files.bytes,
+        module_files.root,
+        module_files.schema_version,
+        module_files.schema_status
+    );
+    for entry in module_file_entries.iter().take(50) {
+        println!(
+            "  {} ({} bytes, modified {})",
+            entry.key, entry.bytes, entry.modified_unix_seconds
+        );
+    }
+    if module_file_entries.len() > 50 {
+        println!("  ... {} more entries", module_file_entries.len() - 50);
     }
     Ok(())
 }
@@ -5223,7 +5257,7 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         .any(|index| !components[*index - 1].1)
     {
         println!(
-            "Compatibility warning: semantic frontends currently exist only for TypeScript, Python, JavaScript (JSDoc) and Go source components."
+            "Compatibility warning: semantic frontends currently exist only for TypeScript, Python, JavaScript (JSDoc), Go and Java source components."
         );
         let keep = prompt_line(
             "Continue with the selected convertible components only? [y/N]: ",
@@ -5512,11 +5546,184 @@ fn prompt_line(prompt: &str, default: Option<&str>) -> Result<String, String> {
     Ok(input.to_string())
 }
 
+/// Plugin selections for one MCP conversion job. They are dispatched in the
+/// job's worker thread through the same application services the CLI uses, so
+/// workspace confinement, authorization and approval rules are unchanged.
+#[derive(Clone, Debug, Default)]
+struct ConversionPluginOptions {
+    source_language: Option<SourceLanguageSelection>,
+    frontend_plugin: Option<String>,
+    backend_plugin: Option<String>,
+    dependency_plugin: Option<String>,
+    validator_plugin: Option<String>,
+}
+
+impl ConversionPluginOptions {
+    /// Arguments that round-trip the selection through
+    /// `universal_start_conversion` (used by job retry).
+    fn to_arguments(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut arguments = serde_json::Map::new();
+        if let Some(language) = self.source_language {
+            arguments.insert("source_language".to_string(), language.id().into());
+        }
+        for (name, value) in [
+            ("frontend_plugin", &self.frontend_plugin),
+            ("backend_plugin", &self.backend_plugin),
+            ("dependency_plugin", &self.dependency_plugin),
+            ("validator_plugin", &self.validator_plugin),
+        ] {
+            if let Some(value) = value {
+                arguments.insert(name.to_string(), value.clone().into());
+            }
+        }
+        arguments
+    }
+}
+
+fn optional_job_string(
+    arguments: &serde_json::Value,
+    name: &str,
+) -> Result<Option<String>, serde_json::Value> {
+    match arguments.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+            Ok(Some(value.clone()))
+        }
+        Some(_) => Err(error_value(
+            "invalid_arguments",
+            &format!("{name} must be a non-empty string"),
+        )),
+    }
+}
+
+/// Parses and validates the plugin arguments of a conversion job against its
+/// spec. Pure checks run here; installed-plugin existence is checked by
+/// [`preflight_plugin_selection`] before a job is created.
+fn conversion_plugin_options(
+    arguments: &serde_json::Value,
+    spec: &universal_core::ArchitectureSpec,
+) -> Result<ConversionPluginOptions, serde_json::Value> {
+    let source_language = match optional_job_string(arguments, "source_language")? {
+        Some(value) => Some(
+            SourceLanguageSelection::parse(&value)
+                .map_err(|error| error_value("invalid_arguments", &error))?,
+        ),
+        None => None,
+    };
+    let options = ConversionPluginOptions {
+        source_language,
+        frontend_plugin: optional_job_string(arguments, "frontend_plugin")?,
+        backend_plugin: optional_job_string(arguments, "backend_plugin")?,
+        dependency_plugin: optional_job_string(arguments, "dependency_plugin")?,
+        validator_plugin: optional_job_string(arguments, "validator_plugin")?,
+    };
+    if options.source_language.is_some() && options.frontend_plugin.is_some() {
+        return Err(error_value(
+            "invalid_arguments",
+            "source_language and frontend_plugin both select the source frontend; use only one",
+        ));
+    }
+    if !universal_application::is_module_spec(spec) {
+        if options.source_language.is_some()
+            || options.frontend_plugin.is_some()
+            || options.backend_plugin.is_some()
+            || options.dependency_plugin.is_some()
+            || options.validator_plugin.is_some()
+        {
+            return Err(error_value(
+                "unsupported_job",
+                "source_language, frontend_plugin, backend_plugin, dependency_plugin and validator_plugin are dispatched by module conversion; this DTO conversion has no such stage",
+            ));
+        }
+        return Ok(options);
+    }
+    if let Some(language) = options.source_language {
+        if external_module_plugin_id(spec).is_some() {
+            return Err(error_value(
+                "invalid_arguments",
+                &format!(
+                    "source_language `{}` cannot be combined with an external module backend target",
+                    language.id()
+                ),
+            ));
+        }
+    }
+    match (&options.backend_plugin, external_module_plugin_id(spec)) {
+        (Some(requested), Some(target)) if requested == &target => {}
+        (Some(requested), Some(target)) => {
+            return Err(error_value(
+                "invalid_arguments",
+                &format!(
+                    "backend_plugin `{requested}` does not match the spec's plugin target `{target}`"
+                ),
+            ))
+        }
+        (Some(_), None) => {
+            return Err(error_value(
+                "invalid_arguments",
+                "backend_plugin requires a module spec whose target selects that plugin (framework = \"plugin:<id>\")",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(error_value(
+                "plugin_dispatch_unavailable",
+                "this module spec selects a dynamic backend plugin; pass backend_plugin with the same id to dispatch it",
+            ))
+        }
+        (None, None) => {}
+    }
+    Ok(options)
+}
+
+/// Rejects plugin IDs that are not installed or have the wrong kind before a
+/// job is created, so the caller receives a structured error immediately.
+fn preflight_plugin_selection(options: &ConversionPluginOptions) -> Result<(), serde_json::Value> {
+    let selections = [
+        (options.frontend_plugin.as_deref(), "language_frontend"),
+        (options.backend_plugin.as_deref(), "target_backend"),
+        (options.dependency_plugin.as_deref(), "dependency_mapper"),
+        (options.validator_plugin.as_deref(), "validator"),
+    ];
+    let requested = selections
+        .iter()
+        .filter_map(|(id, kind)| id.map(|id| (id, *kind)))
+        .collect::<Vec<_>>();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let store = plugin_store().map_err(|error| error_value("plugin_store_failed", &error))?;
+    let plugins = store
+        .discover()
+        .map_err(|error| error_value("plugin_store_failed", &error.to_string()))?;
+    for (id, expected_kind) in requested {
+        match plugins.iter().find(|plugin| plugin.manifest.id == id) {
+            Some(plugin) if plugin.manifest.kind == expected_kind => {}
+            Some(plugin) => {
+                return Err(error_value(
+                    "plugin_kind_mismatch",
+                    &format!(
+                        "plugin `{id}` is a {} but {expected_kind} was requested",
+                        plugin.manifest.kind
+                    ),
+                ))
+            }
+            None => {
+                return Err(error_value(
+                    "plugin_not_found",
+                    &format!("plugin `{id}` is not installed"),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 struct McpJob {
     id: String,
     task_id: Option<String>,
     plan_id: Option<String>,
     spec_toml: String,
+    plugin_options: ConversionPluginOptions,
     workspace: PathBuf,
     owner_process_id: u32,
     source: PathBuf,
@@ -5651,6 +5858,7 @@ struct McpJobExecution {
     active_jobs: Arc<AtomicUsize>,
     id: String,
     workspace: PathBuf,
+    plugin_options: ConversionPluginOptions,
 }
 
 impl Drop for ActiveMcpJobGuard {
@@ -5861,6 +6069,7 @@ fn run_conversion_job(
         active_jobs,
         id,
         workspace,
+        plugin_options,
     } = execution;
     let _active_guard = ActiveMcpJobGuard {
         active_jobs,
@@ -5987,12 +6196,105 @@ fn run_conversion_job(
     let publish_progress = progress.clone();
     let conversion: Result<serde_json::Value, universal_application::ApplicationError> =
         if universal_application::is_module_spec(&spec) {
+            // Plugin handles live only in this worker thread: they are created
+            // here, used here, and dropped here. IDs were validated before the
+            // job was created, but the workspace can change in between, so a
+            // dispatch failure fails the job with a structured error.
+            let frontend: Option<Box<dyn universal_application::ExternalFrontend>> = match (
+                &plugin_options.source_language,
+                &plugin_options.frontend_plugin,
+            ) {
+                (_, Some(plugin_id)) => match dynamic_frontend(plugin_id) {
+                    Ok(frontend) => Some(Box::new(frontend)),
+                    Err(error) => {
+                        complete_mcp_job(
+                            &registry,
+                            &id,
+                            "failed",
+                            None,
+                            Some(mcp_job_error("plugin_dispatch_failed", &error)),
+                        );
+                        return;
+                    }
+                },
+                (Some(language), None) => Some(Box::new(SourceLanguageFrontend::new(*language))),
+                (None, None) => None,
+            };
+            let resolver = match &plugin_options.dependency_plugin {
+                Some(plugin_id) => match dynamic_dependency_resolver(plugin_id) {
+                    Ok(resolver) => Some(resolver),
+                    Err(error) => {
+                        complete_mcp_job(
+                            &registry,
+                            &id,
+                            "failed",
+                            None,
+                            Some(mcp_job_error("plugin_dispatch_failed", &error)),
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let validator = match &plugin_options.validator_plugin {
+                Some(plugin_id) => match dynamic_validator(plugin_id) {
+                    Ok(validator) => Some(validator),
+                    Err(error) => {
+                        complete_mcp_job(
+                            &registry,
+                            &id,
+                            "failed",
+                            None,
+                            Some(mcp_job_error("plugin_dispatch_failed", &error)),
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let backend = match &plugin_options.backend_plugin {
+                Some(plugin_id) => match dynamic_backend(plugin_id) {
+                    Ok(backend) => Some(backend),
+                    Err(error) => {
+                        complete_mcp_job(
+                            &registry,
+                            &id,
+                            "failed",
+                            None,
+                            Some(mcp_job_error("plugin_dispatch_failed", &error)),
+                        );
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let plugins = universal_application::ModulePluginSet {
+                frontend: frontend.as_deref(),
+                backend: backend
+                    .as_ref()
+                    .map(|backend| backend as &dyn universal_application::ExternalBackend),
+                dependency_resolver: resolver.as_ref().map(|resolver| {
+                    resolver as &dyn universal_application::ExternalDependencyResolver
+                }),
+                validator: validator
+                    .as_ref()
+                    .map(|validator| validator as &dyn universal_application::ExternalValidator),
+                bundle_identity: universal_application::PluginBundleIdentity {
+                    dependency_resolver: resolver
+                        .as_ref()
+                        .map(|resolver| resolver.bundle_digest.as_str()),
+                    validator: validator
+                        .as_ref()
+                        .map(|validator| validator.bundle_digest.as_str()),
+                },
+            };
             UniversalApplication
-                .convert_typescript_module_for_spec_cancellable_with_fingerprint(
+                .convert_typescript_module_for_spec_cancellable_with_fingerprint_and_plugins(
                     &source,
                     &spec,
                     &destination,
                     &plan.data.source_fingerprint,
+                    plugins,
                     || {
                         cancel_requested.load(Ordering::Acquire)
                             || mcp_job_cache_cancelled(&workspace, &publish_id)
@@ -6018,6 +6320,9 @@ fn run_conversion_job(
                         "target": data.target,
                         "dto_count": data.declaration_count,
                         "files": data.files,
+                        "ir_cache_status": data.ir_cache_status,
+                        "output_cache_status": data.output_cache_status,
+                        "output_cache_files": data.output_cache_files,
                         "build_status": data.build_status,
                         "test_status": data.test_status,
                         "diagnostics": result.diagnostics,
@@ -6670,13 +6975,12 @@ impl McpServer {
         if let Err(error) = UniversalApplication.validate_conversion_spec(&spec) {
             return error_value("unsupported_job", &error.to_string());
         }
-        if universal_application::is_module_spec(&spec)
-            && external_module_plugin_id(&spec).is_some()
-        {
-            return error_value(
-                "plugin_dispatch_unavailable",
-                "MCP conversion jobs cannot dispatch dynamic backend plugins; use `universal convert` with the plugin in the local CLI",
-            );
+        let plugin_options = match conversion_plugin_options(arguments, &spec) {
+            Ok(options) => options,
+            Err(error) => return error,
+        };
+        if let Err(error) = preflight_plugin_selection(&plugin_options) {
+            return error;
         }
         let source = match self
             .resolve_allowed_path(arguments.get("source").and_then(|value| value.as_str()))
@@ -6727,6 +7031,7 @@ impl McpServer {
             task_id,
             plan_id: None,
             spec_toml: toml.to_string(),
+            plugin_options: plugin_options.clone(),
             workspace: self.allowed_root.clone(),
             owner_process_id: std::process::id(),
             source: source.clone(),
@@ -6793,6 +7098,7 @@ impl McpServer {
         let worker_cancel = cancel_requested.clone();
         let worker_destination = destination.clone();
         let destination_display = destination.to_string_lossy().to_string();
+        let worker_plugins = plugin_options;
         let spawn = std::thread::Builder::new()
             .name(format!("universal-{job_id}"))
             .spawn(move || {
@@ -6802,6 +7108,7 @@ impl McpServer {
                         active_jobs,
                         id: worker_id,
                         workspace: worker_workspace,
+                        plugin_options: worker_plugins,
                     },
                     source,
                     spec,
@@ -6992,12 +7299,13 @@ impl McpServer {
         let Some(id) = arguments.get("job_id").and_then(|value| value.as_str()) else {
             return error_value("invalid_arguments", "job_id is required as a string");
         };
-        let (source, destination, spec_toml) = match self.jobs.lock() {
+        let (source, destination, spec_toml, plugin_options) = match self.jobs.lock() {
             Ok(jobs) => match jobs.get(id) {
                 Some(job) if job.status == "failed" && job.phase == "complete" => (
                     job.source.clone(),
                     job.destination.clone(),
                     job.spec_toml.clone(),
+                    job.plugin_options.clone(),
                 ),
                 Some(_) => {
                     return error_value(
@@ -7011,13 +7319,18 @@ impl McpServer {
                 return error_value("job_registry_failed", "MCP job registry lock was poisoned")
             }
         };
-        self.start_conversion_job(&serde_json::json!({
-            "source": source.to_string_lossy(),
-            "output": destination.strip_prefix(&self.allowed_root)
+        let mut arguments = plugin_options.to_arguments();
+        arguments.insert("source".to_string(), source.to_string_lossy().into());
+        arguments.insert(
+            "output".to_string(),
+            destination
+                .strip_prefix(&self.allowed_root)
                 .unwrap_or(&destination)
-                .to_string_lossy(),
-            "toml": spec_toml
-        }))
+                .to_string_lossy()
+                .into(),
+        );
+        arguments.insert("toml".to_string(), spec_toml.into());
+        self.start_conversion_job(&serde_json::Value::Object(arguments))
     }
 
     fn cancel_job(&self, arguments: &serde_json::Value) -> serde_json::Value {
@@ -7981,6 +8294,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::JavaScript => "builtin-javascript",
             SourceLanguageSelection::Python => "builtin-python",
             SourceLanguageSelection::Go => "builtin-go",
+            SourceLanguageSelection::Java => "builtin-java",
         }
     }
 
@@ -8008,6 +8322,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
                 universal_project::extract_python_semantic_ir(&selected)
             }
             SourceLanguageSelection::Go => universal_project::extract_go_semantic_ir(&selected),
+            SourceLanguageSelection::Java => universal_project::extract_java_semantic_ir(&selected),
         };
         extracted.map_err(|error| error.to_string())
     }
@@ -8634,8 +8949,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_start_conversion",
-            "description":"Start a bounded background conversion into a new directory under the MCP startup root. DTO and semantic module conversion specs are supported. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576}},"additionalProperties":false}
+            "description":"Start a bounded background conversion into a new directory under the MCP startup root. DTO and semantic module conversion specs are supported. Module conversion can dispatch a source language and installed frontend, backend, dependency-resolver and validator plugins through the same application services as the CLI. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",
@@ -8979,9 +9294,10 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     {"id":"javascript","extensions":[".js",".mjs"],"syntax_parser":true,"semantic_frontend":"partial (JSDoc-typed)"},
                     {"id":"python","extensions":[".py"],"syntax_parser":true,"semantic_frontend":"partial"},
                     {"id":"go","extensions":[".go"],"syntax_parser":true,"semantic_frontend":"partial"},
+                    {"id":"java","extensions":[".java"],"syntax_parser":true,"semantic_frontend":"partial"},
                     {"id":"rust","extensions":[".rs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"swift","extensions":[".swift"],"syntax_parser":false,"semantic_frontend":false},
-                    {"id":"java-kotlin","extensions":[".java",".kt"],"syntax_parser":false,"semantic_frontend":false},
+                    {"id":"kotlin","extensions":[".kt"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"csharp","extensions":[".cs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"c","extensions":[".c",".h"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"cpp","extensions":[".cpp",".cc",".cxx",".hpp"],"syntax_parser":false,"semantic_frontend":false}
@@ -10162,6 +10478,7 @@ mod tests {
             task_id: None,
             plan_id: None,
             spec_toml: String::new(),
+            plugin_options: ConversionPluginOptions::default(),
             workspace: root.clone(),
             owner_process_id: std::process::id(),
             source: PathBuf::from("source"),
@@ -10224,6 +10541,7 @@ mod tests {
             id: job_id.to_string(),
             task_id: None,
             plan_id: Some("plan-id".to_string()),
+            plugin_options: ConversionPluginOptions::default(),
             spec_toml: "private conversion config".to_string(),
             workspace: workspace.clone(),
             owner_process_id: 0,
@@ -10277,6 +10595,7 @@ mod tests {
         let live_job = McpJob {
             id: "mcp-live-job".to_string(),
             task_id: None,
+            plugin_options: ConversionPluginOptions::default(),
             plan_id: None,
             spec_toml: String::new(),
             workspace: workspace.clone(),
@@ -10324,6 +10643,7 @@ mod tests {
                 "queued-job".to_string(),
                 McpJob {
                     id: "queued-job".to_string(),
+                    plugin_options: ConversionPluginOptions::default(),
                     task_id: None,
                     plan_id: None,
                     spec_toml: String::new(),
@@ -10536,6 +10856,87 @@ mod tests {
         assert!(!root.join("generated").exists());
         cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conversion_plugin_arguments_are_validated_against_the_spec() {
+        let module_spec = validate_and_parse(
+            "schema_version = 1\n[project]\nname = \"plugin-args\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"rust\"\nframework = \"module\"\nplatform = \"library\"\n[output]\nstrategy = \"new-directory\"\n",
+        )
+        .unwrap();
+        let dto_spec = validate_and_parse(
+            "schema_version = 1\n[project]\nname = \"plugin-args\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"rust\"\nplatform = \"library\"\n[output]\nstrategy = \"new-directory\"\n",
+        )
+        .unwrap();
+
+        let options = conversion_plugin_options(
+            &serde_json::json!({
+                "source_language":"python",
+                "dependency_plugin":"resolver",
+                "validator_plugin":"validator"
+            }),
+            &module_spec,
+        )
+        .unwrap();
+        assert_eq!(
+            options.source_language,
+            Some(SourceLanguageSelection::Python)
+        );
+        assert_eq!(options.dependency_plugin.as_deref(), Some("resolver"));
+        assert_eq!(options.validator_plugin.as_deref(), Some("validator"));
+
+        for (arguments, spec, expected) in [
+            (
+                serde_json::json!({"source_language":"python","frontend_plugin":"frontend"}),
+                &module_spec,
+                "invalid_arguments",
+            ),
+            (
+                serde_json::json!({"source_language":"cobol"}),
+                &module_spec,
+                "invalid_arguments",
+            ),
+            (
+                serde_json::json!({"frontend_plugin":""}),
+                &module_spec,
+                "invalid_arguments",
+            ),
+            (
+                serde_json::json!({"source_language":"python"}),
+                &dto_spec,
+                "unsupported_job",
+            ),
+            (
+                serde_json::json!({"validator_plugin":"validator"}),
+                &dto_spec,
+                "unsupported_job",
+            ),
+            (
+                serde_json::json!({"backend_plugin":"backend"}),
+                &module_spec,
+                "invalid_arguments",
+            ),
+        ] {
+            let error = conversion_plugin_options(&arguments, spec).unwrap_err();
+            assert_eq!(error["code"], expected, "{arguments}: {error}");
+        }
+
+        let plugin_spec = validate_and_parse(
+            "schema_version = 1\n[project]\nname = \"plugin-args\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"python\"\nframework = \"plugin:fixture-plugin\"\n[output]\nstrategy = \"new-directory\"\n",
+        )
+        .unwrap();
+        let mismatched = conversion_plugin_options(
+            &serde_json::json!({"backend_plugin":"other-plugin"}),
+            &plugin_spec,
+        )
+        .unwrap_err();
+        assert_eq!(mismatched["code"], "invalid_arguments");
+        let matched = conversion_plugin_options(
+            &serde_json::json!({"backend_plugin":"fixture-plugin"}),
+            &plugin_spec,
+        )
+        .unwrap();
+        assert_eq!(matched.backend_plugin.as_deref(), Some("fixture-plugin"));
     }
 
     #[test]

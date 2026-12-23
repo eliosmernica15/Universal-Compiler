@@ -190,6 +190,31 @@ real Go toolchain in `apps/universal-cli/tests/go_frontend.rs`. The Python, Rust
 backends now also accept `and`/`or` when both operands are provably boolean, and grouped
 empty `switch` cases (Python and Rust).
 
+## Java source language
+
+Java is parsed with Tree-sitter Java in-process (no JDK is invoked by the compiler) and
+lowered to the same IR, so the supported subset converts to Python, Rust and Go. Accepted:
+a flat project of `class` declarations (fields, one constructor, instance methods,
+`static` methods as module functions) and payload-free `enum` constants; `int`/`long`,
+`double`, `boolean`, `String` and project class types; `static final` literal constants;
+typed locals with initializers (`final` included), `if`/`else`, `while`, three-clause `for`,
+`return`, `break`, `continue`, `=`, `+=`, `-=`, `*=`, `++`/`--` statements; arithmetic,
+comparison, `&&`/`||`/`!`, calls, `new`, field access, `this`, and `==`/`!=` on
+payload-free enums. A constructor whose body only copies same-named parameters into fields
+is folded to an empty body because every backend initializes fields from constructor
+parameters.
+
+Refused with file:line:column (nothing is published): `package` and imports, interfaces,
+records, annotations, nested types, generics, inheritance, `abstract` classes, lambdas,
+`try`/`catch`/`throw`, arrays, `null`, `byte`/`short`/`char`/`float`, casts, `switch`,
+ternaries, `instanceof`, labeled statements, `do`/`while`, the enhanced `for`, implicit
+numeric widening between `int` and `double`, integer `/` (Java truncates toward zero),
+`String` `==`/`!=` (Java compares references), field initializers, non-`final` static
+fields, overloads, and `continue` in a `for` that has an update clause. Java integers wrap
+on overflow while the backends fail loudly; programs that stay in range behave identically.
+Verified against the real JDK (`javac`/`java`) in
+`apps/universal-cli/tests/java_frontend.rs`; refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

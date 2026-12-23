@@ -1,4 +1,5 @@
-use serde::{ser::SerializeStruct, Serialize, Serializer};
+use serde::de::{Error as DeError, MapAccess, Visitor};
+use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 pub const PLUGIN_API_VERSION: u32 = 1;
@@ -89,6 +90,151 @@ impl Serialize for PluginTrust {
             Self::BuiltIn => "built_in",
             Self::ThirdParty => "third_party",
         })
+    }
+}
+
+/// Algorithm identifier of the only supported bundle signature: Ed25519
+/// (RFC 8032).
+pub const PLUGIN_SIGNATURE_ALGORITHM: &str = "ed25519";
+/// Hex length of a plugin key id (SHA-256 of the raw public key).
+pub const PLUGIN_KEY_ID_HEX_LENGTH: usize = 64;
+/// Hex length of a raw Ed25519 public key (32 bytes).
+pub const PLUGIN_PUBLIC_KEY_HEX_LENGTH: usize = 64;
+/// Hex length of a raw Ed25519 signature (64 bytes).
+pub const PLUGIN_SIGNATURE_HEX_LENGTH: usize = 128;
+
+/// Detached Ed25519 signature over a plugin bundle's signing digest.
+///
+/// `key_id` is the lowercase hex SHA-256 of the 32-byte `public_key`, so a
+/// publisher key can be named in policy without repeating the whole key. A
+/// signature proves possession of the private key; it only proves publisher
+/// authenticity when the verifier already trusts `public_key`. It is not a
+/// substitute for a bundle digest: the digest detects substitution of the
+/// signed bytes, the signature identifies who approved them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSignature {
+    pub algorithm: String,
+    pub key_id: String,
+    pub public_key: String,
+    pub signature: String,
+}
+
+impl PluginSignature {
+    /// Check the algorithm and the exact lowercase-hex encoding of every
+    /// field. This does not verify the signature or that the key is trusted.
+    pub fn validate_format(&self) -> Result<(), PluginError> {
+        if self.algorithm != PLUGIN_SIGNATURE_ALGORITHM {
+            return Err(PluginError::Unsupported(format!(
+                "signature algorithm `{}` is not supported (expected `{PLUGIN_SIGNATURE_ALGORITHM}`)",
+                self.algorithm
+            )));
+        }
+        for (field, value, expected) in [
+            ("key_id", self.key_id.as_str(), PLUGIN_KEY_ID_HEX_LENGTH),
+            (
+                "public_key",
+                self.public_key.as_str(),
+                PLUGIN_PUBLIC_KEY_HEX_LENGTH,
+            ),
+            (
+                "signature",
+                self.signature.as_str(),
+                PLUGIN_SIGNATURE_HEX_LENGTH,
+            ),
+        ] {
+            if value.len() != expected || !is_lowercase_hex(value) {
+                return Err(PluginError::InvalidInput(format!(
+                    "signature {field} must be {expected} lowercase hex characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+impl Serialize for PluginSignature {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("PluginSignature", 4)?;
+        state.serialize_field("algorithm", &self.algorithm)?;
+        state.serialize_field("key_id", &self.key_id)?;
+        state.serialize_field("public_key", &self.public_key)?;
+        state.serialize_field("signature", &self.signature)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginSignature {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SignatureVisitor;
+
+        const FIELDS: &[&str] = &["algorithm", "key_id", "public_key", "signature"];
+
+        impl<'de> Visitor<'de> for SignatureVisitor {
+            type Value = PluginSignature;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a plugin signature object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<PluginSignature, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut algorithm: Option<String> = None;
+                let mut key_id: Option<String> = None;
+                let mut public_key: Option<String> = None;
+                let mut signature: Option<String> = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "algorithm" => {
+                            if algorithm.is_some() {
+                                return Err(A::Error::duplicate_field("algorithm"));
+                            }
+                            algorithm = Some(map.next_value()?);
+                        }
+                        "key_id" => {
+                            if key_id.is_some() {
+                                return Err(A::Error::duplicate_field("key_id"));
+                            }
+                            key_id = Some(map.next_value()?);
+                        }
+                        "public_key" => {
+                            if public_key.is_some() {
+                                return Err(A::Error::duplicate_field("public_key"));
+                            }
+                            public_key = Some(map.next_value()?);
+                        }
+                        "signature" => {
+                            if signature.is_some() {
+                                return Err(A::Error::duplicate_field("signature"));
+                            }
+                            signature = Some(map.next_value()?);
+                        }
+                        other => return Err(A::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+                Ok(PluginSignature {
+                    algorithm: algorithm.ok_or_else(|| A::Error::missing_field("algorithm"))?,
+                    key_id: key_id.ok_or_else(|| A::Error::missing_field("key_id"))?,
+                    public_key: public_key.ok_or_else(|| A::Error::missing_field("public_key"))?,
+                    signature: signature.ok_or_else(|| A::Error::missing_field("signature"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("PluginSignature", FIELDS, SignatureVisitor)
     }
 }
 
@@ -713,6 +859,44 @@ mod tests {
         ] {
             assert!(validate_project_snapshot(&ProjectSnapshot { files }).is_err());
         }
+    }
+
+    #[test]
+    fn validates_signature_format_and_round_trips_through_json() {
+        let signature = PluginSignature {
+            algorithm: PLUGIN_SIGNATURE_ALGORITHM.to_string(),
+            key_id: "a".repeat(PLUGIN_KEY_ID_HEX_LENGTH),
+            public_key: "b".repeat(PLUGIN_PUBLIC_KEY_HEX_LENGTH),
+            signature: "c".repeat(PLUGIN_SIGNATURE_HEX_LENGTH),
+        };
+        signature.validate_format().unwrap();
+        let json = serde_json::to_value(&signature).unwrap();
+        assert_eq!(json["algorithm"], "ed25519");
+        let parsed: PluginSignature = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, signature);
+
+        let mut invalid = signature.clone();
+        invalid.algorithm = "rsa".to_string();
+        assert!(matches!(
+            invalid.validate_format(),
+            Err(PluginError::Unsupported(_))
+        ));
+
+        for mutation in [
+            |value: &mut PluginSignature| value.key_id = "A".repeat(PLUGIN_KEY_ID_HEX_LENGTH),
+            |value: &mut PluginSignature| value.public_key.truncate(62),
+            |value: &mut PluginSignature| value.signature = "z".repeat(PLUGIN_SIGNATURE_HEX_LENGTH),
+        ] {
+            let mut invalid = signature.clone();
+            mutation(&mut invalid);
+            assert!(invalid.validate_format().is_err());
+        }
+
+        // Unknown fields are rejected instead of ignored.
+        assert!(serde_json::from_str::<PluginSignature>(
+            r#"{"algorithm":"ed25519","key_id":"aa","public_key":"bb","signature":"cc","extra":1}"#
+        )
+        .is_err());
     }
 
     #[test]

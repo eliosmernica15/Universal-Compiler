@@ -13,8 +13,10 @@ use universal_core::{
 use walkdir::WalkDir;
 
 mod go_semantic;
+mod java_semantic;
 mod javascript_jsdoc;
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
+pub use java_semantic::{extract_java_semantic_ir, read_java_sources};
 mod typescript_semantic;
 pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
 
@@ -112,6 +114,7 @@ pub enum SourceLanguage {
     TypeScript,
     Python,
     Go,
+    Java,
 }
 
 impl SourceLanguage {
@@ -120,6 +123,7 @@ impl SourceLanguage {
             Self::TypeScript => "typescript",
             Self::Python => "python",
             Self::Go => "go",
+            Self::Java => "java",
         }
     }
 }
@@ -132,10 +136,12 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let typescript = read_typescript_sources(path)?;
     let python = read_python_sources(path)?;
     let go = read_go_sources(path)?;
+    let java = read_java_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
         (SourceLanguage::Go, go),
+        (SourceLanguage::Java, java),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -143,7 +149,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python or Go source files were found".to_string(),
+            "no TypeScript, Python, Go or Java source files were found".to_string(),
         )),
         1 => Ok(present.remove(0)),
         _ => Err(ProjectError::Unsupported(

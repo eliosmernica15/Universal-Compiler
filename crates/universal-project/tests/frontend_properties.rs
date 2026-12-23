@@ -7,7 +7,8 @@
 use proptest::prelude::*;
 use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
-    extract_go_semantic_ir, extract_python_semantic_ir, extract_typescript_semantic_ir,
+    extract_go_semantic_ir, extract_java_semantic_ir, extract_python_semantic_ir,
+    extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -21,6 +22,10 @@ class Status(Enum):\n    OPEN = auto()\n\n\
 def total_of(value: int) -> int:\n    total: int = 0\n    while value > 0:\n        total = total + value\n        value = value - 1\n    return total\n";
 
 const GO_SEED: &str = "package p\n\nconst Scale float64 = 2.5\n\ntype Box struct {\n\tn int64\n}\n\nfunc (b *Box) Bump(by int64) int64 {\n\tb.n += by\n\treturn b.n\n}\n\nfunc Sum(limit int64) int64 {\n\tt := int64(0)\n\tfor i := int64(0); i < limit; i++ {\n\t\tt += i\n\t}\n\tswitch t {\n\tcase 1, 2:\n\t\treturn 3\n\tdefault:\n\t\treturn t\n\t}\n}\n";
+
+const JAVA_SEED: &str = "enum Color { RED, GREEN }\n\n\
+class Counter {\n    private int total;\n    private int step;\n\n    Counter(int total, int step) {\n        this.total = total;\n        this.step = step;\n    }\n\n    int bump() {\n        this.total = this.total + this.step;\n        return this.total;\n    }\n}\n\n\
+class Calc {\n    static final double Scale = 2.5;\n\n    static int fib(int n) {\n        int a = 0;\n        int b = 1;\n        for (int i = 0; i < n; i++) {\n            int next = a + b;\n            a = b;\n            b = next;\n        }\n        return a;\n    }\n\n    static double area(double w, double h) {\n        return w * h * Scale;\n    }\n\n    static int classify(int n) {\n        if (n == 1) {\n            return 10;\n        } else if (n == 2) {\n            return 20;\n        } else {\n            return -1;\n        }\n    }\n\n    static int sumTo(int n) {\n        int total = 0;\n        while (n > 0) {\n            total += n;\n            n--;\n        }\n        return total;\n    }\n\n    static Color pick(int n) {\n        if (n > 0) {\n            return Color.RED;\n        }\n        return Color.GREEN;\n    }\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -92,10 +97,27 @@ proptest! {
     }
 
     #[test]
+    fn java_never_panics_and_is_deterministic(
+        start in 0usize..600, len in 0usize..24, insert in "\\PC{0,16}"
+    ) {
+        let source = mutate(JAVA_SEED, start, len, &insert);
+        let input = vec![("m.java".to_string(), source.clone().into_bytes())];
+        let first = extract_java_semantic_ir(&input);
+        let second = extract_java_semantic_ir(&input);
+        prop_assert_eq!(first.is_ok(), second.is_ok());
+        if let (Ok(a), Ok(b)) = (first, second) {
+            prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+            check_ir(&a);
+            check_source_map(&a, "m.java", &source);
+        }
+    }
+
+    #[test]
     fn arbitrary_bytes_never_panic_either_frontend(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
         let _ = extract_typescript_semantic_ir(&[("m.ts".to_string(), bytes.clone())]);
         let _ = extract_python_semantic_ir(&[("m.py".to_string(), bytes.clone())]);
-        let _ = extract_go_semantic_ir(&[("m.go".to_string(), bytes)]);
+        let _ = extract_go_semantic_ir(&[("m.go".to_string(), bytes.clone())]);
+        let _ = extract_java_semantic_ir(&[("m.java".to_string(), bytes)]);
     }
 }
 
@@ -110,6 +132,9 @@ fn seed_programs_extract_valid_ir() {
     let go = extract_go_semantic_ir(&[("m.go".to_string(), GO_SEED.as_bytes().to_vec())])
         .expect("Go seed must be supported");
     check_ir(&go);
+    let java = extract_java_semantic_ir(&[("m.java".to_string(), JAVA_SEED.as_bytes().to_vec())])
+        .expect("Java seed must be supported");
+    check_ir(&java);
 }
 
 #[test]
@@ -569,6 +594,21 @@ fn deeply_nested_go_input_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn deeply_nested_java_input_does_not_overflow_the_stack() {
+    for depth in [200usize, 5_000, 50_000] {
+        let expression = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let source = format!("class A {{ static int f() {{ return {expression}; }} }}\n");
+        // Either a clean refusal or a valid IR; never a crash.
+        let _ = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || extract_java_semantic_ir(&[("m.java".to_string(), source.into_bytes())]))
+            .unwrap()
+            .join()
+            .expect("Java frontend must not overflow the stack");
+    }
+}
+
+#[test]
 fn deeply_nested_typescript_and_python_do_not_overflow_the_stack() {
     for depth in [200usize, 5_000, 50_000] {
         let expression = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
@@ -619,12 +659,18 @@ fn check_source_map(ir: &SemanticIr, path: &str, source: &str) {
 
 #[test]
 fn frontend_source_maps_stay_inside_their_sources() {
-    for (kind, source) in [("ts", TS_SEED), ("py", PY_SEED), ("go", GO_SEED)] {
+    for (kind, source) in [
+        ("ts", TS_SEED),
+        ("py", PY_SEED),
+        ("go", GO_SEED),
+        ("java", JAVA_SEED),
+    ] {
         let path = format!("m.{kind}");
         let input = vec![(path.clone(), source.as_bytes().to_vec())];
         let ir = match kind {
             "go" => extract_go_semantic_ir(&input),
             "py" => extract_python_semantic_ir(&input),
+            "java" => extract_java_semantic_ir(&input),
             _ => extract_typescript_semantic_ir(&input),
         }
         .expect("seed must extract");
@@ -858,6 +904,119 @@ fn javascript_requires_jsdoc_types_and_esm() {
 }
 
 #[test]
+fn java_support_profile_is_explicit() {
+    // Positive: classes, an enum, fields, a folded constructor, methods, loops.
+    let ir = extract_java_semantic_ir(&[("m.java".to_string(), JAVA_SEED.as_bytes().to_vec())])
+        .expect("the Java seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("import", "import java.util.List;\nclass A {}\n"),
+        ("package", "package p;\nclass A {}\n"),
+        ("generic class", "class Box<T> { T value; }\n"),
+        ("inheritance", "class A {}\nclass B extends A {}\n"),
+        ("interface", "interface I { int f(); }\n"),
+        (
+            "lambda",
+            "class A { static int f() { int x = (y) -> y; return x; } }\n",
+        ),
+        (
+            "try",
+            "class A { static int f() { try { return 1; } finally { } } }\n",
+        ),
+        (
+            "array",
+            "class A { static int f(int[] xs) { return 1; } }\n",
+        ),
+        ("float", "class A { static float f() { return 1.0f; } }\n"),
+        ("char", "class A { static char f() { return 'a'; } }\n"),
+        ("null", "class A { static String f() { return null; } }\n"),
+        (
+            "string equality",
+            "class A { static boolean f(String a, String b) { return a == b; } }\n",
+        ),
+        (
+            "integer division",
+            "class A { static int f(int a, int b) { return a / b; } }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "class A { static double f(int a) { return a + 1.5; } }\n",
+        ),
+        (
+            "cast",
+            "class A { static double f(int a) { return (double) a; } }\n",
+        ),
+        (
+            "switch",
+            "class A { static int f(int n) { switch (n) { case 1: return 1; } return 0; } }\n",
+        ),
+        ("annotation", "@Deprecated\nclass A {}\n"),
+    ] {
+        let result =
+            extract_java_semantic_ir(&[("m.java".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn java_constructor_folding_and_enum_members_are_structural() {
+    let source = "enum Color { RED, GREEN }\n\
+class Point {\n    private int x;\n\n    Point(int x) {\n        this.x = x;\n    }\n\n    int doubled() {\n        return x * 2;\n    }\n}\n\
+class Use {\n    static Color pick(int n) {\n        if (n > 0) { return Color.RED; }\n        return Color.GREEN;\n    }\n\n    static int viaClass(int x) {\n        Point p = new Point(x);\n        return p.doubled();\n    }\n}\n";
+    let ir = extract_java_semantic_ir(&[("m.java".to_string(), source.as_bytes().to_vec())])
+        .expect("supported Java");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    let declarations = json["modules"][0]["declarations"].as_array().unwrap();
+    // Pure `this.x = x;` initialization folds away: backends initialize fields
+    // from constructor parameters.
+    let point = declarations
+        .iter()
+        .find(|declaration| declaration["name"] == "Point")
+        .unwrap();
+    let constructor = point["kind"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["name"] == "constructor")
+        .unwrap();
+    assert_eq!(
+        constructor["kind"]["body"]["kind"]["statements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    // An implicit field read lowers to `this.x`, and enum members reference
+    // the enum declaration.
+    let text = json.to_string();
+    assert!(text.contains("\"member\":\"x\""));
+    assert!(text.contains("\"member\":\"RED\""));
+    assert!(text.contains("module::m.java::enum::Color"));
+
+    // A constructor that computes keeps its body for the targets to judge.
+    let non_pure =
+        "class P {\n    private int x;\n\n    P(int x) {\n        this.x = x + 1;\n    }\n}\n";
+    let ir =
+        extract_java_semantic_ir(&[("m.java".to_string(), non_pure.as_bytes().to_vec())]).unwrap();
+    let json = serde_json::to_value(&ir).unwrap();
+    let constructor = json["modules"][0]["declarations"][0]["kind"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| member["name"] == "constructor")
+        .unwrap();
+    assert_eq!(
+        constructor["kind"]["body"]["kind"]["statements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn python_literal_match_lowers_to_switch_and_dynamic_patterns_are_refused() {
     let source = "def classify(n: int) -> int:\n    match n:\n        case 1:\n            return 10\n        case 2.5:\n            return 25\n        case \"x\":\n            return 3\n        case _:\n            return 0\n";
     let ir = extract_python_semantic_ir(&[("m.py".to_string(), source.as_bytes().to_vec())])
@@ -1045,6 +1204,10 @@ fn frontends_scale_roughly_linearly_with_module_count() {
                     format!("m{i}.py"),
                     format!("class C{i}:\n    n: int\n\n    def __init__(self, n: int) -> None:\n        self.n = n\n\ndef t{i}(n: int) -> int:\n    return n\n").into_bytes(),
                 ),
+                "java" => (
+                    format!("m{i}.java"),
+                    format!("class C{i} {{\n    private int n;\n\n    C{i}(int n) {{\n        this.n = n;\n    }}\n\n    int bump() {{\n        this.n = this.n + 1;\n        return this.n;\n    }}\n}}\n\nclass T{i} {{\n    static int t(int n) {{\n        return n;\n    }}\n}}\n").into_bytes(),
+                ),
                 _ => (
                     format!("m{i}.ts"),
                     format!("export class C{i} {{ constructor(public n: number) {{}} }}\nexport function t{i}(n: number): number {{ return n; }}\n").into_bytes(),
@@ -1059,13 +1222,14 @@ fn frontends_scale_roughly_linearly_with_module_count() {
                 let _ = match kind {
                     "go" => extract_go_semantic_ir(input).map(|_| ()),
                     "py" => extract_python_semantic_ir(input).map(|_| ()),
+                    "java" => extract_java_semantic_ir(input).map(|_| ()),
                     _ => extract_typescript_semantic_ir(input).map(|_| ()),
                 };
                 started.elapsed().as_secs_f64()
             })
             .fold(f64::MAX, f64::min)
     }
-    for kind in ["go", "py", "ts"] {
+    for kind in ["go", "py", "ts", "java"] {
         let small = project(kind, 40);
         let large = project(kind, 200);
         let ratio = best(kind, &large) / best(kind, &small);

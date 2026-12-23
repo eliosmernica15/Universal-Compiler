@@ -9,12 +9,12 @@ stdio adapter (official `rmcp` SDK) call the same application service layer.
 2. `universal-config` validates versioned TOML architecture specs and target combinations.
 3. `universal-project` discovers local project evidence, fingerprints files, parses
    TypeScript/TSX syntax and lowers the supported subsets of TypeScript, Python,
-   JSDoc-typed JavaScript and Go to the versioned semantic IR (all four frontends are
-   partial; other languages are identification-only).
+   JSDoc-typed JavaScript, Go and Java to the versioned semantic IR (all five frontends
+   are partial; other languages are identification-only).
 4. `universal-application` creates plans, emits scaffolds and converted multi-file projects
-   (TypeScript, Python, JavaScript or Go sources to Python, Rust or Go module targets, plus
-   the TypeScript DTO pairs), writes reports, and handles explicitly confirmed backup/restore
-   operations.
+   (TypeScript, Python, JavaScript, Go or Java sources to Python, Rust or Go module targets,
+   plus the TypeScript DTO pairs), writes reports, and handles explicitly confirmed
+   backup/restore operations.
 5. Results use versioned envelopes and include diagnostics where the operation provides them.
 
 A versioned, typed semantic IR with source spans sits between frontends and backends; its
@@ -30,7 +30,7 @@ and refuses unsafe constructs.
 | Crate | Responsibility |
 |---|---|
 | `universal-core` | Shared serializable models, envelopes, reports, plans, diagnostics, and plugin registry records. |
-| `universal-project` | Local project scanning, manifest evidence, fingerprints, Tree-sitter parsing, the TypeScript/Python/JavaScript/Go semantic frontends, and TypeScript DTO extraction. |
+| `universal-project` | Local project scanning, manifest evidence, fingerprints, Tree-sitter parsing, the TypeScript/Python/JavaScript/Go/Java semantic frontends, and TypeScript DTO extraction. |
 | `universal-config` | Strict schema-versioned TOML parsing and supported target validation. |
 | `universal-application` | Scaffold, DTO and module generation, plan and output caching (in-memory plus the persistent on-disk module-output cache), reports, output staging, replacement, backup, and restore. |
 | `universal-plugin-api` | Experimental compile-time plugin traits, manifests, diagnostic errors, and relative output-path validation. |

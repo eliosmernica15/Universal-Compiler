@@ -1,8 +1,10 @@
+use ed25519_dalek::{Signer, SigningKey};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use universal_plugin_runtime::{
-    bundle_fingerprint, DynamicPluginManifest, PluginProcess, PluginRuntimeError, PluginStore,
-    DEFAULT_PLUGIN_REQUEST_TIMEOUT, MAX_PLUGIN_MESSAGE_BYTES,
+    bundle_fingerprint, bundle_signing_digest, plugin_signature_payload, signature_key_id,
+    verify_plugin_signature, DynamicPluginManifest, PluginProcess, PluginRuntimeError,
+    PluginSignature, PluginStore, DEFAULT_PLUGIN_REQUEST_TIMEOUT, MAX_PLUGIN_MESSAGE_BYTES,
 };
 
 fn temporary_root() -> PathBuf {
@@ -624,6 +626,506 @@ fn trust_policy_pins_bundle_digests_and_refuses_unknown_plugins() {
     std::fs::create_dir(&policy).unwrap();
     assert!(PluginStore::open(root.join("plugins")).is_err());
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// Deterministic test key material: seeds are fixed bytes, never real secrets.
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn key_id(key: &SigningKey) -> String {
+    signature_key_id(&hex::encode(key.verifying_key().to_bytes())).unwrap()
+}
+
+fn signature_json(key: &SigningKey, bundle: &Path) -> serde_json::Value {
+    let digest = bundle_signing_digest(bundle).unwrap();
+    let payload = plugin_signature_payload(&digest).unwrap();
+    let signature = key.sign(&payload);
+    serde_json::json!({
+        "algorithm": "ed25519",
+        "key_id": key_id(key),
+        "public_key": hex::encode(key.verifying_key().to_bytes()),
+        "signature": hex::encode(signature.to_bytes()),
+    })
+}
+
+/// Add a signature to the bundle manifest. The signing digest excludes the
+/// signature field, so writing it back does not invalidate the signature.
+fn sign_bundle(bundle: &Path, manifest: &mut serde_json::Value, key: &SigningKey) {
+    manifest["signature"] = signature_json(key, bundle);
+    std::fs::write(
+        bundle.join("plugin.json"),
+        serde_json::to_vec_pretty(manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+fn trusted_key_json(key: &SigningKey) -> serde_json::Value {
+    serde_json::json!({
+        "public_key": hex::encode(key.verifying_key().to_bytes()),
+        "label": "deterministic test key",
+    })
+}
+
+fn write_policy(store_root: &Path, policy: &serde_json::Value) {
+    std::fs::write(
+        store_root.join(".trust.json"),
+        serde_json::to_vec_pretty(policy).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn valid_signature_is_accepted_at_install_and_at_load() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let mut manifest = manifest();
+    let bundle = write_named_bundle(&root, "signed", &manifest);
+    let unsigned_digest = bundle_signing_digest(&bundle).unwrap();
+    sign_bundle(&bundle, &mut manifest, &key);
+    assert_eq!(
+        unsigned_digest,
+        bundle_signing_digest(&bundle).unwrap(),
+        "adding a signature must not change the digest it signs"
+    );
+
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "require_signatures": true,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) },
+            "plugins": {}
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    assert!(store.trust_policy().require_signatures());
+    assert!(store.trust_policy().trusted_key(&key_id(&key)).is_some());
+
+    let installed = store.install(&bundle, false).unwrap();
+    assert_eq!(installed.signing_digest().unwrap(), unsigned_digest);
+    assert_eq!(store.discover().unwrap().len(), 1);
+    assert_eq!(
+        store.verify_installed("fixture-plugin").unwrap(),
+        installed.fingerprint().unwrap()
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fixture_signing_mode_produces_an_installable_signature() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let mut manifest = manifest();
+    let bundle = write_bundle(&root, &manifest);
+    let output = std::process::Command::new(fixture_executable())
+        .args(["sign", bundle.to_str().unwrap(), &hex::encode([7u8; 32])])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let signed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        signed["signing_digest"].as_str().unwrap(),
+        bundle_signing_digest(&bundle).unwrap()
+    );
+    manifest["signature"] = signed["signature"].clone();
+    std::fs::write(
+        bundle.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "require_signatures": true,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    store.install(&bundle, false).unwrap();
+    assert_eq!(store.discover().unwrap().len(), 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tampered_signed_bundle_is_rejected_at_install_and_at_load() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let mut manifest = manifest();
+    let bundle = write_named_bundle(&root, "signed", &manifest);
+    sign_bundle(&bundle, &mut manifest, &key);
+
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "require_signatures": true,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+
+    // Tampering with any bundle byte changes the signing digest, so the
+    // otherwise valid signature no longer verifies.
+    let entrypoint = bundle.join("bin").join("fixture");
+    let original = std::fs::read(&entrypoint).unwrap();
+    std::fs::write(&entrypoint, b"tampered source").unwrap();
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+    std::fs::write(&entrypoint, &original).unwrap();
+
+    store.install(&bundle, false).unwrap();
+    std::fs::write(
+        store.root().join("fixture-plugin/bin/fixture"),
+        b"tampered install",
+    )
+    .unwrap();
+    let error = store.discover().unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+
+    // The manifest itself is covered by the signature too.
+    store.install(&bundle, true).unwrap();
+    let manifest_path = store.root().join("fixture-plugin/plugin.json");
+    let mut installed_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    installed_manifest["version"] = serde_json::json!("9.9.9");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&installed_manifest).unwrap(),
+    )
+    .unwrap();
+    let error = store.discover().unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn signature_from_an_untrusted_key_is_rejected_even_when_the_digest_is_pinned() {
+    let root = temporary_root();
+    let trusted = signing_key(7);
+    let attacker = signing_key(9);
+    let mut manifest = manifest();
+    let bundle = write_named_bundle(&root, "signed", &manifest);
+    sign_bundle(&bundle, &mut manifest, &attacker);
+    let digest = {
+        let store = PluginStore::open(root.join("plugins")).unwrap();
+        let installed = store.install(&bundle, false).unwrap();
+        let digest = installed.fingerprint().unwrap();
+        store.remove("fixture-plugin").unwrap();
+        digest
+    };
+
+    let store_root = root.join("plugins");
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "trusted_keys": { key_id(&trusted): trusted_key_json(&trusted) },
+            "plugins": { "fixture-plugin": { "pinned": [digest] } }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    // The digest matches exactly, but a digest is not a signature: the key is
+    // not trusted, so installation is refused.
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+    assert!(error.to_string().contains("not listed in trusted_keys"));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_signature_is_rejected_under_a_strict_policy_and_accepted_by_default() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let bundle = write_bundle(&root, &manifest());
+
+    // The documented permissive default still accepts unsigned bundles.
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    assert!(store.trust_policy().is_empty());
+    store.install(&bundle, false).unwrap();
+    store.remove("fixture-plugin").unwrap();
+
+    let store_root = root.join("plugins");
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "require_signatures": true,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+    assert!(error.to_string().contains("no signature"));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn per_plugin_key_restriction_requires_a_signature_without_a_global_strict_policy() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let bundle = write_bundle(&root, &manifest());
+    let store_root = root.join("plugins");
+    let store = PluginStore::open(store_root.clone()).unwrap();
+    let digest = store
+        .install(&bundle, false)
+        .unwrap()
+        .fingerprint()
+        .unwrap();
+    store.remove("fixture-plugin").unwrap();
+
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) },
+            "plugins": {
+                "fixture-plugin": { "pinned": [digest], "keys": [key_id(&key)] }
+            }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+    assert!(error.to_string().contains("no signature"));
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn malformed_signatures_and_keys_are_rejected() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    type SignatureMutation = (&'static str, Box<dyn Fn(&mut serde_json::Value)>);
+    let mutations: Vec<SignatureMutation> = vec![
+        (
+            "unsupported-algorithm",
+            Box::new(|value| value["algorithm"] = serde_json::json!("rsa")),
+        ),
+        (
+            "uppercase-key-id",
+            Box::new(|value| value["key_id"] = serde_json::json!("A".repeat(64))),
+        ),
+        (
+            "wrong-key-id",
+            Box::new(|value| value["key_id"] = serde_json::json!("a".repeat(64))),
+        ),
+        (
+            "short-public-key",
+            Box::new(|value| value["public_key"] = serde_json::json!("ab".repeat(16))),
+        ),
+        (
+            "non-hex-signature",
+            Box::new(|value| value["signature"] = serde_json::json!("z".repeat(128))),
+        ),
+        (
+            "unknown-field",
+            Box::new(|value| value["extra"] = serde_json::json!(true)),
+        ),
+        (
+            "zero-signature",
+            Box::new(|value| value["signature"] = serde_json::json!("0".repeat(128))),
+        ),
+    ];
+    for (name, mutate) in mutations {
+        let mut manifest = manifest();
+        let bundle = write_named_bundle(&root, name, &manifest);
+        let mut signature = signature_json(&key, &bundle);
+        mutate(&mut signature);
+        manifest["signature"] = signature;
+        std::fs::write(
+            bundle.join("plugin.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let store = PluginStore::open(root.join("plugins")).unwrap();
+        assert!(
+            store.install(&bundle, false).is_err(),
+            "signature mutation `{name}` was accepted"
+        );
+    }
+
+    // A structurally valid signature by the wrong key does not verify.
+    let mut manifest = manifest();
+    let bundle = write_named_bundle(&root, "wrong-key", &manifest);
+    let mut signature = signature_json(&signing_key(9), &bundle);
+    signature["signature"] = signature_json(&key, &bundle)["signature"].clone();
+    manifest["signature"] = signature;
+    std::fs::write(
+        bundle.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn signature_verification_is_independent_of_digest_equality() {
+    let key = signing_key(7);
+    let digest = "0".repeat(64);
+    let other = "1".repeat(64);
+    let payload = plugin_signature_payload(&digest).unwrap();
+    let signature = key.sign(&payload);
+    let record = PluginSignature {
+        algorithm: "ed25519".to_string(),
+        key_id: key_id(&key),
+        public_key: hex::encode(key.verifying_key().to_bytes()),
+        signature: hex::encode(signature.to_bytes()),
+    };
+    verify_plugin_signature(&record, &digest).unwrap();
+    assert!(verify_plugin_signature(&record, &other).is_err());
+
+    let other_key = signing_key(9);
+    let foreign = PluginSignature {
+        public_key: hex::encode(other_key.verifying_key().to_bytes()),
+        key_id: key_id(&other_key),
+        ..record
+    };
+    assert!(verify_plugin_signature(&foreign, &digest).is_err());
+}
+
+#[test]
+fn discover_enforces_a_policy_added_after_installation() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let bundle = write_bundle(&root, &manifest());
+    let store_root = root.join("plugins");
+    let store = PluginStore::open(store_root.clone()).unwrap();
+    store.install(&bundle, false).unwrap();
+    assert_eq!(store.discover().unwrap().len(), 1);
+
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "require_signatures": true,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    // Loading is refused: the installed bundle is unsigned.
+    let error = store.discover().unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn trust_policy_rejects_malformed_key_material() {
+    let root = temporary_root();
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    let key = signing_key(7);
+    let public_key = hex::encode(key.verifying_key().to_bytes());
+    let id = key_id(&key);
+
+    fn policy_with_key(key_id: String, key: serde_json::Value) -> serde_json::Value {
+        let mut trusted_keys = serde_json::Map::new();
+        trusted_keys.insert(key_id, key);
+        serde_json::json!({"schema_version": 1, "trusted_keys": trusted_keys})
+    }
+
+    let invalid_policies = vec![
+        // require_signatures cannot be satisfied without keys.
+        serde_json::json!({"schema_version": 1, "require_signatures": true}),
+        // Key id must be the SHA-256 of the public key.
+        policy_with_key(
+            "a".repeat(64),
+            serde_json::json!({"public_key": public_key}),
+        ),
+        // Non-hex public key.
+        policy_with_key(
+            id.clone(),
+            serde_json::json!({"public_key": "z".repeat(64)}),
+        ),
+        // Unknown field inside a trusted key.
+        policy_with_key(
+            id.clone(),
+            serde_json::json!({"public_key": public_key, "extra": true}),
+        ),
+        // Per-plugin key restriction must reference a trusted key.
+        serde_json::json!({
+            "schema_version": 1,
+            "plugins": { "fixture-plugin": { "pinned": ["0".repeat(64)], "keys": ["b".repeat(64)] } }
+        }),
+        // require_signatures must be a boolean.
+        serde_json::json!({"schema_version": 1, "require_signatures": "yes"}),
+    ];
+    for policy in invalid_policies {
+        write_policy(&store_root, &policy);
+        assert!(
+            PluginStore::open(store_root.clone()).is_err(),
+            "invalid policy was accepted: {policy}"
+        );
+    }
+
+    // A valid key and plugin entry are accepted.
+    let mut policy = policy_with_key(id.clone(), serde_json::json!({"public_key": public_key}));
+    policy["plugins"] = serde_json::json!({
+        "fixture-plugin": { "pinned": ["0".repeat(64)], "keys": [id] }
+    });
+    write_policy(&store_root, &policy);
+    let store = PluginStore::open(store_root).unwrap();
+    assert!(!store.trust_policy().is_empty());
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_policy_symlinks_are_refused() {
+    let root = temporary_root();
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    let outside = root.join("outside.json");
+    std::fs::write(&outside, r#"{"schema_version":1}"#).unwrap();
+    std::os::unix::fs::symlink(&outside, store_root.join(".trust.json")).unwrap();
+    assert!(PluginStore::open(store_root).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn trust_policy_junctions_are_refused() {
+    use std::process::Command;
+
+    let root = temporary_root();
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("policy.json"), r#"{"schema_version":1}"#).unwrap();
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(store_root.join(".trust.json"))
+        .arg(&outside)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not create junction");
+    assert!(PluginStore::open(store_root).is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
 

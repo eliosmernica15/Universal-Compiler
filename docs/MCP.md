@@ -67,6 +67,25 @@ revision, so clients on the legacy `initialize` session (which negotiates at mos
 receive an explicit error and must pass `toml`/`output` directly. Elicitation is never used to
 approve destructive operations.
 
+## Conversion job plugins
+
+`universal_start_conversion` accepts optional module-conversion selectors in addition to
+`source`/`output`/`toml`:
+
+- `source_language`: `typescript`, `javascript`, `python` or `go`; selects the built-in
+  frontend for that language, matching the CLI's `--source-language`.
+- `frontend_plugin`: installed language-frontend plugin ID. Mutually exclusive with
+  `source_language`.
+- `backend_plugin`: installed target-backend plugin ID. Required when the spec target is
+  `plugin:<id>` and must match it; rejected otherwise.
+- `dependency_plugin`: installed dependency-mapper plugin ID.
+- `validator_plugin`: installed validator plugin ID.
+
+Plugin IDs are checked against the installed plugin store before a job is created. Each job
+runs the plugins in its worker thread through the same application service as the CLI; a
+plugin failure fails the job with `plugin_dispatch_failed`. Retrying a failed job reuses
+the same selectors. DTO conversion rejects every plugin selector with `unsupported_job`.
+
 ## Workspace authorization
 
 Unattended automation can be authorized per workspace with a strict configuration file at
@@ -104,7 +123,7 @@ Current tools (36):
 - `universal_create_conversion_plan` (stable alias of `universal_create_plan`)
 - `universal_get_plan`
 - `universal_get_ir_summary`
-- `universal_start_conversion` (new-directory DTO or module conversion; requires `--allow-new-output`)
+- `universal_start_conversion` (new-directory DTO or module conversion; optional `source_language`/plugin selectors for module jobs; requires `--allow-new-output`)
 - `universal_list_jobs`
 - `universal_get_job_status`
 - `universal_get_job_result`
@@ -180,6 +199,15 @@ This is a partial MCP implementation, not the complete MCP workflow in master pl
 Phase G. Jobs support the implemented DTO and module conversion subsets: DTO conversion is
 TypeScript-only, while module conversion accepts TypeScript, Python, JavaScript
 (JSDoc-typed) and Go sources and targets Python dataclasses, a Rust module or a Go package.
+`universal_start_conversion` accepts `source_language` and the installed plugin IDs
+`frontend_plugin`, `backend_plugin`, `dependency_plugin` and `validator_plugin`, and dispatches
+them through the same cancellable application service the CLI uses. `source_language` and
+`frontend_plugin` are mutually exclusive; plugin arguments are rejected for DTO conversion;
+`backend_plugin` must match a `plugin:<id>` target in the spec (and is required for one);
+unknown IDs are rejected with `plugin_not_found`, wrong plugin kinds with
+`plugin_kind_mismatch`, and a dynamic target without a matching backend argument with
+`plugin_dispatch_unavailable`. Plugin handles are created and dropped inside the job worker
+thread, and workspace confinement, authorization and approval rules are unchanged.
 An independent rmcp client acceptance test drives the Python-to-Rust workflow end to end
 (discovery, analysis, compatibility, planning bound to its source tree, task with progress,
 report and validation-evidence retrieval, Rust compilation, unsupported-source refusal,
@@ -187,10 +215,6 @@ cancellation, output confinement, approval rejection and restart recovery). SEP-
 elicitation are implemented for conversion jobs; task status is also recoverable after
 restart from persisted job records. Approval challenges and approval-gated backup restore
 use a separate interactive local confirmation interface. Toolchain installation, in-place
-writes, and Git worktree operations remain unavailable. Conversion jobs do not dispatch
-dynamic plugins (frontend, backend, dependency resolver or validator): the cancellable module
-conversion API has no plugin-aware variant, so a `plugin:<id>` target is rejected with
-`plugin_dispatch_unavailable` instead of starting a job that cannot succeed; the local CLI
-`convert` command does dispatch those plugins. Resources are read-only catalogs
+writes, and Git worktree operations remain unavailable. Resources are read-only catalogs
 (toolchain versions are probed locally); prompts are static templates. No shell or
 replacement tool is available.

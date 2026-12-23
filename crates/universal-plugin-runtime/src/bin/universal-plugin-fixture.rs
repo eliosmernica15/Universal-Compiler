@@ -4,10 +4,19 @@
 //! error paths can be tested against a real subprocess. It implements only
 //! deterministic fixture behavior.
 
+use ed25519_dalek::{Signer, SigningKey};
 use std::io::{BufRead, Write};
 use std::time::Duration;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("sign") {
+        if let Err(error) = sign_bundle_command() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -343,4 +352,43 @@ fn main() {
         let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
         let _ = stdout.flush();
     }
+}
+
+/// Reference signing mode for the documented publisher workflow:
+/// `universal-plugin-fixture sign <bundle-dir> <32-byte-seed-hex>`.
+///
+/// The seed is deterministic test material. Real publishers must keep their
+/// signing key in a secret store and never pass it on a command line.
+fn sign_bundle_command() -> Result<(), String> {
+    let mut args = std::env::args().skip(2);
+    let bundle = args
+        .next()
+        .ok_or("usage: universal-plugin-fixture sign <bundle-dir> <seed-hex>")?;
+    let seed = args
+        .next()
+        .ok_or("usage: universal-plugin-fixture sign <bundle-dir> <seed-hex>")?;
+    let seed: [u8; 32] = hex::decode(&seed)
+        .map_err(|error| format!("seed is not hex: {error}"))?
+        .try_into()
+        .map_err(|_| "seed must be exactly 32 bytes".to_string())?;
+    let digest = universal_plugin_runtime::bundle_signing_digest(std::path::Path::new(&bundle))
+        .map_err(|error| error.to_string())?;
+    let payload = universal_plugin_runtime::plugin_signature_payload(&digest)
+        .map_err(|error| error.to_string())?;
+    let key = SigningKey::from_bytes(&seed);
+    let signature = key.sign(&payload);
+    let public_key = hex::encode(key.verifying_key().to_bytes());
+    let key_id = universal_plugin_runtime::signature_key_id(&public_key)
+        .map_err(|error| error.to_string())?;
+    let record = serde_json::json!({
+        "signing_digest": digest,
+        "signature": {
+            "algorithm": "ed25519",
+            "key_id": key_id,
+            "public_key": public_key,
+            "signature": hex::encode(signature.to_bytes()),
+        }
+    });
+    println!("{}", serde_json::to_string_pretty(&record).unwrap());
+    Ok(())
 }
