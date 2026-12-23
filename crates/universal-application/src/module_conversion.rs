@@ -7,15 +7,15 @@
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use universal_core::{
     ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind,
     DependencyMapping, Envelope, Expression, ExpressionKind, LiteralValue, PrimitiveType,
-    SemanticIr, Statement, StatementKind, TargetSpec, TypeDefinition, TypeRef, TypeRefKind,
-    SCHEMA_VERSION,
+    ProjectDependencyEdge, SemanticIr, Statement, StatementKind, TargetSpec, TypeDefinition,
+    TypeRef, TypeRefKind, SCHEMA_VERSION,
 };
 use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
 use universal_project::extract_typescript_semantic_ir;
@@ -30,6 +30,7 @@ use crate::{
 pub enum ModuleTarget {
     PythonDataclasses,
     RustModule,
+    GoModule,
     /// A process-isolated plugin backend, identified by its installed plugin ID.
     External(String),
 }
@@ -42,6 +43,14 @@ pub enum ModuleTarget {
 pub trait ExternalBackend {
     fn id(&self) -> &str;
     fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, String>;
+    /// Installed plugin version, when the adapter knows it.
+    fn version(&self) -> Option<&str> {
+        None
+    }
+    /// SHA-256 identity of the installed plugin bundle (integrity, not a signature).
+    fn bundle_digest(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// External language frontend invoked by the conversion pipeline.
@@ -50,6 +59,22 @@ pub trait ExternalBackend {
 pub trait ExternalFrontend {
     fn id(&self) -> &str;
     fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<SemanticIr, String>;
+    /// Installed plugin version, when the adapter knows it.
+    fn version(&self) -> Option<&str> {
+        None
+    }
+    /// SHA-256 identity of the installed plugin bundle (integrity, not a signature).
+    fn bundle_digest(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Bundle digests for plugins whose traits live outside this module and only
+/// expose identity and version (`dependency_resolver`, `validator`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PluginBundleIdentity<'a> {
+    pub dependency_resolver: Option<&'a str>,
+    pub validator: Option<&'a str>,
 }
 
 /// Optional process-isolated plugins for one module conversion.
@@ -59,6 +84,7 @@ pub struct ModulePluginSet<'a> {
     pub backend: Option<&'a dyn ExternalBackend>,
     pub dependency_resolver: Option<&'a dyn ExternalDependencyResolver>,
     pub validator: Option<&'a dyn ExternalValidator>,
+    pub bundle_identity: PluginBundleIdentity<'a>,
 }
 
 struct ConversionHooks<'a, C, P> {
@@ -67,18 +93,146 @@ struct ConversionHooks<'a, C, P> {
     external_frontend: Option<&'a dyn ExternalFrontend>,
     external_resolver: Option<&'a dyn ExternalDependencyResolver>,
     external_validator: Option<&'a dyn ExternalValidator>,
+    resolver_bundle_digest: Option<&'a str>,
+    validator_bundle_digest: Option<&'a str>,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
 const MAX_MODULE_IR_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MODULE_OUTPUT_CACHE_ENTRIES: usize = 16;
+const MAX_MODULE_OUTPUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// In-memory output-cache key layout. Bump when the material mixed into a key changes.
+const MODULE_OUTPUT_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Conservative estimate of cached IR bytes per source byte (see `extract_module_ir_cached`).
+const IR_BYTES_PER_SOURCE_BYTE: usize = 64;
 
 struct ModuleIrCacheEntry {
     key: String,
     ir: SemanticIr,
+    /// SHA-256 of the IR's canonical serialization, re-verified before reuse.
+    digest: String,
     serialized_size: usize,
 }
 
 static MODULE_IR_CACHE: OnceLock<Mutex<VecDeque<ModuleIrCacheEntry>>> = OnceLock::new();
+static MODULE_IR_COUNTERS: crate::CacheCounters = crate::CacheCounters::new();
+
+/// One reused target output: the generated files plus the integrity digests
+/// that must still match before any file is reused.
+struct ModuleOutputCacheEntry {
+    key: String,
+    ir_digest: String,
+    files: Vec<GeneratedFile>,
+    file_digests: Vec<String>,
+    payload_digest: String,
+    serialized_size: usize,
+}
+
+static MODULE_OUTPUT_CACHE: OnceLock<Mutex<VecDeque<ModuleOutputCacheEntry>>> = OnceLock::new();
+static MODULE_OUTPUT_COUNTERS: crate::CacheCounters = crate::CacheCounters::new();
+
+fn module_ir_cache() -> &'static Mutex<VecDeque<ModuleIrCacheEntry>> {
+    MODULE_IR_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn module_output_cache() -> &'static Mutex<VecDeque<ModuleOutputCacheEntry>> {
+    MODULE_OUTPUT_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Every module-path cache with its counters, for `universal cache stats`.
+pub(crate) fn module_cache_snapshots() -> Vec<crate::CacheSnapshot> {
+    let mut snapshots = Vec::new();
+    {
+        let entries = module_ir_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshots.push(crate::CacheSnapshot {
+            name: "module-ir".to_string(),
+            persistent: false,
+            entries: entries.len(),
+            bytes: entries.iter().map(|entry| entry.serialized_size).sum(),
+            max_entries: MAX_MODULE_IR_CACHE_ENTRIES,
+            max_bytes: MAX_MODULE_IR_CACHE_BYTES,
+            hits: crate::CacheCounters::value(&MODULE_IR_COUNTERS.hits),
+            misses: crate::CacheCounters::value(&MODULE_IR_COUNTERS.misses),
+            bypassed: crate::CacheCounters::value(&MODULE_IR_COUNTERS.bypassed),
+            evicted: crate::CacheCounters::value(&MODULE_IR_COUNTERS.evicted),
+            corrupted: crate::CacheCounters::value(&MODULE_IR_COUNTERS.corrupted),
+            schema_version: crate::CACHE_KEY_SCHEMA_VERSION,
+        });
+    }
+    {
+        let entries = module_output_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshots.push(crate::CacheSnapshot {
+            name: "module-output".to_string(),
+            persistent: false,
+            entries: entries.len(),
+            bytes: entries.iter().map(|entry| entry.serialized_size).sum(),
+            max_entries: MAX_MODULE_OUTPUT_CACHE_ENTRIES,
+            max_bytes: MAX_MODULE_OUTPUT_CACHE_BYTES,
+            hits: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.hits),
+            misses: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.misses),
+            bypassed: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.bypassed),
+            evicted: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.evicted),
+            corrupted: crate::CacheCounters::value(&MODULE_OUTPUT_COUNTERS.corrupted),
+            schema_version: MODULE_OUTPUT_CACHE_SCHEMA_VERSION,
+        });
+    }
+    snapshots
+}
+
+/// Drops both in-memory module caches; returns the number of entries removed.
+pub(crate) fn clear_module_caches() -> usize {
+    let mut removed = 0;
+    {
+        let mut entries = module_ir_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        removed += entries.len();
+        entries.clear();
+    }
+    {
+        let mut entries = module_output_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        removed += entries.len();
+        entries.clear();
+    }
+    removed
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Writer adapter so a value can be hashed without materializing its serialized form.
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// SHA-256 of the canonical JSON serialization of the whole IR.
+///
+/// The whole project is one digest on purpose: it covers every module's content
+/// and therefore every transitive dependency a generated file could observe.
+/// Serialization streams straight into the hasher instead of building a
+/// `serde_json::Value` tree, which is what made whole-IR serialization expensive.
+fn ir_digest(ir: &SemanticIr) -> Result<String, ApplicationError> {
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, ir)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    Ok(hex::encode(writer.0.finalize()))
+}
 
 fn extract_module_ir_cached(
     source_fingerprint: &str,
@@ -90,7 +244,7 @@ fn extract_module_ir_cached(
         &format!("module-ir-v2-{language}"),
         universal_core::SEMANTIC_IR_VERSION,
     );
-    let cache = MODULE_IR_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    let cache = module_ir_cache();
     {
         let mut entries = cache.lock().map_err(|_| {
             universal_project::ProjectError::Scan("module IR cache lock was poisoned".to_string())
@@ -101,20 +255,41 @@ fn extract_module_ir_cached(
                     "module IR cache entry disappeared".to_string(),
                 )
             })?;
-            let ir = entry.ir.clone();
-            entries.push_back(entry);
-            return Ok((ir, "hit"));
+            // Verify the payload digest before reuse: a tampered or corrupted
+            // entry is discarded and re-extracted, never returned.
+            let digest = ir_digest(&entry.ir).map_err(|error| {
+                universal_project::ProjectError::Scan(format!(
+                    "cached module IR could not be digested: {error}"
+                ))
+            })?;
+            if digest == entry.digest {
+                let ir = entry.ir.clone();
+                entries.push_back(entry);
+                crate::CacheCounters::record(&MODULE_IR_COUNTERS.hits);
+                return Ok((ir, "hit"));
+            }
+            crate::CacheCounters::record(&MODULE_IR_COUNTERS.corrupted);
         }
     }
 
     let ir = match language {
         "python" => universal_project::extract_python_semantic_ir(sources)?,
+        "go" => universal_project::extract_go_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
-    let serialized_size = serde_json::to_vec(&ir)
-        .map_err(|error| universal_project::ProjectError::Scan(error.to_string()))?
-        .len();
+    let digest = ir_digest(&ir).map_err(|error| {
+        universal_project::ProjectError::Scan(format!("module IR could not be digested: {error}"))
+    })?;
+    // Memory bound for the cache. Sizing stays an estimate: serializing the whole
+    // IR only to measure it cost more than extracting it (see docs/BENCHMARKS.md),
+    // while the digest above is required for integrity and is streamed.
+    let serialized_size = sources
+        .iter()
+        .map(|(_, bytes)| bytes.len())
+        .sum::<usize>()
+        .saturating_mul(IR_BYTES_PER_SOURCE_BYTE);
     if serialized_size > MAX_MODULE_IR_CACHE_BYTES {
+        crate::CacheCounters::record(&MODULE_IR_COUNTERS.bypassed);
         return Ok((ir, "bypass-oversized"));
     }
     let mut entries = cache.lock().map_err(|_| {
@@ -131,13 +306,154 @@ fn extract_module_ir_cached(
             break;
         };
         total_size = total_size.saturating_sub(evicted.serialized_size);
+        crate::CacheCounters::record(&MODULE_IR_COUNTERS.evicted);
     }
     entries.push_back(ModuleIrCacheEntry {
         key,
         ir: ir.clone(),
+        digest,
         serialized_size,
     });
+    crate::CacheCounters::record(&MODULE_IR_COUNTERS.misses);
     Ok((ir, "miss"))
+}
+
+/// Per-file digests of one generated file set, in file order.
+fn generated_file_digests(files: &[GeneratedFile]) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| sha256_hex(file.contents.as_bytes()))
+        .collect()
+}
+
+/// Digest binding every generated path to its content digest.
+fn generated_payload_digest(files: &[GeneratedFile], file_digests: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for (file, digest) in files.iter().zip(file_digests) {
+        hasher.update(file.relative_path.as_bytes());
+        hasher.update([0]);
+        hasher.update(digest.as_bytes());
+        hasher.update([0]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn output_entry_size(files: &[GeneratedFile]) -> usize {
+    files
+        .iter()
+        .map(|file| file.relative_path.len().saturating_add(file.contents.len()))
+        .sum()
+}
+
+/// Looks up one target output and verifies its integrity before reuse.
+///
+/// A hit requires the key to match, every per-file content digest to match, and
+/// the payload digest to match. Anything else evicts the entry and reports a miss.
+fn module_output_cache_lookup(
+    cache: &Mutex<VecDeque<ModuleOutputCacheEntry>>,
+    counters: &crate::CacheCounters,
+    key: &str,
+    ir_digest: &str,
+) -> Option<Vec<GeneratedFile>> {
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let position = entries.iter().position(|entry| entry.key == key)?;
+    let entry = entries.remove(position)?;
+    let intact = entry.ir_digest == ir_digest
+        && entry.file_digests == generated_file_digests(&entry.files)
+        && entry.payload_digest == generated_payload_digest(&entry.files, &entry.file_digests);
+    if !intact {
+        crate::CacheCounters::record(&counters.corrupted);
+        return None;
+    }
+    let files = entry.files.clone();
+    entries.push_back(entry);
+    crate::CacheCounters::record(&counters.hits);
+    Some(files)
+}
+
+fn module_output_cache_store(
+    cache: &Mutex<VecDeque<ModuleOutputCacheEntry>>,
+    counters: &crate::CacheCounters,
+    key: String,
+    ir_digest: String,
+    files: Vec<GeneratedFile>,
+) {
+    let serialized_size = output_entry_size(&files);
+    if serialized_size > MAX_MODULE_OUTPUT_CACHE_BYTES {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    }
+    let file_digests = generated_file_digests(&files);
+    let payload_digest = generated_payload_digest(&files, &file_digests);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(position) = entries.iter().position(|entry| entry.key == key) {
+        entries.remove(position);
+    }
+    let mut total_size = entries
+        .iter()
+        .map(|entry| entry.serialized_size)
+        .sum::<usize>();
+    while entries.len() >= MAX_MODULE_OUTPUT_CACHE_ENTRIES
+        || total_size.saturating_add(serialized_size) > MAX_MODULE_OUTPUT_CACHE_BYTES
+    {
+        let Some(evicted) = entries.pop_front() else {
+            break;
+        };
+        total_size = total_size.saturating_sub(evicted.serialized_size);
+        crate::CacheCounters::record(&counters.evicted);
+    }
+    entries.push_back(ModuleOutputCacheEntry {
+        key,
+        ir_digest,
+        files,
+        file_digests,
+        payload_digest,
+        serialized_size,
+    });
+    crate::CacheCounters::record(&counters.misses);
+}
+
+/// Key for one target's generated file set.
+///
+/// Material: cache-key schema, compiler/IR/plugin-API environment, project name,
+/// output strategy, the whole-IR digest (file contents and every transitive
+/// dependency), IR schema/version, target role and configuration, and the
+/// identity/version/bundle digest of every plugin that can influence output.
+/// Toolchain identity is deliberately absent: generation is pure IR-to-text and
+/// never invokes a target toolchain, so the output cannot depend on it.
+fn module_output_cache_key(
+    spec: &ArchitectureSpec,
+    role: &str,
+    target: &ModuleTarget,
+    ir: &SemanticIr,
+    source_fingerprint: &str,
+    ir_digest: &str,
+    plugin_identity: &serde_json::Value,
+) -> Result<String, ApplicationError> {
+    let material = serde_json::json!({
+        "schema_version": MODULE_OUTPUT_CACHE_SCHEMA_VERSION,
+        "environment": crate::cache_environment(),
+        "project_name": spec.project_name,
+        "output_strategy": spec.output_strategy,
+        "source_fingerprint": source_fingerprint,
+        // The whole-IR digest covers every module's content, so it is also the
+        // aggregate of all relevant transitive dependency digests.
+        "dependency_digests": "covered by ir_digest",
+        "ir_schema_version": ir.metadata.schema_version,
+        "ir_version": ir.metadata.ir_version,
+        "ir_digest": ir_digest,
+        "role": role,
+        "target": target.target_id(),
+        "target_spec": spec.targets.get(role),
+        "plugins": plugin_identity,
+    });
+    let bytes = serde_json::to_vec(&material)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    Ok(sha256_hex(&bytes))
 }
 
 impl ModuleTarget {
@@ -182,6 +498,18 @@ impl ModuleTarget {
         {
             return Some(Self::RustModule);
         }
+        if target.language.eq_ignore_ascii_case("go")
+            && target
+                .framework
+                .as_deref()
+                .is_some_and(|framework| framework.eq_ignore_ascii_case("module"))
+            && target
+                .platform
+                .as_deref()
+                .is_none_or(|platform| platform.eq_ignore_ascii_case("library"))
+        {
+            return Some(Self::GoModule);
+        }
         None
     }
 
@@ -211,6 +539,7 @@ impl ModuleTarget {
         match self {
             Self::PythonDataclasses => "python-dataclasses",
             Self::RustModule => "rust-module",
+            Self::GoModule => "go-module",
             Self::External(id) => id,
         }
     }
@@ -227,8 +556,91 @@ fn is_boolean_type(ty: &TypeRef) -> bool {
     matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Boolean))
 }
 
+/// A literal negative index (`xs[-1]`), written either as negation or as a negative literal.
+pub(crate) fn is_negative_index(index: &Expression) -> bool {
+    match &index.kind {
+        ExpressionKind::Unary {
+            operator: universal_core::UnaryOperator::Negate,
+            ..
+        } => true,
+        ExpressionKind::Literal {
+            value: LiteralValue::Integer(v) | LiteralValue::Float(v),
+        } => v.starts_with('-'),
+        _ => false,
+    }
+}
+
+fn is_unit_literal(expression: &Expression) -> bool {
+    matches!(
+        expression.kind,
+        ExpressionKind::Literal {
+            value: LiteralValue::Unit
+        }
+    )
+}
+
 fn record_boolean(names: &mut BTreeMap<String, String>, id: &str) {
     names.insert(boolean_marker(id), String::new());
+}
+
+/// Records what Rust codegen cannot infer from a bare identifier: whether it holds a
+/// `String` (so `+` concatenates) and whether it is non-`Copy` (so passing it by value
+/// must clone, as the source language would keep using it).
+fn record_value_kind(names: &mut BTreeMap<String, String>, id: &str, ty: &TypeRef) {
+    if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String)) {
+        names.insert(format!("@str:{id}"), String::new());
+    }
+    if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Integer)) {
+        names.insert(format!("@int:{id}"), String::new());
+    }
+    if matches!(ty.kind, TypeRefKind::Optional(_)) {
+        names.insert(format!("@opt:{id}"), String::new());
+    }
+    if matches!(ty.kind, TypeRefKind::Map { .. }) {
+        names.insert(format!("@map:{id}"), String::new());
+    }
+    if matches!(ty.kind, TypeRefKind::Set(_)) {
+        names.insert(format!("@set:{id}"), String::new());
+    }
+    if let TypeRefKind::Array(element) = &ty.kind {
+        // Iterating a `Vec` by value moves it; Python/TypeScript loops leave the
+        // collection usable afterwards. Elements that are `Copy` (numbers,
+        // booleans) or immutable `String`s can be iterated by reference without
+        // changing behavior, so those loops never move the collection.
+        if matches!(element.kind, TypeRefKind::Primitive(PrimitiveType::String)) {
+            names.insert(format!("@iter_clone:{id}"), String::new());
+        } else if is_rust_copy_field(element, names) {
+            names.insert(format!("@iter_copy:{id}"), String::new());
+        }
+    }
+    if !is_rust_copy_field(ty, names) {
+        names.insert(format!("@nc:{id}"), String::new());
+    }
+}
+
+/// True when the expression is statically an integer: an integer literal,
+/// an integer-typed binding, or arithmetic over them. Used to decide whether
+/// `/` needs Python's zero-division check (Rust float division would yield
+/// infinity where Python raises).
+fn is_integer_expression(expression: &Expression, names: &BTreeMap<String, String>) -> bool {
+    match &expression.kind {
+        ExpressionKind::Literal {
+            value: LiteralValue::Integer(_),
+        } => true,
+        ExpressionKind::Identifier { declaration_id } => {
+            names.contains_key(&format!("@int:{declaration_id}"))
+        }
+        ExpressionKind::Unary {
+            operator: universal_core::UnaryOperator::Negate,
+            operand,
+        } => is_integer_expression(operand, names),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply,
+            left,
+            right,
+        } => is_integer_expression(left, names) && is_integer_expression(right, names),
+        _ => false,
+    }
 }
 
 fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
@@ -238,9 +650,13 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
             names.insert(declaration.id.clone(), declaration.name.clone());
             match &declaration.kind {
                 DeclarationKind::Function(function) => {
+                    for type_parameter in &function.type_parameters {
+                        names.insert(type_parameter.id.clone(), type_parameter.name.clone());
+                    }
                     if is_boolean_type(&function.return_type) {
                         record_boolean(&mut names, &declaration.id);
                     }
+                    record_value_kind(&mut names, &declaration.id, &function.return_type);
                     for parameter in &function.parameters {
                         names.insert(
                             parameter.id.clone(),
@@ -253,6 +669,7 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                         if is_boolean_type(&parameter.ty) {
                             record_boolean(&mut names, &parameter.id);
                         }
+                        record_value_kind(&mut names, &parameter.id, &parameter.ty);
                     }
                     if let Some(body) = &function.body {
                         collect_statement_names(body, &mut names);
@@ -265,27 +682,46 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                             if is_boolean_type(&field.ty) {
                                 record_boolean(&mut names, &field.id);
                             }
+                            record_value_kind(&mut names, &field.id, &field.ty);
                         }
                     }
                     TypeDefinition::Enum { variants } => {
+                        // Marks the id as an enum so `Enum.Variant` renders as a path.
+                        names.insert(format!("{}#enum", declaration.id), String::new());
                         for variant in variants {
                             for field in &variant.fields {
                                 names.insert(field.id.clone(), field.name.clone());
                                 if is_boolean_type(&field.ty) {
                                     record_boolean(&mut names, &field.id);
                                 }
+                                record_value_kind(&mut names, &field.id, &field.ty);
                             }
                         }
                     }
                     TypeDefinition::Alias { .. } => {}
                 },
                 DeclarationKind::Class(class) => {
+                    for type_parameter in &class.type_parameters {
+                        names.insert(type_parameter.id.clone(), type_parameter.name.clone());
+                    }
                     for member in &class.members {
                         names.insert(member.id.clone(), member.name.clone());
                         match &member.kind {
                             ClassMemberKind::Field { ty, .. } => {
                                 if is_boolean_type(ty) {
                                     record_boolean(&mut names, &member.id);
+                                }
+                                record_value_kind(&mut names, &member.id, ty);
+                                if !is_rust_copy_field(ty, &names) {
+                                    names
+                                        .insert(format!("#noncopy:{}", member.name), String::new());
+                                }
+                                if matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String))
+                                {
+                                    names.insert(
+                                        format!("#strfield:{}", member.name),
+                                        String::new(),
+                                    );
                                 }
                             }
                             ClassMemberKind::Method(function)
@@ -302,6 +738,7 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                                     if is_boolean_type(&parameter.ty) {
                                         record_boolean(&mut names, &parameter.id);
                                     }
+                                    record_value_kind(&mut names, &parameter.id, &parameter.ty);
                                 }
                                 if let Some(body) = &function.body {
                                     collect_statement_names(body, &mut names);
@@ -309,6 +746,29 @@ fn declaration_names(ir: &SemanticIr) -> BTreeMap<String, String> {
                             }
                         }
                     }
+                }
+                DeclarationKind::Interface(interface) => {
+                    for type_parameter in &interface.type_parameters {
+                        names.insert(type_parameter.id.clone(), type_parameter.name.clone());
+                    }
+                    let mut method_names = Vec::new();
+                    for member in &interface.members {
+                        names.insert(member.id.clone(), member.name.clone());
+                        method_names.push(member.name.clone());
+                        if let ClassMemberKind::Method(function) = &member.kind {
+                            for parameter in &function.parameters {
+                                names.insert(parameter.id.clone(), parameter.name.clone());
+                            }
+                        }
+                    }
+                    names.insert(
+                        format!("{}#methods", declaration.id),
+                        method_names.join(","),
+                    );
+                    names.insert(
+                        format!("{}#extends", declaration.id),
+                        interface.extends.join(","),
+                    );
                 }
                 DeclarationKind::Variable(_) => {}
             }
@@ -326,8 +786,14 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
         }
         StatementKind::Let { binding, .. } => {
             names.insert(binding.id.clone(), binding.name.clone());
+            if !binding.mutable {
+                names.insert(format!("@immutable:{}", binding.id), String::new());
+            }
             if binding.ty.as_ref().is_some_and(is_boolean_type) {
                 record_boolean(names, &binding.id);
+            }
+            if let Some(ty) = &binding.ty {
+                record_value_kind(names, &binding.id, ty);
             }
         }
         StatementKind::Expression { .. } | StatementKind::Return { .. } => {}
@@ -355,6 +821,9 @@ fn collect_statement_names(statement: &Statement, names: &mut BTreeMap<String, S
             names.insert(binding.id.clone(), binding.name.clone());
             if binding.ty.as_ref().is_some_and(is_boolean_type) {
                 record_boolean(names, &binding.id);
+            }
+            if let Some(ty) = &binding.ty {
+                record_value_kind(names, &binding.id, ty);
             }
             collect_statement_names(body, names);
         }
@@ -423,6 +892,76 @@ fn python_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String>
     })
 }
 
+/// Resolves interface bounds of a type parameter to their names. Anything that is not an
+/// emitted interface (a class, an alias) cannot be a Rust trait bound or a Protocol bound.
+fn bound_names(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    parameter
+        .bounds
+        .iter()
+        .map(|id| {
+            if !names.contains_key(&format!("{id}#methods")) {
+                return Err(PluginError::Unsupported(format!(
+                    "type parameter `{}` is constrained by a declaration that is not an interface",
+                    parameter.name
+                )));
+            }
+            names.get(id).cloned().ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "unresolved constraint on type parameter `{}`",
+                    parameter.name
+                ))
+            })
+        })
+        .collect()
+}
+
+fn python_type_var(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+) -> Result<String, PluginError> {
+    let bounds = bound_names(parameter, names)?;
+    match bounds.as_slice() {
+        [] => Ok(format!("{0} = TypeVar(\"{0}\")", parameter.name)),
+        [single] => Ok(format!(
+            "{0} = TypeVar(\"{0}\", bound=\"{single}\")",
+            parameter.name
+        )),
+        _ => Err(PluginError::Unsupported(format!(
+            "Python cannot express several bounds on `{}`",
+            parameter.name
+        ))),
+    }
+}
+
+fn rust_bounded(
+    parameter: &universal_core::TypeParameter,
+    names: &BTreeMap<String, String>,
+    extra: &[&str],
+) -> Result<String, PluginError> {
+    let mut parts = extra
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    parts.extend(bound_names(parameter, names)?);
+    Ok(if parts.is_empty() {
+        parameter.name.clone()
+    } else {
+        format!("{}: {}", parameter.name, parts.join(" + "))
+    })
+}
+
+fn rust_parameter_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
+    if let TypeRefKind::Named(id) = &ty.kind {
+        if names.contains_key(&format!("{id}#methods")) {
+            return Some(format!("impl {}", names.get(id)?));
+        }
+    }
+    rust_type(ty, names)
+}
+
 fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
     Some(match &ty.kind {
         TypeRefKind::Primitive(PrimitiveType::String) => "String".to_string(),
@@ -431,6 +970,9 @@ fn rust_type(ty: &TypeRef, names: &BTreeMap<String, String>) -> Option<String> {
         TypeRefKind::Primitive(PrimitiveType::Boolean) => "bool".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Unit) => "()".to_string(),
         TypeRefKind::Primitive(PrimitiveType::Bytes) => "Vec<u8>".to_string(),
+        // A trait is not a sized type: it may only appear as `impl Trait` in a parameter
+        // (see `rust_parameter_type`); fields, locals and returns are refused.
+        TypeRefKind::Named(id) if names.contains_key(&format!("{id}#methods")) => return None,
         TypeRefKind::Named(id) => names.get(id)?.clone(),
         TypeRefKind::Array(inner) => format!("Vec<{}>", rust_type(inner, names)?),
         TypeRefKind::Optional(inner) => format!("Option<{}>", rust_type(inner, names)?),
@@ -484,6 +1026,22 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 .join(", ")
         ),
         ExpressionKind::Binary {
+            operator: operator @ (BinaryOperator::Equal | BinaryOperator::NotEqual),
+            left,
+            right,
+        } if is_unit_literal(left) != is_unit_literal(right) => {
+            let operand = if is_unit_literal(right) { left } else { right };
+            format!(
+                "({} {} None)",
+                python_expression(operand, names)?,
+                if matches!(operator, BinaryOperator::Equal) {
+                    "is"
+                } else {
+                    "is not"
+                }
+            )
+        }
+        ExpressionKind::Binary {
             operator,
             left,
             right,
@@ -495,6 +1053,14 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 BinaryOperator::Subtract => "-",
                 BinaryOperator::Multiply => "*",
                 BinaryOperator::Divide => "/",
+                BinaryOperator::Modulo => "%",
+                BinaryOperator::Remainder => {
+                    return Some(format!(
+                        "_universal_rem({}, {})",
+                        python_expression(left, names)?,
+                        python_expression(right, names)?
+                    ));
+                }
                 BinaryOperator::Equal => "==",
                 BinaryOperator::NotEqual => "!=",
                 BinaryOperator::LessThan => "<",
@@ -522,6 +1088,14 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
             python_expression(target, names)?,
             python_expression(index, names)?
         ),
+        ExpressionKind::Length { value, float } => {
+            let length = format!("len({})", python_expression(value, names)?);
+            if *float {
+                format!("float({length})")
+            } else {
+                length
+            }
+        }
         ExpressionKind::Await { value } => {
             format!("(await {})", python_expression(value, names)?)
         }
@@ -545,6 +1119,34 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
+        // Python dicts and sets preserve insertion order, matching the IR order.
+        ExpressionKind::Map { entries } => format!(
+            "{{{}}}",
+            entries
+                .iter()
+                .map(|entry| Some(format!(
+                    "{}: {}",
+                    python_expression(&entry.key, names)?,
+                    python_expression(&entry.value, names)?
+                )))
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        ),
+        ExpressionKind::Set { elements } => {
+            if elements.is_empty() {
+                // `{}` is an empty dict in Python; only `set()` is an empty set.
+                "set()".to_string()
+            } else {
+                format!(
+                    "{{{}}}",
+                    elements
+                        .iter()
+                        .map(|element| python_expression(element, names))
+                        .collect::<Option<Vec<_>>>()?
+                        .join(", ")
+                )
+            }
+        }
         ExpressionKind::New { callee, arguments } => format!(
             "{}({})",
             python_expression(callee, names)?,
@@ -585,6 +1187,40 @@ fn rust_float_literal(value: &str) -> String {
 }
 
 /// Rust types whose assignment copies instead of moving.
+/// Field types that are `Copy` in generated Rust (numbers, booleans, unit, enums).
+/// Reading anything else out of `&self` must clone. Enum markers are inserted before
+/// classes are visited only when enums precede them, so unknown names count as non-Copy,
+/// which is always safe (an extra clone).
+fn is_rust_copy_field(ty: &TypeRef, names: &BTreeMap<String, String>) -> bool {
+    match &ty.kind {
+        TypeRefKind::Primitive(PrimitiveType::Integer)
+        | TypeRefKind::Primitive(PrimitiveType::Float)
+        | TypeRefKind::Primitive(PrimitiveType::Boolean)
+        | TypeRefKind::Primitive(PrimitiveType::Unit) => true,
+        TypeRefKind::Named(id) => names.contains_key(&format!("{id}#enum")),
+        _ => false,
+    }
+}
+
+/// Renders an expression whose value is moved out (returned, bound, assigned). A field
+/// read through `self` of a non-`Copy` type is cloned, since `&self` cannot give it up.
+fn rust_value_expression(
+    expression: &Expression,
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
+    let rendered = rust_expression(expression, names)?;
+    if let ExpressionKind::Member { target, member } = &expression.kind {
+        if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+            if names.get(declaration_id).is_some_and(|name| name == "self")
+                && names.contains_key(&format!("#noncopy:{member}"))
+            {
+                return Some(format!("{rendered}.clone()"));
+            }
+        }
+    }
+    Some(rendered)
+}
+
 fn is_rust_copy_type(ty: &TypeRef) -> bool {
     match &ty.kind {
         TypeRefKind::Primitive(_) => true,
@@ -625,6 +1261,21 @@ fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> 
             operator: universal_core::UnaryOperator::Not,
             operand,
         } => Some(format!("!({})", rust_condition(operand, names)?)),
+        // With two provably boolean operands `and`/`or` equal Rust's `&&`/`||`.
+        ExpressionKind::Binary {
+            operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
+            left,
+            right,
+        } => Some(format!(
+            "({} {} {})",
+            rust_condition(left, names)?,
+            if matches!(operator, BinaryOperator::And) {
+                "&&"
+            } else {
+                "||"
+            },
+            rust_condition(right, names)?
+        )),
         ExpressionKind::Identifier { declaration_id }
             if names.contains_key(&boolean_marker(declaration_id)) =>
         {
@@ -632,6 +1283,41 @@ fn rust_condition(expression: &Expression, names: &BTreeMap<String, String>) -> 
         }
         _ => None,
     }
+}
+
+fn is_string_expression(expression: &Expression, names: &BTreeMap<String, String>) -> bool {
+    match &expression.kind {
+        ExpressionKind::Literal {
+            value: LiteralValue::String(_),
+        } => true,
+        ExpressionKind::Identifier { declaration_id } => {
+            names.contains_key(&format!("@str:{declaration_id}"))
+        }
+        ExpressionKind::Call { callee, .. } => match &callee.kind {
+            ExpressionKind::Identifier { declaration_id } => {
+                names.contains_key(&format!("@str:{declaration_id}"))
+            }
+            _ => false,
+        },
+        ExpressionKind::Member { member, .. } => names.contains_key(&format!("#strfield:{member}")),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Add,
+            left,
+            right,
+        } => is_string_expression(left, names) || is_string_expression(right, names),
+        _ => false,
+    }
+}
+
+/// A call argument is moved into the callee. Strings are immutable in the source
+/// languages and often reused afterwards, so pass a clone of a string variable.
+fn rust_argument(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
+    if let ExpressionKind::Identifier { declaration_id } = &expression.kind {
+        if names.contains_key(&format!("@str:{declaration_id}")) {
+            return Some(format!("{}.clone()", names.get(declaration_id)?));
+        }
+    }
+    rust_value_expression(expression, names)
 }
 
 fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
@@ -655,13 +1341,21 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 format!("String::from({})", serde_json::to_string(value).ok()?)
             }
         },
+        // Reading an optional outside a null comparison assumes the source narrowed it
+        // (`if (x === null) return ...;`); a `None` here panics instead of silently
+        // computing with `null`. Comparisons render the bare `Option` below.
+        ExpressionKind::Identifier { declaration_id }
+            if names.contains_key(&format!("@opt:{declaration_id}")) =>
+        {
+            format!("{}.clone().unwrap()", names.get(declaration_id)?)
+        }
         ExpressionKind::Identifier { declaration_id } => names.get(declaration_id)?.clone(),
         ExpressionKind::Call { callee, arguments } => format!(
             "{}({})",
             rust_expression(callee, names)?,
             arguments
                 .iter()
-                .map(|argument| rust_expression(argument, names))
+                .map(|argument| rust_argument(argument, names))
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
@@ -674,11 +1368,15 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             // return an operand. Without element types, refuse rather than emit
             // code that cannot compile for non-boolean operands.
             if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
-                return None;
+                return rust_condition(expression, names);
             }
-            // Python raises on division by zero; Rust float division returns
-            // infinity. A literal zero divisor is always unsafe.
-            if matches!(operator, BinaryOperator::Divide) && literal_is_zero(right) {
+            // Python raises on division or modulo by zero; Rust float division
+            // and modulo return infinity/NaN. A literal zero divisor is unsafe.
+            // (`Remainder` is excluded: JavaScript/Go produce NaN for floats and
+            // the targets do the same.)
+            if matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo)
+                && literal_is_zero(right)
+            {
                 return None;
             }
             // `Option<T> == None` is not `Option<T> == ()` in Rust.
@@ -698,25 +1396,29 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 && unit_on_right != unit_on_left
             {
                 let operand = if unit_on_right { left } else { right };
-                let rendered = rust_expression(operand, names)?;
+                let rendered = match &operand.kind {
+                    ExpressionKind::Identifier { declaration_id }
+                        if names.contains_key(&format!("@opt:{declaration_id}")) =>
+                    {
+                        names.get(declaration_id)?.clone()
+                    }
+                    _ => rust_expression(operand, names)?,
+                };
                 return Some(if matches!(operator, BinaryOperator::Equal) {
                     format!("({rendered}).is_none()")
                 } else {
                     format!("({rendered}).is_some()")
                 });
             }
-            let left_is_string = matches!(
-                &left.kind,
-                ExpressionKind::Literal {
-                    value: LiteralValue::String(_)
-                }
-            );
-            let right_is_string = matches!(
-                &right.kind,
-                ExpressionKind::Literal {
-                    value: LiteralValue::String(_)
-                }
-            );
+            let left_is_string = is_string_expression(left, names);
+            let right_is_string = is_string_expression(right, names);
+            // Python `str * int` repeats the string; no target IR operator
+            // represents repetition, and Rust's numeric adapter rejects strings.
+            if matches!(operator, BinaryOperator::Multiply) && (left_is_string || right_is_string) {
+                return None;
+            }
+            let both_integers =
+                is_integer_expression(left, names) && is_integer_expression(right, names);
             let left = rust_expression(left, names)?;
             let right = rust_expression(right, names)?;
             match operator {
@@ -726,9 +1428,35 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                     format!("format!(\"{{}}{{}}\", {left}, {right})")
                 }
                 // Python `/` always produces a float, including for integers.
-                BinaryOperator::Divide => {
-                    format!("(({left}) as f64 / ({right}) as f64)")
+                // Integer operands get Python's zero-division check; Rust float
+                // division would silently return infinity instead.
+                BinaryOperator::Divide if both_integers => {
+                    format!("numeric::div_int({left}, {right})")
                 }
+                BinaryOperator::Divide => {
+                    // Python raises ZeroDivisionError for a zero float divisor;
+                    // Rust returns infinity. TypeScript/Go float division returns
+                    // infinity in those languages too, so only Python gets the check.
+                    if names
+                        .get("@source-language")
+                        .is_some_and(|language| language == "python")
+                    {
+                        format!("numeric::div_float(({left}) as f64, ({right}) as f64)")
+                    } else {
+                        format!("(({left}) as f64 / ({right}) as f64)")
+                    }
+                }
+                // Python's `%` floors (the result follows the divisor's sign),
+                // while Rust's `%` truncates; JavaScript/Go `%` truncate. The
+                // numeric adapter reproduces each exact behavior.
+                BinaryOperator::Modulo => format!("numeric::rem({left}, {right})"),
+                BinaryOperator::Remainder => format!("numeric::rem_trunc({left}, {right})"),
+                // Python integers are unbounded; fixed-width Rust integers would wrap
+                // (release) or panic (debug). Route arithmetic through the generated
+                // `numeric` module, which fails deterministically on integer overflow.
+                BinaryOperator::Add => format!("numeric::add({left}, {right})"),
+                BinaryOperator::Subtract => format!("numeric::sub({left}, {right})"),
+                BinaryOperator::Multiply => format!("numeric::mul({left}, {right})"),
                 other => format!(
                     "({left} {} {right})",
                     match other {
@@ -743,26 +1471,66 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                         BinaryOperator::GreaterThanOrEqual => ">=",
                         BinaryOperator::And => "&&",
                         BinaryOperator::Or => "||",
+                        BinaryOperator::Modulo | BinaryOperator::Remainder => {
+                            unreachable!("handled above")
+                        }
                         BinaryOperator::Divide => unreachable!("handled above"),
                     }
                 ),
             }
         }
         ExpressionKind::Member { target, member } => {
-            format!("{}.{}", rust_expression(target, names)?, member)
+            let separator = match &target.kind {
+                ExpressionKind::Identifier { declaration_id }
+                    if names.contains_key(&format!("{declaration_id}#enum")) =>
+                {
+                    "::"
+                }
+                _ => ".",
+            };
+            format!("{}{separator}{}", rust_expression(target, names)?, member)
         }
-        ExpressionKind::Unary { operator, operand } => format!(
-            "({}{})",
-            match operator {
-                universal_core::UnaryOperator::Negate => "-",
-                universal_core::UnaryOperator::Not => "!",
-            },
-            rust_expression(operand, names)?
+        ExpressionKind::Unary { operator, operand } => match operator {
+            // Rust has no `!` on numbers; JavaScript/Python truthiness negation
+            // is only representable when the operand is provably boolean.
+            universal_core::UnaryOperator::Not => {
+                format!("!({})", rust_condition(operand, names)?)
+            }
+            universal_core::UnaryOperator::Negate => {
+                format!("(-{})", rust_expression(operand, names)?)
+            }
+        },
+        // Reads of `Vec` elements: the index is converted through `i64` and `usize::try_from`
+        // so a negative index panics (Python would wrap, JavaScript would yield undefined).
+        // `String` indexing has no faithful Rust equivalent and element types are not
+        // tracked, so only non-string targets are accepted and the element is cloned.
+        ExpressionKind::Index { target, index } => {
+            if is_string_expression(target, names) || is_negative_index(index) {
+                return None;
+            }
+            if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+                if names.contains_key(&format!("@set:{declaration_id}")) {
+                    return None;
+                }
+                if names.contains_key(&format!("@map:{declaration_id}")) {
+                    return Some(format!(
+                        "{}.get(&{}).cloned().expect(\"missing key\")",
+                        names.get(declaration_id)?,
+                        rust_expression(index, names)?
+                    ));
+                }
+            }
+            format!(
+                "{}[usize::try_from(({}) as i64).expect(\"negative index\")].clone()",
+                rust_expression(target, names)?,
+                rust_expression(index, names)?
+            )
+        }
+        ExpressionKind::Length { value, float } => format!(
+            "({}.len() as {})",
+            rust_expression(value, names)?,
+            if *float { "f64" } else { "i64" }
         ),
-        // Numeric indices need an integer cast and `String` indexing has no
-        // faithful Rust equivalent. Element types are not tracked here, so
-        // refuse instead of emitting uncompilable or lossy code.
-        ExpressionKind::Index { .. } => return None,
         ExpressionKind::Await { value } => {
             format!("{}.await", rust_expression(value, names)?)
         }
@@ -779,7 +1547,7 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             rust_expression(callee, names)?,
             arguments
                 .iter()
-                .map(|argument| rust_expression(argument, names))
+                .map(|argument| rust_argument(argument, names))
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
@@ -802,9 +1570,58 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 .join(", "),
             rust_expression(body, names)?
         ),
-        // Object literals need a declared target type to construct a Rust value.
-        ExpressionKind::Object { .. } => return None,
+        // Object/map/set literals are insertion-ordered in the source; Rust's
+        // HashMap, BTreeMap and HashSet all reorder, so there is no faithful std
+        // representation and these are refused rather than reordered silently.
+        ExpressionKind::Object { .. } | ExpressionKind::Map { .. } | ExpressionKind::Set { .. } => {
+            return None
+        }
     })
+}
+
+/// Object literals in a `return` are only representable when the declared
+/// return type is a map (Python dict); a class-typed return would emit a dict
+/// where the class is expected.
+fn python_object_return_is_unsupported(statement: &Statement, return_ty: &TypeRef) -> bool {
+    if matches!(return_ty.kind, TypeRefKind::Map { .. }) {
+        return false;
+    }
+    fn walk(statement: &Statement) -> bool {
+        match &statement.kind {
+            StatementKind::Return { value: Some(value) } => {
+                matches!(value.kind, ExpressionKind::Object { .. })
+            }
+            StatementKind::Block { statements } => statements.iter().any(walk),
+            StatementKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => walk(then_branch) || else_branch.as_ref().is_some_and(|branch| walk(branch)),
+            StatementKind::While { body, .. } | StatementKind::ForEach { body, .. } => walk(body),
+            StatementKind::For {
+                initializer, body, ..
+            } => {
+                initializer
+                    .as_ref()
+                    .is_some_and(|initializer| walk(initializer))
+                    || walk(body)
+            }
+            StatementKind::Switch { cases, .. } => {
+                cases.iter().any(|case| case.statements.iter().any(walk))
+            }
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                walk(body)
+                    || catch.as_ref().is_some_and(|catch| walk(&catch.body))
+                    || finally.as_ref().is_some_and(|finally| walk(finally))
+            }
+            _ => false,
+        }
+    }
+    walk(statement)
 }
 
 fn python_block(
@@ -831,6 +1648,18 @@ fn python_block(
                 initializer,
             } => {
                 let ty = python_type(binding.ty.as_ref()?, names)?;
+                // An object literal is only a target value when the declared
+                // type is a map (Python dict). For a class-typed binding the
+                // literal would become a dict where the class is expected.
+                if initializer.as_ref().is_some_and(|initializer| {
+                    matches!(initializer.kind, ExpressionKind::Object { .. })
+                        && !matches!(
+                            binding.ty.as_ref().map(|ty| &ty.kind),
+                            Some(TypeRefKind::Map { .. })
+                        )
+                }) {
+                    return None;
+                }
                 match initializer {
                     Some(initializer) => lines.push(format!(
                         "{prefix}{}: {} = {}",
@@ -919,8 +1748,9 @@ fn python_block(
             }
             StatementKind::Break => lines.push(format!("{prefix}break")),
             StatementKind::Continue => lines.push(format!("{prefix}continue")),
+            // Source `throw` accepts any value; Python can only raise exceptions.
             StatementKind::Throw { value } => lines.push(format!(
-                "{prefix}raise {}",
+                "{prefix}raise _UniversalThrown({})",
                 python_expression(value, names)?
             )),
             StatementKind::Try {
@@ -931,11 +1761,18 @@ fn python_block(
                 lines.push(format!("{prefix}try:"));
                 push_lines(body, indent + 1, lines, names)?;
                 if let Some(catch) = catch {
-                    match &catch.binding {
-                        Some(binding) => {
-                            lines.push(format!("{prefix}except Exception as {}:", binding.name))
-                        }
-                        None => lines.push(format!("{prefix}except Exception:")),
+                    // Only source-level throws are catchable (matches the Go backend);
+                    // duck-typed so a throw from another module is still recognized.
+                    lines.push(format!("{prefix}except Exception as _universal_caught:"));
+                    lines.push(format!(
+                        "{prefix}    if not hasattr(_universal_caught, \"universal_value\"):"
+                    ));
+                    lines.push(format!("{prefix}        raise"));
+                    if let Some(binding) = &catch.binding {
+                        lines.push(format!(
+                            "{prefix}    {} = _universal_caught.universal_value",
+                            binding.name
+                        ));
                     }
                     push_lines(&catch.body, indent + 1, lines, names)?;
                 }
@@ -956,10 +1793,22 @@ fn python_block(
                 }
                 let discriminant = python_expression(discriminant, names)?;
                 let mut first = true;
+                // Empty cases group with the next non-empty one (`case 1: case 2: body`).
+                let mut pending: Vec<String> = Vec::new();
                 for (index, case) in cases.iter().enumerate() {
                     let is_default = case.test.is_none();
                     if is_default && index + 1 != cases.len() {
                         return None;
+                    }
+                    if let Some(test) = &case.test {
+                        pending.push(format!(
+                            "{} == {}",
+                            discriminant,
+                            python_expression(test, names)?
+                        ));
+                        if case.statements.is_empty() {
+                            continue;
+                        }
                     }
                     let last = case.statements.last().map(|statement| &statement.kind);
                     let ends_with_break = matches!(last, Some(StatementKind::Break));
@@ -968,20 +1817,16 @@ fn python_block(
                         return None;
                     }
                     if is_default {
+                        // A default reached through grouped labels is still `else`.
                         lines.push(format!("{prefix}else:"));
-                    } else if first {
-                        lines.push(format!(
-                            "{prefix}if {} == {}:",
-                            discriminant,
-                            python_expression(case.test.as_ref()?, names)?
-                        ));
                     } else {
+                        let condition = std::mem::take(&mut pending).join(" or ");
                         lines.push(format!(
-                            "{prefix}elif {} == {}:",
-                            discriminant,
-                            python_expression(case.test.as_ref()?, names)?
+                            "{prefix}{} {condition}:",
+                            if first { "if" } else { "elif" }
                         ));
                     }
+                    pending.clear();
                     first = false;
                     let count = if ends_with_break {
                         case.statements.len() - 1
@@ -1101,7 +1946,15 @@ fn rust_block(
                 }) {
                     return None;
                 }
-                let mutability = if assigned.contains(&binding.id) {
+                // Class instances may receive `&mut self` method calls; the extra `mut`
+                // is harmless (an `unused_mut` warning at worst). Otherwise `mut` is
+                // required only when the source allows reassignment *and* the body
+                // reassigns; a `const` binding is never made mutable here.
+                let mutability = if (binding.mutable && assigned.contains(&binding.id))
+                    || matches!(binding_ty.kind, universal_core::TypeRefKind::Named(_))
+                    || matches!(&binding_ty.kind, universal_core::TypeRefKind::Generic { base, .. }
+                        if matches!(base.kind, universal_core::TypeRefKind::Named(_)))
+                {
                     "mut "
                 } else {
                     ""
@@ -1111,7 +1964,7 @@ fn rust_block(
                         "{prefix}let {mutability}{}: {} = {};",
                         binding.name,
                         ty,
-                        rust_expression(initializer, names)?
+                        rust_value_expression(initializer, names)?
                     )),
                     None => {
                         lines.push(format!("{prefix}let {mutability}{}: {};", binding.name, ty))
@@ -1139,7 +1992,7 @@ fn rust_block(
                             _ => return None,
                         }
                     } else {
-                        rust_expression(value, names)?
+                        rust_value_expression(value, names)?
                     };
                     lines.push(format!("{prefix}return {rendered};"))
                 }
@@ -1170,11 +2023,24 @@ fn rust_block(
                 push_lines(body, indent + 1, lines, names, assigned, return_ty)?;
                 lines.push(format!("{prefix}}}"));
             }
-            StatementKind::Assignment { target, value } => lines.push(format!(
-                "{prefix}{} = {};",
-                rust_expression(target, names)?,
-                rust_expression(value, names)?
-            )),
+            StatementKind::Assignment { target, value } => {
+                if matches!(target.kind, ExpressionKind::Index { .. }) {
+                    return None; // `Vec` parameters are owned: mutation would not reach the caller
+                }
+                if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+                    if names.contains_key(&format!("@immutable:{declaration_id}")) {
+                        return None; // reassigning a `const`/never-rebound binding
+                    }
+                    if names.contains_key(&format!("@opt:{declaration_id}")) {
+                        return None; // would need `Some(..)`/`None` wrapping of the value
+                    }
+                }
+                lines.push(format!(
+                    "{prefix}{} = {};",
+                    rust_expression(target, names)?,
+                    rust_value_expression(value, names)?
+                ))
+            }
             StatementKind::For {
                 initializer,
                 condition,
@@ -1208,19 +2074,125 @@ fn rust_block(
                 iterable,
                 body,
             } => {
+                let mut loop_expr = None;
+                if let ExpressionKind::Identifier { declaration_id } = &iterable.kind {
+                    // Python dicts/sets iterate in insertion order; Rust's HashMap and
+                    // HashSet do not, so the observable order would change.
+                    if names.contains_key(&format!("@map:{declaration_id}"))
+                        || names.contains_key(&format!("@set:{declaration_id}"))
+                    {
+                        return None;
+                    }
+                    if names.contains_key(&format!("@iter_copy:{declaration_id}")) {
+                        loop_expr = Some(format!(
+                            "{}.iter().copied()",
+                            rust_expression(iterable, names)?
+                        ));
+                    } else if names.contains_key(&format!("@iter_clone:{declaration_id}")) {
+                        loop_expr = Some(format!(
+                            "{}.iter().cloned()",
+                            rust_expression(iterable, names)?
+                        ));
+                    }
+                }
                 lines.push(format!(
                     "{prefix}for {} in {} {{",
                     binding.name,
-                    rust_expression(iterable, names)?
+                    match loop_expr {
+                        Some(loop_expr) => loop_expr,
+                        None => rust_expression(iterable, names)?,
+                    }
                 ));
                 push_lines(body, indent + 1, lines, names, assigned, return_ty)?;
                 lines.push(format!("{prefix}}}"));
             }
             StatementKind::Break => lines.push(format!("{prefix}break;")),
             StatementKind::Continue => lines.push(format!("{prefix}continue;")),
-            // Rust has no exceptions; try/throw would change the function's
-            // return type and are explicitly unsupported instead of approximated.
-            StatementKind::Throw { .. } | StatementKind::Try { .. } => return None,
+            // Source-level throws unwind with a marker payload via `resume_unwind` (which
+            // skips the panic hook, so nothing is printed) and `try` uses `catch_unwind`,
+            // so no function signature changes. The payload is a `&'static str` so the
+            // marker is recognized across generated modules.
+            StatementKind::Throw { value } => {
+                // The thrown value must at least be a valid expression; it is not carried.
+                rust_expression(value, names)?;
+                lines.push(format!(
+                    "{prefix}std::panic::resume_unwind(Box::new(\"universal-throw\"));"
+                ));
+            }
+            StatementKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                if catch.is_none() && finally.is_none() {
+                    return None;
+                }
+                if crate::go_backend::has_escaping_control_flow(body)
+                    || catch.as_ref().is_some_and(|c| {
+                        crate::go_backend::has_escaping_control_flow(&c.body) && finally.is_some()
+                    })
+                    || finally
+                        .as_ref()
+                        .is_some_and(|f| crate::go_backend::has_escaping_control_flow(f))
+                {
+                    return None;
+                }
+                // The thrown value is not carried, so a catch body that reads its binding
+                // cannot be represented.
+                if let Some(binding) = catch.as_ref().and_then(|c| c.binding.as_ref()) {
+                    let needle = format!("{:?}", binding.id);
+                    if format!("{:?}", catch.as_ref()?.body).contains(&needle) {
+                        return None;
+                    }
+                }
+                let marker = "p.downcast_ref::<&'static str>() == Some(&\"universal-throw\")";
+                lines.push(format!("{prefix}{{"));
+                let inner = "    ".repeat(indent + 1);
+                lines.push(format!(
+                    "{inner}let uni_body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+                ));
+                push_lines(body, indent + 2, lines, names, assigned, return_ty)?;
+                lines.push(format!("{inner}}}));"));
+                match finally {
+                    None => {
+                        let catch = catch.as_ref()?;
+                        lines.push(format!("{inner}if let Err(p) = uni_body {{"));
+                        lines.push(format!("{inner}    if !({marker}) {{"));
+                        lines.push(format!("{inner}        std::panic::resume_unwind(p);"));
+                        lines.push(format!("{inner}    }}"));
+                        push_lines(&catch.body, indent + 2, lines, names, assigned, return_ty)?;
+                        lines.push(format!("{inner}}}"));
+                    }
+                    Some(finally) => {
+                        lines.push(format!("{inner}let uni_after = match uni_body {{"));
+                        if let Some(catch) = catch {
+                            {
+                                lines.push(format!("{inner}    Err(p) if {marker} => {{"));
+                                lines.push(format!(
+                                    "{inner}        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{"
+                                ));
+                                push_lines(
+                                    &catch.body,
+                                    indent + 4,
+                                    lines,
+                                    names,
+                                    assigned,
+                                    return_ty,
+                                )?;
+                                lines.push(format!("{inner}        }}))"));
+                                lines.push(format!("{inner}    }}"));
+                            }
+                        }
+                        lines.push(format!("{inner}    other => other,"));
+                        lines.push(format!("{inner}}};"));
+                        push_lines(finally, indent + 1, lines, names, assigned, return_ty)?;
+                        lines.push(format!("{inner}if let Err(p) = uni_after {{"));
+                        lines.push(format!("{inner}    std::panic::resume_unwind(p);"));
+                        lines.push(format!("{inner}}}"));
+                    }
+                }
+                lines.push(format!("{prefix}}}"));
+            }
             StatementKind::Switch {
                 discriminant,
                 cases,
@@ -1233,10 +2205,21 @@ fn rust_block(
                 }
                 let discriminant = rust_expression(discriminant, names)?;
                 let mut first = true;
+                let mut pending: Vec<String> = Vec::new();
                 for (index, case) in cases.iter().enumerate() {
                     let is_default = case.test.is_none();
                     if is_default && index + 1 != cases.len() {
                         return None;
+                    }
+                    if let Some(test) = &case.test {
+                        pending.push(format!(
+                            "{} == {}",
+                            discriminant,
+                            rust_expression(test, names)?
+                        ));
+                        if case.statements.is_empty() {
+                            continue;
+                        }
                     }
                     let last = case.statements.last().map(|statement| &statement.kind);
                     let ends_with_break = matches!(last, Some(StatementKind::Break));
@@ -1248,19 +2231,14 @@ fn rust_block(
                     }
                     if is_default {
                         lines.push(format!("{prefix}else {{"));
-                    } else if first {
-                        lines.push(format!(
-                            "{prefix}if {} == {} {{",
-                            discriminant,
-                            rust_expression(case.test.as_ref()?, names)?
-                        ));
                     } else {
+                        let condition = std::mem::take(&mut pending).join(" || ");
                         lines.push(format!(
-                            "{prefix}else if {} == {} {{",
-                            discriminant,
-                            rust_expression(case.test.as_ref()?, names)?
+                            "{prefix}{}if {condition} {{",
+                            if first { "" } else { "else " }
                         ));
                     }
+                    pending.clear();
                     first = false;
                     let count = if ends_with_break {
                         case.statements.len() - 1
@@ -1306,14 +2284,28 @@ fn python_function(
             declaration.name
         ))
     })?;
-    let mut lines = vec![format!(
+    let mut lines = Vec::new();
+    if !function.type_parameters.is_empty() {
+        lines.push("from typing import TypeVar".to_string());
+        for parameter in &function.type_parameters {
+            lines.push(python_type_var(parameter, names)?);
+        }
+        lines.push(String::new());
+    }
+    lines.push(format!(
         "{}def {}({parameters}) -> {return_type}:",
         if function.async_ { "async " } else { "" },
         declaration.name
-    )];
+    ));
     let body = function.body.as_ref().ok_or_else(|| {
         PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
     })?;
+    if python_object_return_is_unsupported(body, &function.return_type) {
+        return Err(PluginError::Unsupported(format!(
+            "Python backend cannot return an object literal from class-typed `{}`",
+            declaration.name
+        )));
+    }
     let before = lines.len();
     python_block(body, 1, &mut lines, names).ok_or_else(|| {
         PluginError::Unsupported(format!(
@@ -1341,18 +2333,27 @@ fn rust_function(
     let body = function.body.as_ref().ok_or_else(|| {
         PluginError::Unsupported(format!("function `{}` has no body", declaration.name))
     })?;
+    crate::move_check::check_moves(body, names).map_err(|message| {
+        PluginError::Unsupported(format!("in `{}`: {message}", declaration.name))
+    })?;
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
     let parameters = function
         .parameters
         .iter()
         .map(|parameter| {
-            let mutability = if assigned.contains(&parameter.id) {
+            // Class instances may receive `&mut self` method calls; the extra
+            // `mut` is harmless (an `unused_mut` warning at worst).
+            let mutability = if assigned.contains(&parameter.id)
+                || matches!(parameter.ty.kind, universal_core::TypeRefKind::Named(_))
+                || matches!(&parameter.ty.kind, universal_core::TypeRefKind::Generic { base, .. }
+                    if matches!(base.kind, universal_core::TypeRefKind::Named(_)))
+            {
                 "mut "
             } else {
                 ""
             };
-            rust_type(&parameter.ty, names)
+            rust_parameter_type(&parameter.ty, names)
                 .map(|ty| format!("{mutability}{}: {}", parameter.name, ty))
                 .ok_or_else(|| {
                     PluginError::Unsupported(format!(
@@ -1369,15 +2370,28 @@ fn rust_function(
             declaration.name
         ))
     })?;
+    let generics = if function.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            function
+                .type_parameters
+                .iter()
+                .map(|parameter| rust_bounded(parameter, names, &[]))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ")
+        )
+    };
     let signature = if return_type == "()" {
         format!(
-            "pub {}fn {}({parameters}) {{",
+            "pub {}fn {}{generics}({parameters}) {{",
             if function.async_ { "async " } else { "" },
             declaration.name
         )
     } else {
         format!(
-            "pub {}fn {}({parameters}) -> {return_type} {{",
+            "pub {}fn {}{generics}({parameters}) -> {return_type} {{",
             if function.async_ { "async " } else { "" },
             declaration.name
         )
@@ -1438,6 +2452,11 @@ fn python_method(
         .body
         .as_ref()
         .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
+    if !is_constructor && python_object_return_is_unsupported(body, &function.return_type) {
+        return Err(PluginError::Unsupported(format!(
+            "Python backend cannot return an object literal from class-typed `{name}`"
+        )));
+    }
     let before = lines.len();
     python_block(body, indent + 1, &mut lines, names).ok_or_else(|| {
         PluginError::Unsupported(format!("no Python statement mapping for method `{name}`"))
@@ -1445,6 +2464,160 @@ fn python_method(
     if lines.len() == before {
         lines.push(format!("{}pass", "    ".repeat(indent + 1)));
     }
+    Ok(lines)
+}
+
+fn interface_signature_parts(
+    name: &str,
+    function: &universal_core::FunctionDeclaration,
+    render: impl Fn(&TypeRef) -> Option<String>,
+) -> Result<(Vec<String>, String), PluginError> {
+    if function.async_ {
+        return Err(PluginError::Unsupported(format!(
+            "interface method `{name}` is async, which no backend maps to a bodiless signature"
+        )));
+    }
+    let mut parameters = Vec::new();
+    for parameter in &function.parameters {
+        let ty = render(&parameter.ty).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "no type mapping for parameter `{}` of interface method `{name}`",
+                parameter.name
+            ))
+        })?;
+        parameters.push(format!("{}: {}", parameter.name, ty));
+    }
+    let return_type = render(&function.return_type).ok_or_else(|| {
+        PluginError::Unsupported(format!(
+            "no return type mapping for interface method `{name}`"
+        ))
+    })?;
+    Ok((parameters, return_type))
+}
+
+fn python_protocol(
+    declaration: &Declaration,
+    interface: &universal_core::InterfaceDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    for id in &interface.extends {
+        if !names.contains_key(&format!("{id}#methods")) {
+            return Err(PluginError::Unsupported(format!(
+                "interface `{}` extends a declaration that is not an interface",
+                declaration.name
+            )));
+        }
+    }
+    let mut bases = Vec::new();
+    for id in &interface.extends {
+        bases.push(names.get(id).cloned().ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "unresolved base of interface `{}`",
+                declaration.name
+            ))
+        })?);
+    }
+    let mut lines = Vec::new();
+    let protocol_base = if interface.type_parameters.is_empty() {
+        "Protocol".to_string()
+    } else {
+        lines.push("from typing import TypeVar".to_string());
+        for parameter in &interface.type_parameters {
+            lines.push(python_type_var(parameter, names)?);
+        }
+        format!(
+            "Protocol[{}]",
+            interface
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    bases.push(protocol_base);
+    lines.push(format!("class {}({}):", declaration.name, bases.join(", ")));
+    let mut empty = true;
+    for member in &interface.members {
+        let ClassMemberKind::Method(function) = &member.kind else {
+            continue;
+        };
+        let (mut parameters, return_type) =
+            interface_signature_parts(&member.name, function, |ty| python_type(ty, names))?;
+        parameters.insert(0, "self".to_string());
+        lines.push(format!(
+            "    def {}({}) -> {return_type}: ...",
+            member.name,
+            parameters.join(", ")
+        ));
+        empty = false;
+    }
+    if empty {
+        lines.push("    pass".to_string());
+    }
+    Ok(lines)
+}
+
+fn rust_trait(
+    declaration: &Declaration,
+    interface: &universal_core::InterfaceDeclaration,
+    names: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PluginError> {
+    if !interface.type_parameters.is_empty() {
+        return Err(PluginError::Unsupported(format!(
+            "generic interface `{}` has no Rust trait rendering: the instantiation of its type parameters is not modeled",
+            declaration.name
+        )));
+    }
+    for id in &interface.extends {
+        if !names.contains_key(&format!("{id}#methods")) {
+            return Err(PluginError::Unsupported(format!(
+                "interface `{}` extends a declaration that is not an interface",
+                declaration.name
+            )));
+        }
+    }
+    let mut supertraits = Vec::new();
+    for id in &interface.extends {
+        supertraits.push(names.get(id).cloned().ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "unresolved base of interface `{}`",
+                declaration.name
+            ))
+        })?);
+    }
+    let header = if supertraits.is_empty() {
+        format!("pub trait {} {{", declaration.name)
+    } else {
+        format!(
+            "pub trait {}: {} {{",
+            declaration.name,
+            supertraits.join(" + ")
+        )
+    };
+    let mut lines = vec![header];
+    for member in &interface.members {
+        let ClassMemberKind::Method(function) = &member.kind else {
+            continue;
+        };
+        let (mut parameters, return_type) =
+            interface_signature_parts(&member.name, function, |ty| rust_type(ty, names))?;
+        parameters.insert(0, "&self".to_string());
+        if return_type == "()" {
+            lines.push(format!(
+                "    fn {}({});",
+                member.name,
+                parameters.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "    fn {}({}) -> {return_type};",
+                member.name,
+                parameters.join(", ")
+            ));
+        }
+    }
+    lines.push("}".to_string());
     Ok(lines)
 }
 
@@ -1479,6 +2652,22 @@ fn python_class(
         .collect::<Vec<_>>();
 
     let mut lines = Vec::new();
+    let mut generic_base = None;
+    if !class.type_parameters.is_empty() {
+        lines.push("from typing import Generic, TypeVar".to_string());
+        for parameter in &class.type_parameters {
+            lines.push(python_type_var(parameter, names)?);
+        }
+        generic_base = Some(format!(
+            "Generic[{}]",
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if constructor.is_none() && bases.is_empty() {
         lines.push("@dataclass".to_string());
     }
@@ -1489,8 +2678,13 @@ fn python_class(
         )));
     }
     let mut header = format!("class {}", declaration.name);
-    if !bases.is_empty() {
-        header.push_str(&format!("({})", bases.join(", ")));
+    let header_bases = bases
+        .iter()
+        .cloned()
+        .chain(generic_base)
+        .collect::<Vec<_>>();
+    if !header_bases.is_empty() {
+        header.push_str(&format!("({})", header_bases.join(", ")));
     }
     lines.push(format!("{header}:"));
     let mut has_body = false;
@@ -1591,12 +2785,15 @@ fn rust_method(
         )));
     }
     let prefix = "    ".repeat(indent);
-    let mut parameters = vec!["&self".to_string()];
+    // A method that assigns fields needs exclusive access to its receiver.
+    let mutates_fields = function.body.as_ref().is_some_and(assigns_field);
+    let receiver = if mutates_fields { "&mut self" } else { "&self" };
+    let mut parameters = vec![receiver.to_string()];
     for parameter in &function.parameters {
         if parameter.name == "this" {
             continue;
         }
-        let ty = rust_type(&parameter.ty, names).ok_or_else(|| {
+        let ty = rust_parameter_type(&parameter.ty, names).ok_or_else(|| {
             PluginError::Unsupported(format!(
                 "no Rust type mapping for parameter `{}` of `{name}`",
                 parameter.name
@@ -1623,11 +2820,8 @@ fn rust_method(
         .body
         .as_ref()
         .ok_or_else(|| PluginError::Unsupported(format!("method `{name}` has no body")))?;
-    if assigns_field(body) {
-        return Err(PluginError::Unsupported(format!(
-            "Rust backend cannot mutate fields through `&self` in method `{name}`"
-        )));
-    }
+    crate::move_check::check_moves(body, names)
+        .map_err(|message| PluginError::Unsupported(format!("in method `{name}`: {message}")))?;
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
     rust_block(
@@ -1650,9 +2844,9 @@ fn rust_class(
     class: &universal_core::ClassDeclaration,
     names: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PluginError> {
-    if !class.extends.is_empty() || !class.implements.is_empty() {
+    if !class.extends.is_empty() {
         return Err(PluginError::Unsupported(format!(
-            "Rust backend cannot preserve class inheritance or interface implementation for `{}`",
+            "Rust backend cannot preserve class inheritance for `{}`",
             declaration.name
         )));
     }
@@ -1692,9 +2886,28 @@ fn rust_class(
         }
     }
 
+    if !class.type_parameters.is_empty() && !class.implements.is_empty() {
+        return Err(PluginError::Unsupported(format!(
+            "Rust backend cannot yet combine generics with interface implementation for `{}`",
+            declaration.name
+        )));
+    }
+    let generics = if class.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
     let mut lines = vec![
         "#[derive(Debug, Clone, PartialEq)]".to_string(),
-        format!("pub struct {} {{", declaration.name),
+        format!("pub struct {}{generics} {{", declaration.name),
     ];
     for (name, ty, optional) in &fields {
         let ty = rust_type(ty, names).ok_or_else(|| {
@@ -1711,7 +2924,23 @@ fn rust_class(
     }
     lines.push("}".to_string());
     lines.push(String::new());
-    lines.push(format!("impl {} {{", declaration.name));
+    let impl_generics = if class.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<{}>",
+            class
+                .type_parameters
+                .iter()
+                .map(|parameter| rust_bounded(parameter, names, &["Clone"]))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ")
+        )
+    };
+    lines.push(format!(
+        "impl{impl_generics} {}{generics} {{",
+        declaration.name
+    ));
 
     let parameters = match constructor {
         Some(function) => function
@@ -1756,12 +2985,84 @@ fn rust_class(
         lines.push("        }".to_string());
     }
     lines.push("    }".to_string());
+    // Methods promised by an implemented interface move into `impl Trait for Type`.
+    let mut trait_impls: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+    let mut implemented: Vec<String> = Vec::new();
+    fn add_with_supers(id: &str, names: &BTreeMap<String, String>, out: &mut Vec<String>) {
+        if out.iter().any(|existing| existing == id) {
+            return;
+        }
+        if let Some(supers) = names.get(&format!("{id}#extends")) {
+            for parent in supers.split(',').filter(|part| !part.is_empty()) {
+                add_with_supers(parent, names, out);
+            }
+        }
+        out.push(id.to_string());
+    }
+    for id in &class.implements {
+        add_with_supers(id, names, &mut implemented);
+    }
+    for id in &implemented {
+        let trait_name = names.get(id).ok_or_else(|| {
+            PluginError::Unsupported(format!(
+                "unresolved interface implemented by `{}`",
+                declaration.name
+            ))
+        })?;
+        let methods = names
+            .get(&format!("{id}#methods"))
+            .map(|joined| {
+                joined
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .ok_or_else(|| {
+                PluginError::Unsupported(format!(
+                    "`{}` implements `{trait_name}`, which is not an interface the Rust backend can emit as a trait",
+                    declaration.name
+                ))
+            })?;
+        trait_impls.push((trait_name.clone(), methods));
+    }
+    let in_trait = |name: &str| {
+        trait_impls
+            .iter()
+            .any(|(_, methods)| methods.contains(name))
+    };
     for member in &class.members {
         if let ClassMemberKind::Method(function) = &member.kind {
-            lines.extend(rust_method(&member.name, function, names, 1)?);
+            if !in_trait(&member.name) {
+                lines.extend(rust_method(&member.name, function, names, 1)?);
+            }
         }
     }
     lines.push("}".to_string());
+    for (trait_name, methods) in &trait_impls {
+        lines.push(String::new());
+        lines.push(format!("impl {trait_name} for {} {{", declaration.name));
+        for member in &class.members {
+            let ClassMemberKind::Method(function) = &member.kind else {
+                continue;
+            };
+            if !methods.contains(&member.name) {
+                continue;
+            }
+            if function.body.as_ref().is_some_and(assigns_field) {
+                return Err(PluginError::Unsupported(format!(
+                    "method `{}` of `{}` assigns fields but implements interface `{trait_name}`, whose `&self` signature cannot allow that",
+                    member.name, declaration.name
+                )));
+            }
+            let mut method = rust_method(&member.name, function, names, 1)?;
+            if let Some(first) = method.first_mut() {
+                *first = first.replacen("pub ", "", 1);
+            }
+            lines.extend(method);
+        }
+        lines.push("}".to_string());
+    }
     Ok(lines)
 }
 
@@ -1771,8 +3072,13 @@ fn order_python_declarations(
 ) -> Result<(), PluginError> {
     let mut bases = BTreeMap::<&str, Vec<&str>>::new();
     for declaration in declarations.iter() {
-        if let DeclarationKind::Class(class) = &declaration.kind {
-            for base in &class.extends {
+        let extends = match &declaration.kind {
+            DeclarationKind::Class(class) => Some(&class.extends),
+            DeclarationKind::Interface(interface) => Some(&interface.extends),
+            _ => None,
+        };
+        if let Some(extends) = extends {
+            for base in extends {
                 if let Some(base_name) = names.get(base) {
                     bases
                         .entry(declaration.name.as_str())
@@ -1909,7 +3215,9 @@ fn collect_expression_references(
             collect_expression_references(target, references);
             collect_expression_references(index, references);
         }
-        ExpressionKind::Await { value } => collect_expression_references(value, references),
+        ExpressionKind::Await { value } | ExpressionKind::Length { value, .. } => {
+            collect_expression_references(value, references)
+        }
         ExpressionKind::Array { elements } => {
             for element in elements {
                 collect_expression_references(element, references);
@@ -1918,6 +3226,17 @@ fn collect_expression_references(
         ExpressionKind::Object { entries } => {
             for entry in entries {
                 collect_expression_references(&entry.value, references);
+            }
+        }
+        ExpressionKind::Map { entries } => {
+            for entry in entries {
+                collect_expression_references(&entry.key, references);
+                collect_expression_references(&entry.value, references);
+            }
+        }
+        ExpressionKind::Set { elements } => {
+            for element in elements {
+                collect_expression_references(element, references);
             }
         }
         ExpressionKind::New { callee, arguments } => {
@@ -2092,6 +3411,19 @@ fn collect_declaration_references(
                 }
             }
         },
+        DeclarationKind::Interface(interface) => {
+            for base in &interface.extends {
+                references.insert(base.clone());
+            }
+            for member in &interface.members {
+                if let ClassMemberKind::Method(function) = &member.kind {
+                    for parameter in &function.parameters {
+                        collect_type_references(&parameter.ty, references);
+                    }
+                    collect_type_references(&function.return_type, references);
+                }
+            }
+        }
         DeclarationKind::Class(class) => {
             for base in class.extends.iter().chain(class.implements.iter()) {
                 references.insert(base.clone());
@@ -2190,6 +3522,9 @@ fn emit_python_declaration(
         DeclarationKind::Class(class) => {
             lines.extend(python_class(declaration, class, names)?);
         }
+        DeclarationKind::Interface(interface) => {
+            lines.extend(python_protocol(declaration, interface, names)?);
+        }
         DeclarationKind::Variable(variable) => {
             let ty = python_type(&variable.ty, names).ok_or_else(|| {
                 PluginError::Unsupported(format!(
@@ -2216,7 +3551,45 @@ fn emit_python_declaration(
     Ok(())
 }
 
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+const RUST_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "union", "unsafe", "unsized",
+    "use", "virtual", "where", "while", "yield",
+];
+
+/// Source identifiers that are reserved words in the target get a spelling the target
+/// accepts (TypeScript allows `loop`, `from`, `type`, ... as names; Rust and Python do not).
+fn python_safe_name(name: &str) -> String {
+    if PYTHON_KEYWORDS.contains(&name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
+fn rust_safe_name(name: &str) -> String {
+    if matches!(name, "self" | "Self" | "super" | "crate" | "_") {
+        format!("{name}_")
+    } else if RUST_KEYWORDS.contains(&name) {
+        format!("r#{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
+    let mut renamed = ir.clone();
+    universal_core::rename_identifiers(&mut renamed, &python_safe_name);
+    let ir = &renamed;
     let names = declaration_names(ir);
     let symbols = module_symbols(ir);
     let mut paths = BTreeMap::new();
@@ -2253,6 +3626,13 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
             "from dataclasses import dataclass".to_string(),
             "from enum import Enum, auto".to_string(),
         ];
+        if module
+            .declarations
+            .iter()
+            .any(|declaration| matches!(declaration.kind, DeclarationKind::Interface(_)))
+        {
+            lines.push("from typing import Protocol".to_string());
+        }
         let mut references = std::collections::BTreeSet::new();
         for declaration in &module.declarations {
             collect_declaration_references(declaration, &mut references);
@@ -2310,13 +3690,65 @@ fn generate_python_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, Plugin
             lines.push(String::new());
             emit_python_declaration(declaration, &names, &mut lines)?;
         }
+        let mut contents = format!("{}\n", lines.join("\n"));
+        if contents.contains("_UniversalThrown(") {
+            contents.push_str(
+                "\n\nclass _UniversalThrown(Exception):\n    def __init__(self, value):\n        super().__init__(value)\n        self.universal_value = value\n",
+            );
+        }
+        if contents.contains("_universal_rem(") {
+            if module
+                .declarations
+                .iter()
+                .any(|declaration| declaration.name == "_universal_rem")
+            {
+                return Err(PluginError::Unsupported(format!(
+                    "module `{}` declares `_universal_rem`, which the truncating-remainder helper needs",
+                    module.name
+                )));
+            }
+            contents.push_str(
+                "\n\ndef _universal_rem(a, b):\n    \"\"\"Truncating remainder (JavaScript/Go `%`), operands evaluated once.\"\"\"\n    if b == 0:\n        if isinstance(a, int) and isinstance(b, int):\n            raise ZeroDivisionError(\"integer modulo by zero\")\n        return float(\"nan\")\n    r = a % b\n    if r != 0 and (r < 0) != (a < 0):\n        r -= b\n    return r\n",
+            );
+        }
         files.push(GeneratedFile {
             relative_path: format!("backend/{path}"),
-            contents: format!("{}\n", lines.join("\n")),
+            contents,
         });
     }
     validate_generated_files(&files)?;
     Ok(files)
+}
+
+/// Deterministic Cargo package name derived from the project name.
+///
+/// Non-alphanumeric characters become `-`, separators are collapsed, the result
+/// is lowercased, and an empty or digit-leading name is made valid. The same
+/// project name always yields the same package name.
+fn cargo_package_name(project_name: &str) -> String {
+    let mut name = String::new();
+    for character in project_name.chars() {
+        if character.is_ascii_alphanumeric() {
+            name.push(character.to_ascii_lowercase());
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let name = name.trim_matches('-').to_string();
+    let name = if name.is_empty() {
+        "universal-module".to_string()
+    } else {
+        name
+    };
+    if name
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        format!("m-{name}")
+    } else {
+        name
+    }
 }
 
 fn rust_module_identifier(source_id: &str) -> Result<String, PluginError> {
@@ -2405,6 +3837,9 @@ fn emit_rust_declaration(
         DeclarationKind::Class(class) => {
             lines.extend(rust_class(declaration, class, names)?);
         }
+        DeclarationKind::Interface(interface) => {
+            lines.extend(rust_trait(declaration, interface, names)?);
+        }
         DeclarationKind::Variable(variable) => {
             let ty = rust_type(&variable.ty, names).ok_or_else(|| {
                 PluginError::Unsupported(format!(
@@ -2440,7 +3875,16 @@ fn emit_rust_declaration(
 }
 
 fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
-    let names = declaration_names(ir);
+    let mut renamed = ir.clone();
+    universal_core::rename_identifiers(&mut renamed, &rust_safe_name);
+    let ir = &renamed;
+    let mut names = declaration_names(ir);
+    // Source-language semantics that the IR operator alone cannot express
+    // (kept in the existing name map, like the boolean markers).
+    names.insert(
+        "@source-language".to_string(),
+        ir.metadata.source_language.clone(),
+    );
     let symbols = module_symbols(ir);
     let mut module_names = BTreeMap::new();
     for module in &ir.modules {
@@ -2518,9 +3962,21 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
             emit_rust_declaration(declaration, &names, &mut lines)?;
             lines.push(String::new());
         }
+        let mut contents = lines.join("\n");
+        if contents.contains("numeric::") {
+            // Private per-module adapter keeps every generated file self-contained.
+            contents.push_str("\n#[allow(dead_code)]\nmod numeric {\n");
+            for line in NUMERIC_RUNTIME
+                .lines()
+                .filter(|line| !line.starts_with("//!"))
+            {
+                contents.push_str(&format!("    {line}\n").replace("    \n", "\n"));
+            }
+            contents.push_str("}\n");
+        }
         files.push(GeneratedFile {
             relative_path: format!("backend/{module_path}"),
-            contents: lines.join("\n"),
+            contents,
         });
     }
     files.insert(
@@ -2533,6 +3989,93 @@ fn generate_rust_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginEr
     validate_generated_files(&files)?;
     Ok(files)
 }
+
+/// Small, deterministic arithmetic adapter emitted next to generated Rust modules.
+const NUMERIC_RUNTIME: &str = "\
+//! Generated by UNIVERSAL. Integer arithmetic fails loudly on overflow instead of
+//! wrapping, because the source language's integers are not fixed width.
+
+pub(super) trait Number: Copy {
+    fn add(self, other: Self) -> Self;
+    fn sub(self, other: Self) -> Self;
+    fn mul(self, other: Self) -> Self;
+    fn rem(self, other: Self) -> Self;
+    fn rem_trunc(self, other: Self) -> Self;
+}
+
+impl Number for i64 {
+    fn add(self, other: Self) -> Self {
+        self.checked_add(other).expect(\"integer overflow in addition\")
+    }
+    fn sub(self, other: Self) -> Self {
+        self.checked_sub(other).expect(\"integer overflow in subtraction\")
+    }
+    fn mul(self, other: Self) -> Self {
+        self.checked_mul(other).expect(\"integer overflow in multiplication\")
+    }
+    fn rem(self, other: Self) -> Self {
+        assert!(other != 0, \"integer modulo by zero\");
+        let r = self.wrapping_rem(other);
+        if r != 0 && (r < 0) != (other < 0) { r + other } else { r }
+    }
+    fn rem_trunc(self, other: Self) -> Self {
+        assert!(other != 0, \"integer modulo by zero\");
+        self.wrapping_rem(other)
+    }
+}
+
+impl Number for f64 {
+    fn add(self, other: Self) -> Self {
+        self + other
+    }
+    fn sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn mul(self, other: Self) -> Self {
+        self * other
+    }
+    fn rem(self, other: Self) -> Self {
+        let r = self % other;
+        if r != 0.0 && (r < 0.0) != (other < 0.0) { r + other } else { r }
+    }
+    fn rem_trunc(self, other: Self) -> Self {
+        self % other
+    }
+}
+
+pub(super) fn add<T: Number>(left: T, right: T) -> T {
+    left.add(right)
+}
+
+pub(super) fn sub<T: Number>(left: T, right: T) -> T {
+    left.sub(right)
+}
+
+pub(super) fn mul<T: Number>(left: T, right: T) -> T {
+    left.mul(right)
+}
+
+pub(super) fn rem<T: Number>(left: T, right: T) -> T {
+    left.rem(right)
+}
+
+pub(super) fn rem_trunc<T: Number>(left: T, right: T) -> T {
+    left.rem_trunc(right)
+}
+
+/// Python integer division always produces a float and raises on a zero
+/// divisor; Rust float division would silently return infinity.
+pub(super) fn div_int(left: i64, right: i64) -> f64 {
+    assert!(right != 0, \"integer division or modulo by zero\");
+    left as f64 / right as f64
+}
+
+/// Python float division raises on a zero divisor; Rust returns infinity.
+pub(super) fn div_float(left: f64, right: f64) -> f64 {
+    assert!(right != 0.0, \"float division by zero\");
+    left / right
+}
+";
 
 fn validate_external_frontend_ir(
     ir: &SemanticIr,
@@ -2571,6 +4114,928 @@ fn validate_external_frontend_ir(
     Ok(())
 }
 
+const PROJECT_INVENTORY_SCHEMA_VERSION: u32 = 1;
+const MAX_ENVIRONMENT_REFERENCES: usize = 10_000;
+
+/// How a file in the source project can move to the target project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileDisposition {
+    /// Source code that the conversion pipeline can lower.
+    ConvertibleSource,
+    /// A resource that can be copied verbatim by the user.
+    CopyableResource,
+    /// Configuration that has a target equivalent but needs rewriting.
+    MappableConfiguration,
+    /// Something a human must migrate (secrets, docs, scripts, ...).
+    ManualMigration,
+    /// No supported migration path.
+    Unsupported,
+}
+
+impl FileDisposition {
+    fn id(self) -> &'static str {
+        match self {
+            Self::ConvertibleSource => "convertible-source",
+            Self::CopyableResource => "copyable-resource",
+            Self::MappableConfiguration => "mappable-configuration",
+            Self::ManualMigration => "manual-migration",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// One classified source-project file. `handled` describes what this
+/// conversion actually did, not what a migration could do later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectFileClassification {
+    pub path: String,
+    pub kind: String,
+    pub disposition: FileDisposition,
+    pub handled: bool,
+    pub reason: String,
+}
+
+/// A module in the converted project and the project modules it references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModuleGraphNode {
+    pub module: String,
+    pub declarations: usize,
+    pub imports: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryPoint {
+    pub path: String,
+    pub kind: String,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvironmentReference {
+    pub name: String,
+    pub path: String,
+    pub line: usize,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedDependency {
+    pub ecosystem: String,
+    pub name: String,
+    pub requirement: Option<String>,
+    pub resolved_version: Option<String>,
+    pub dependency_kind: String,
+    pub checksum: Option<String>,
+}
+
+/// Dependency graph summary. `details` keeps the full manifest inventory
+/// (path/workspace sources, platform markers, unsupported shapes, ...).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DependencyGraphInventory {
+    pub direct_dependencies: Vec<String>,
+    pub workspace_members: Vec<String>,
+    pub manifests: Vec<String>,
+    pub local_edges: Vec<ProjectDependencyEdge>,
+    pub cycles: Vec<Vec<String>>,
+    pub resolved: Vec<ResolvedDependency>,
+    pub unsupported: Vec<String>,
+    pub details: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectConversionInventory {
+    pub schema_version: u32,
+    pub project_kind: String,
+    pub nested_project_boundaries: Vec<String>,
+    pub workspace_manifests: Vec<String>,
+    pub workspace_members: Vec<String>,
+    pub module_graph: Vec<ModuleGraphNode>,
+    pub entry_points: Vec<EntryPoint>,
+    pub dependency_graph: DependencyGraphInventory,
+    pub application_roles: Vec<String>,
+    pub files: Vec<ProjectFileClassification>,
+    pub assets_and_resources: Vec<String>,
+    pub configuration_files: Vec<String>,
+    pub environment_references: Vec<EnvironmentReference>,
+    pub test_files: Vec<String>,
+    pub build_and_packaging_files: Vec<String>,
+    pub framework_architecture: Vec<String>,
+    pub external_api_contracts: Vec<String>,
+    pub counts: BTreeMap<String, usize>,
+    /// What the conversion actually did.
+    pub handled: Vec<String>,
+    /// Explicit non-claims: things this conversion did NOT do.
+    pub not_handled: Vec<String>,
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn file_extension(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{}", extension.to_ascii_lowercase()))
+        .unwrap_or_default()
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = file_name(&lower);
+    lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/test/")
+        || lower.contains("__tests__/")
+        || name.starts_with("test_")
+        || name.ends_with("_test.go")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+}
+
+fn is_secret_file(lower: &str) -> bool {
+    lower == ".env"
+        || (lower.starts_with(".env.")
+            && !matches!(lower, ".env.example" | ".env.sample" | ".env.template"))
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower == "credentials.json"
+        || lower.starts_with("secrets.")
+        || lower.starts_with("service-account")
+}
+
+fn is_lockfile(lower: &str) -> bool {
+    matches!(
+        lower,
+        "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "bun.lock"
+            | "bun.lockb"
+            | "cargo.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pipfile.lock"
+            | "pubspec.lock"
+            | "go.sum"
+            | "gradle.lockfile"
+            | "packages.lock.json"
+            | "package.resolved"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "mix.lock"
+    )
+}
+
+fn is_configuration_file(lower: &str) -> bool {
+    matches!(
+        lower,
+        "package.json"
+            | "pyproject.toml"
+            | "cargo.toml"
+            | "go.mod"
+            | "pom.xml"
+            | "pubspec.yaml"
+            | "package.swift"
+            | "cmakelists.txt"
+            | "meson.build"
+            | "makefile"
+            | "justfile"
+            | "jenkinsfile"
+            | "dockerfile"
+            | ".editorconfig"
+            | ".npmrc"
+            | ".nvmrc"
+            | ".python-version"
+            | "bunfig.toml"
+            | "rust-toolchain.toml"
+            | "mypy.ini"
+            | "pytest.ini"
+            | "tox.ini"
+            | "ruff.toml"
+            | "setup.cfg"
+            | "setup.py"
+            | "manifest.in"
+            | ".gitlab-ci.yml"
+    ) || lower.starts_with("tsconfig")
+        || lower.starts_with("dockerfile")
+        || lower.starts_with("docker-compose")
+        || lower.starts_with("build.gradle")
+        || lower.starts_with("settings.gradle")
+        || lower.starts_with(".eslintrc")
+        || lower.starts_with("eslint.config.")
+        || lower.starts_with(".prettierrc")
+        || lower.starts_with("prettier.config.")
+        || lower.starts_with("jest.config.")
+        || lower.starts_with("vite.config.")
+        || lower.starts_with("webpack.config.")
+        || lower.starts_with("rollup.config.")
+        || lower.starts_with("gradlew")
+        || lower.starts_with("mvnw")
+        || lower.starts_with("taskfile")
+        || lower.starts_with(".env.example")
+        || lower.starts_with(".env.sample")
+        || lower.starts_with(".env.template")
+}
+
+fn is_contract_file(lower: &str) -> bool {
+    lower.starts_with("openapi.")
+        || lower.starts_with("swagger.")
+        || lower.starts_with("asyncapi.")
+        || lower.starts_with("api-schema.")
+        || matches!(
+            file_extension(lower).as_str(),
+            ".proto" | ".graphql" | ".gql" | ".raml" | ".wadl"
+        )
+}
+
+fn is_documentation_file(lower: &str) -> bool {
+    lower.starts_with("readme")
+        || lower.starts_with("license")
+        || lower.starts_with("changelog")
+        || lower.starts_with("contributing")
+        || matches!(file_extension(lower).as_str(), ".md" | ".rst" | ".adoc")
+}
+
+fn is_asset_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        ".png"
+            | ".jpg"
+            | ".jpeg"
+            | ".gif"
+            | ".svg"
+            | ".webp"
+            | ".ico"
+            | ".bmp"
+            | ".tiff"
+            | ".woff"
+            | ".woff2"
+            | ".ttf"
+            | ".otf"
+            | ".eot"
+            | ".mp3"
+            | ".mp4"
+            | ".wav"
+            | ".ogg"
+            | ".pdf"
+            | ".css"
+            | ".scss"
+            | ".less"
+    )
+}
+
+fn is_binary_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        ".exe"
+            | ".dll"
+            | ".so"
+            | ".dylib"
+            | ".class"
+            | ".jar"
+            | ".war"
+            | ".bin"
+            | ".o"
+            | ".a"
+            | ".lib"
+            | ".pdb"
+            | ".wasm"
+            | ".zip"
+            | ".tar"
+            | ".gz"
+            | ".7z"
+            | ".pyc"
+    )
+}
+
+fn is_known_source_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        ".ts"
+            | ".tsx"
+            | ".js"
+            | ".jsx"
+            | ".mjs"
+            | ".cjs"
+            | ".py"
+            | ".go"
+            | ".rs"
+            | ".java"
+            | ".kt"
+            | ".kts"
+            | ".cs"
+            | ".fs"
+            | ".vb"
+            | ".swift"
+            | ".c"
+            | ".h"
+            | ".cc"
+            | ".cpp"
+            | ".cxx"
+            | ".hpp"
+            | ".dart"
+            | ".rb"
+            | ".php"
+            | ".scala"
+            | ".m"
+            | ".mm"
+            | ".lua"
+            | ".r"
+            | ".html"
+            | ".vue"
+            | ".svelte"
+    )
+}
+
+fn classify_project_file(
+    path: &str,
+    convertible_modules: &BTreeSet<String>,
+    convertible_extensions: &BTreeSet<String>,
+) -> ProjectFileClassification {
+    let lower = file_name(path).to_ascii_lowercase();
+    let extension = file_extension(path);
+    let test = is_test_path(path);
+    let (kind, disposition, handled, reason) = if is_secret_file(&lower) {
+        (
+            "secret".to_string(),
+            FileDisposition::ManualMigration,
+            false,
+            "contents are never read or copied; migrate it through your secret manager".to_string(),
+        )
+    } else if is_lockfile(&lower) {
+        (
+            "lockfile".to_string(),
+            FileDisposition::Unsupported,
+            false,
+            "read for dependency inventory only; target lockfiles are regenerated by the target package manager".to_string(),
+        )
+    } else if is_configuration_file(&lower) {
+        (
+            "configuration".to_string(),
+            FileDisposition::MappableConfiguration,
+            false,
+            "not rewritten; migrate the setting to the target build system".to_string(),
+        )
+    } else if is_contract_file(&lower) {
+        (
+            "api-contract".to_string(),
+            FileDisposition::MappableConfiguration,
+            false,
+            "not regenerated; review the contract before re-implementing it".to_string(),
+        )
+    } else if is_documentation_file(&lower) {
+        (
+            "documentation".to_string(),
+            FileDisposition::ManualMigration,
+            false,
+            "documentation is not rewritten".to_string(),
+        )
+    } else if convertible_extensions.contains(&extension) {
+        if lower == "__init__.py" {
+            (
+                "package-marker".to_string(),
+                FileDisposition::ConvertibleSource,
+                true,
+                "package structure is regenerated by the backend".to_string(),
+            )
+        } else if convertible_modules.contains(path) {
+            (
+                if test { "test-source" } else { "source" }.to_string(),
+                FileDisposition::ConvertibleSource,
+                true,
+                "converted to the selected target backends".to_string(),
+            )
+        } else {
+            (
+                if test { "test-source" } else { "source" }.to_string(),
+                FileDisposition::ConvertibleSource,
+                false,
+                "no IR module was produced for this source".to_string(),
+            )
+        }
+    } else if is_asset_extension(&extension) {
+        (
+            "asset".to_string(),
+            FileDisposition::CopyableResource,
+            false,
+            "not copied; add it to the target project manually".to_string(),
+        )
+    } else if is_binary_extension(&extension) {
+        (
+            "binary".to_string(),
+            FileDisposition::Unsupported,
+            false,
+            "binary artifacts cannot be converted".to_string(),
+        )
+    } else if matches!(extension.as_str(), ".sh" | ".ps1" | ".bat" | ".cmd") {
+        (
+            "script".to_string(),
+            FileDisposition::ManualMigration,
+            false,
+            "scripts are not translated".to_string(),
+        )
+    } else if extension == ".sql" {
+        (
+            "database-migration".to_string(),
+            FileDisposition::ManualMigration,
+            false,
+            "database migrations are not translated".to_string(),
+        )
+    } else if is_known_source_extension(&extension) {
+        (
+            "foreign-source".to_string(),
+            FileDisposition::Unsupported,
+            false,
+            "source language is not supported by this conversion".to_string(),
+        )
+    } else {
+        (
+            "unknown".to_string(),
+            FileDisposition::Unsupported,
+            false,
+            "no converter for this file type; migration is manual".to_string(),
+        )
+    };
+    ProjectFileClassification {
+        path: path.to_string(),
+        kind,
+        disposition,
+        handled,
+        reason,
+    }
+}
+
+fn module_graph(ir: &SemanticIr) -> Vec<ModuleGraphNode> {
+    let symbols = module_symbols(ir);
+    let mut nodes = ir
+        .modules
+        .iter()
+        .map(|module| {
+            let mut references = std::collections::BTreeSet::new();
+            for declaration in &module.declarations {
+                collect_declaration_references(declaration, &mut references);
+            }
+            let imports = references
+                .iter()
+                .filter_map(|reference| symbols.get(reference))
+                .filter(|(owner, _)| owner != &module.name)
+                .map(|(owner, _)| owner.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            ModuleGraphNode {
+                module: module.name.clone(),
+                declarations: module.declarations.len(),
+                imports,
+            }
+        })
+        .collect::<Vec<_>>();
+    nodes.sort_by(|left, right| left.module.cmp(&right.module));
+    nodes
+}
+
+fn entry_points(files: &[String]) -> Vec<EntryPoint> {
+    const CONVENTIONAL: &[(&str, &str)] = &[
+        ("main.ts", "application"),
+        ("index.ts", "library"),
+        ("app.ts", "application"),
+        ("server.ts", "server"),
+        ("main.py", "application"),
+        ("app.py", "application"),
+        ("manage.py", "server"),
+        ("__main__.py", "application"),
+        ("main.go", "application"),
+        ("main.rs", "application"),
+        ("lib.rs", "library"),
+        ("main.dart", "application"),
+        ("program.cs", "application"),
+        ("main.cpp", "application"),
+        ("main.java", "application"),
+        ("cli.ts", "cli"),
+        ("cli.py", "cli"),
+    ];
+    let mut entries = Vec::new();
+    for path in files {
+        let lower = file_name(path).to_ascii_lowercase();
+        for (candidate, kind) in CONVENTIONAL {
+            if lower == *candidate {
+                entries.push(EntryPoint {
+                    path: path.clone(),
+                    kind: kind.to_string(),
+                    evidence: format!("conventional entry file name `{candidate}`"),
+                });
+                break;
+            }
+        }
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    entries.dedup_by(|left, right| left.path == right.path);
+    entries
+}
+
+fn application_roles(
+    analysis: &universal_core::ProjectAnalysis,
+    entries: &[EntryPoint],
+    test_files: &[String],
+) -> Vec<String> {
+    let mut roles = BTreeSet::new();
+    for framework in &analysis.frameworks {
+        match framework.name.as_str() {
+            "React" | "Next.js" | "Vue" | "Nuxt" | "Svelte" | "SvelteKit" | "Angular" | "Astro"
+            | "Flutter" => {
+                roles.insert("web-frontend".to_string());
+            }
+            "Express" | "Fastify" | "NestJS" => {
+                roles.insert("backend-service".to_string());
+            }
+            _ => {}
+        }
+    }
+    if analysis
+        .frameworks
+        .iter()
+        .any(|framework| framework.name.contains("Spring") || framework.name == "Django")
+    {
+        roles.insert("backend-service".to_string());
+    }
+    for entry in entries {
+        match entry.kind.as_str() {
+            "server" => {
+                roles.insert("server".to_string());
+            }
+            "cli" => {
+                roles.insert("cli".to_string());
+            }
+            "application" => {
+                roles.insert("application".to_string());
+            }
+            "library" => {
+                roles.insert("library".to_string());
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        roles.insert("library".to_string());
+    }
+    if !test_files.is_empty() {
+        roles.insert("test-suite".to_string());
+    }
+    roles.into_iter().collect()
+}
+
+fn framework_architecture(
+    analysis: &universal_core::ProjectAnalysis,
+    files: &[String],
+) -> Vec<String> {
+    let mut architecture = analysis
+        .frameworks
+        .iter()
+        .map(|framework| framework.name.clone())
+        .collect::<BTreeSet<_>>();
+    let has = |prefix: &str| files.iter().any(|path| path.starts_with(prefix));
+    if architecture.contains("Next.js") {
+        if files
+            .iter()
+            .any(|path| path.starts_with("app/") && file_name(path).starts_with("page."))
+        {
+            architecture.insert("next-app-router".to_string());
+        }
+        if has("pages/") {
+            architecture.insert("next-pages-router".to_string());
+        }
+    }
+    if files.iter().any(|path| file_name(path) == "manage.py") {
+        architecture.insert("django-project-layout".to_string());
+    }
+    if has("src/main/java/") {
+        architecture.insert("jvm-standard-layout".to_string());
+    }
+    if has("cmd/") {
+        architecture.insert("go-cmd-layout".to_string());
+    }
+    if has("internal/") {
+        architecture.insert("go-internal-packages".to_string());
+    }
+    if files
+        .iter()
+        .any(|path| path.ends_with("prisma/schema.prisma"))
+    {
+        architecture.insert("prisma-data-layer".to_string());
+    }
+    if files.iter().any(|path| path.starts_with("db/migrate/")) {
+        architecture.insert("rails-migrations".to_string());
+    }
+    architecture.into_iter().collect()
+}
+
+fn environment_names(line: &str) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+    for (needle, pattern) in [
+        ("process.env.", "process.env"),
+        ("import.meta.env.", "import.meta.env"),
+        ("os.environ[", "os.environ"),
+        ("os.environ.get(", "os.environ.get"),
+        ("os.getenv(", "os.getenv"),
+        ("os.Getenv(", "os.Getenv"),
+        ("Deno.env.get(", "Deno.env.get"),
+    ] {
+        let mut rest = line;
+        while let Some(index) = rest.find(needle) {
+            let after = &rest[index + needle.len()..];
+            let name = match after.chars().next() {
+                Some(quote @ ('"' | '\'')) => {
+                    after[1..].split(quote).next().unwrap_or("").to_string()
+                }
+                _ => after
+                    .chars()
+                    .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                    .collect::<String>(),
+            };
+            if !name.is_empty() {
+                names.push((name, pattern.to_string()));
+            }
+            rest = after;
+        }
+    }
+    names
+}
+
+fn scan_environment_references(
+    sources: &[(String, Vec<u8>)],
+    references: &mut Vec<EnvironmentReference>,
+) {
+    for (path, contents) in sources {
+        if is_binary_extension(&file_extension(path)) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(contents) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            for (name, pattern) in environment_names(line) {
+                if references.len() >= MAX_ENVIRONMENT_REFERENCES {
+                    return;
+                }
+                references.push(EnvironmentReference {
+                    name,
+                    path: path.clone(),
+                    line: index + 1,
+                    pattern,
+                });
+            }
+        }
+    }
+}
+
+fn build_project_inventory(
+    root: &Path,
+    ir: &SemanticIr,
+    source_contents: &[(String, Vec<u8>)],
+) -> Result<ProjectConversionInventory, ApplicationError> {
+    let files = universal_project::list_project_files(root)?;
+    let analysis = universal_project::analyze_project(root)?;
+    let manifest_inventory = universal_project::analyze_manifest_inventory(root)?;
+
+    let convertible_modules = ir
+        .modules
+        .iter()
+        .map(|module| module.name.clone())
+        .collect::<BTreeSet<_>>();
+    let convertible_extensions = ir
+        .modules
+        .iter()
+        .map(|module| file_extension(&module.name))
+        .filter(|extension| !extension.is_empty())
+        .collect::<BTreeSet<_>>();
+
+    let mut classifications = files
+        .iter()
+        .map(|path| classify_project_file(path, &convertible_modules, &convertible_extensions))
+        .collect::<Vec<_>>();
+    classifications.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let assets_and_resources = classifications
+        .iter()
+        .filter(|file| file.disposition == FileDisposition::CopyableResource)
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    let configuration_files = classifications
+        .iter()
+        .filter(|file| {
+            file.disposition == FileDisposition::MappableConfiguration
+                && file.kind == "configuration"
+        })
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    let test_files = classifications
+        .iter()
+        .filter(|file| file.kind == "test-source")
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    let external_api_contracts = classifications
+        .iter()
+        .filter(|file| file.kind == "api-contract")
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    let build_and_packaging_files = files
+        .iter()
+        .filter(|path| {
+            let lower = file_name(path).to_ascii_lowercase();
+            is_configuration_file(&lower)
+                || is_lockfile(&lower)
+                || lower.starts_with("dockerfile")
+                || lower.starts_with("docker-compose")
+                || lower.starts_with("gradlew")
+                || lower.starts_with("mvnw")
+                || lower == "manifest.in"
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+
+    let mut environment_references = Vec::new();
+    scan_environment_references(source_contents, &mut environment_references);
+    for path in &files {
+        let lower = file_name(path).to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            ".env.example" | ".env.sample" | ".env.template"
+        ) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(path)) else {
+            continue;
+        };
+        for (index, line) in text.lines().enumerate() {
+            let key = line.split('=').next().unwrap_or("").trim();
+            if key.is_empty() || key.starts_with('#') {
+                continue;
+            }
+            environment_references.push(EnvironmentReference {
+                name: key.to_string(),
+                path: path.clone(),
+                line: index + 1,
+                pattern: "env-file-key".to_string(),
+            });
+        }
+    }
+    environment_references.sort_by(|left, right| {
+        (&left.path, left.line, &left.name).cmp(&(&right.path, right.line, &right.name))
+    });
+    environment_references.dedup();
+
+    let entries = entry_points(&files);
+    let modules = module_graph(ir);
+    let roles = application_roles(&analysis, &entries, &test_files);
+    let architecture = framework_architecture(&analysis, &files);
+
+    let mut counts = BTreeMap::<String, usize>::new();
+    for file in &classifications {
+        *counts.entry(file.kind.clone()).or_insert(0) += 1;
+        *counts.entry(file.disposition.id().to_string()).or_insert(0) += 1;
+        if file.handled {
+            *counts.entry("handled-files".to_string()).or_insert(0) += 1;
+        }
+    }
+    *counts.entry("modules".to_string()).or_insert(0) += ir.modules.len();
+    *counts.entry("declarations".to_string()).or_insert(0) += ir
+        .modules
+        .iter()
+        .map(|module| module.declarations.len())
+        .sum::<usize>();
+    *counts.entry("dependencies".to_string()).or_insert(0) += manifest_inventory.dependencies.len();
+    *counts
+        .entry("environment-references".to_string())
+        .or_insert(0) += environment_references.len();
+
+    let resolved = manifest_inventory
+        .dependencies
+        .iter()
+        .map(|dependency| ResolvedDependency {
+            ecosystem: dependency.ecosystem.clone(),
+            name: dependency.name.clone(),
+            requirement: dependency.requirement.clone(),
+            resolved_version: dependency.resolved_version.clone(),
+            dependency_kind: dependency.dependency_kind.clone(),
+            checksum: dependency.checksum.clone(),
+        })
+        .collect::<Vec<_>>();
+
+    let mut handled = vec![
+        format!(
+            "converted {} source modules ({} declarations) to the selected target backends",
+            ir.modules.len(),
+            ir.modules
+                .iter()
+                .map(|module| module.declarations.len())
+                .sum::<usize>()
+        ),
+        "regenerated the target package/module structure".to_string(),
+    ];
+    if classifications
+        .iter()
+        .any(|file| file.kind == "package-marker" && file.handled)
+    {
+        handled.push("regenerated Python package markers".to_string());
+    }
+    let mut not_handled = Vec::new();
+    if !assets_and_resources.is_empty() {
+        not_handled.push(format!(
+            "{} asset/resource files were not copied",
+            assets_and_resources.len()
+        ));
+    }
+    if !configuration_files.is_empty() {
+        not_handled.push(format!(
+            "{} configuration files were not rewritten",
+            configuration_files.len()
+        ));
+    }
+    let secrets = classifications
+        .iter()
+        .filter(|file| file.kind == "secret")
+        .count();
+    if secrets > 0 {
+        not_handled.push(format!(
+            "{secrets} secret files were not read, copied or rotated"
+        ));
+    }
+    if !external_api_contracts.is_empty() {
+        not_handled.push(format!(
+            "{} external API contracts were not regenerated",
+            external_api_contracts.len()
+        ));
+    }
+    not_handled.push(
+        "runtime configuration and environment values were not migrated or validated".to_string(),
+    );
+    not_handled.push("test files were converted as source but no test was executed".to_string());
+    not_handled.push("dependencies were not installed".to_string());
+    not_handled.push("source lockfiles were not reused".to_string());
+    let ecosystems = manifest_inventory
+        .manifests
+        .iter()
+        .map(|record| record.ecosystem.clone())
+        .collect::<BTreeSet<_>>();
+    if ecosystems.len() > 1 {
+        not_handled.push(format!(
+            "{} manifest ecosystems were inventoried; only the selected source language was converted",
+            ecosystems.len()
+        ));
+    }
+
+    Ok(ProjectConversionInventory {
+        schema_version: PROJECT_INVENTORY_SCHEMA_VERSION,
+        project_kind: if analysis.workspace_manifests.is_empty() {
+            "package".to_string()
+        } else {
+            "workspace".to_string()
+        },
+        nested_project_boundaries: analysis.candidate_projects.clone(),
+        workspace_manifests: analysis.workspace_manifests.clone(),
+        workspace_members: analysis.workspace_members.clone(),
+        module_graph: modules,
+        entry_points: entries,
+        dependency_graph: DependencyGraphInventory {
+            direct_dependencies: analysis.dependencies.clone(),
+            workspace_members: analysis.workspace_members.clone(),
+            manifests: manifest_inventory
+                .manifests
+                .iter()
+                .map(|record| record.path.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            local_edges: manifest_inventory.local_edges.clone(),
+            cycles: manifest_inventory.cycles.clone(),
+            resolved,
+            unsupported: manifest_inventory.unsupported.clone(),
+            details: manifest_inventory.to_json(),
+        },
+        application_roles: roles,
+        files: classifications,
+        assets_and_resources,
+        configuration_files,
+        environment_references,
+        test_files,
+        build_and_packaging_files,
+        framework_architecture: architecture,
+        external_api_contracts,
+        counts,
+        handled,
+        not_handled,
+    })
+}
+
 fn generate_module_files(
     target: &ModuleTarget,
     ir: &SemanticIr,
@@ -2585,6 +5050,7 @@ fn generate_module_files(
     match target {
         ModuleTarget::PythonDataclasses => generate_python_project(ir),
         ModuleTarget::RustModule => generate_rust_project(ir),
+        ModuleTarget::GoModule => crate::go_backend::generate_go_project(ir),
         ModuleTarget::External(id) => {
             let backend = external.ok_or_else(|| {
                 PluginError::Unsupported(format!(
@@ -2615,12 +5081,14 @@ pub struct ModuleConversionResult {
     pub files: Vec<String>,
     pub declaration_count: usize,
     pub ir_cache_status: String,
+    pub output_cache_status: String,
     pub build_status: String,
     pub test_status: String,
     pub dependency_resolver: Option<String>,
     pub dependency_mappings: Vec<DependencyMapping>,
     pub validator: Option<String>,
     pub validation_status: String,
+    pub project_inventory: ProjectConversionInventory,
 }
 
 impl Serialize for ModuleConversionResult {
@@ -2629,7 +5097,7 @@ impl Serialize for ModuleConversionResult {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("ModuleConversionResult", 15)?;
+        let mut state = serializer.serialize_struct("ModuleConversionResult", 17)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("destination", &self.destination)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -2639,12 +5107,14 @@ impl Serialize for ModuleConversionResult {
         state.serialize_field("files", &self.files)?;
         state.serialize_field("declaration_count", &self.declaration_count)?;
         state.serialize_field("ir_cache_status", &self.ir_cache_status)?;
+        state.serialize_field("output_cache_status", &self.output_cache_status)?;
         state.serialize_field("build_status", &self.build_status)?;
         state.serialize_field("test_status", &self.test_status)?;
         state.serialize_field("dependency_resolver", &self.dependency_resolver)?;
         state.serialize_field("dependency_mappings", &self.dependency_mappings)?;
         state.serialize_field("validator", &self.validator)?;
         state.serialize_field("validation_status", &self.validation_status)?;
+        state.serialize_field("project_inventory", &self.project_inventory)?;
         state.end()
     }
 }
@@ -2705,6 +5175,8 @@ impl UniversalApplication {
                 external_frontend: None,
                 external_resolver: None,
                 external_validator: None,
+                resolver_bundle_digest: None,
+                validator_bundle_digest: None,
             },
             None,
         )
@@ -2728,6 +5200,8 @@ impl UniversalApplication {
                 external_frontend: None,
                 external_resolver: None,
                 external_validator: None,
+                resolver_bundle_digest: None,
+                validator_bundle_digest: None,
             },
             Some(backend),
         )
@@ -2751,6 +5225,8 @@ impl UniversalApplication {
                 external_frontend: Some(frontend),
                 external_resolver: None,
                 external_validator: None,
+                resolver_bundle_digest: None,
+                validator_bundle_digest: None,
             },
             None,
         )
@@ -2776,6 +5252,8 @@ impl UniversalApplication {
                 external_frontend: plugins.frontend,
                 external_resolver: plugins.dependency_resolver,
                 external_validator: plugins.validator,
+                resolver_bundle_digest: plugins.bundle_identity.dependency_resolver,
+                validator_bundle_digest: plugins.bundle_identity.validator,
             },
             plugins.backend,
         )
@@ -2805,6 +5283,8 @@ impl UniversalApplication {
                 external_frontend: None,
                 external_resolver: None,
                 external_validator: None,
+                resolver_bundle_digest: None,
+                validator_bundle_digest: None,
             },
             None,
         )
@@ -2827,6 +5307,8 @@ impl UniversalApplication {
         let external_frontend = hooks.external_frontend;
         let external_resolver = hooks.external_resolver;
         let external_validator = hooks.external_validator;
+        let resolver_bundle_digest = hooks.resolver_bundle_digest;
+        let validator_bundle_digest = hooks.validator_bundle_digest;
         self.validate_module_spec(spec)?;
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
@@ -2848,6 +5330,8 @@ impl UniversalApplication {
         {
             return Err(ApplicationError::SourceChanged);
         }
+        let inventory_sources: Vec<(String, Vec<u8>)>;
+        let frontend_identity;
         let (ir, ir_cache_status) = match external_frontend {
             Some(frontend) => {
                 let sources = universal_project::read_project_sources(source)?;
@@ -2858,18 +5342,32 @@ impl UniversalApplication {
                     .parse(&sources)
                     .map_err(ApplicationError::Unsupported)?;
                 validate_external_frontend_ir(&ir, &sources)?;
+                inventory_sources = sources;
+                frontend_identity = serde_json::json!({
+                    "kind": "external",
+                    "id": frontend.id(),
+                    "version": frontend.version(),
+                    "bundle_sha256": frontend.bundle_digest(),
+                });
                 (ir, "bypass-external-frontend")
             }
             None => {
                 let (language, sources) = universal_project::read_module_sources(source)?;
-                extract_module_ir_cached(&source_fingerprint, language.id(), &sources).map_err(
-                    |error| match error {
-                        universal_project::ProjectError::Unsupported(message) => {
-                            ApplicationError::Unsupported(message)
-                        }
-                        other => ApplicationError::Project(other),
-                    },
-                )?
+                frontend_identity = serde_json::json!({
+                    "kind": "builtin",
+                    "id": language.id(),
+                    "compiler_version": env!("CARGO_PKG_VERSION"),
+                });
+                let extracted =
+                    extract_module_ir_cached(&source_fingerprint, language.id(), &sources)
+                        .map_err(|error| match error {
+                            universal_project::ProjectError::Unsupported(message) => {
+                                ApplicationError::Unsupported(message)
+                            }
+                            other => ApplicationError::Project(other),
+                        })?;
+                inventory_sources = sources;
+                extracted
             }
         };
         if is_cancelled() {
@@ -2892,6 +5390,12 @@ impl UniversalApplication {
             .iter()
             .map(|module| module.declarations.len())
             .sum();
+        // Project-wide conversion model: what the source project contains,
+        // what is convertible, and what this conversion does not handle.
+        let project_inventory = build_project_inventory(source, &ir, &inventory_sources)?;
+        if is_cancelled() {
+            return Err(ApplicationError::Cancelled);
+        }
 
         // Dependency resolution runs before staging is created, so a malformed
         // or failed plugin response can never leave partial output behind.
@@ -2914,6 +5418,55 @@ impl UniversalApplication {
             .as_ref()
             .map(|resolution| resolution.mappings.clone())
             .unwrap_or_default();
+
+        // Plugin identity participates in the config fingerprint and in every
+        // output-cache key. A changed bundle digest therefore invalidates
+        // cached output even when the source is unchanged.
+        let backend_identity = match external {
+            Some(backend) => serde_json::json!({
+                "kind": "external",
+                "id": backend.id(),
+                "version": backend.version(),
+                "bundle_sha256": backend.bundle_digest(),
+            }),
+            None => serde_json::Value::Null,
+        };
+        let validator_identity_pre = external_validator.map(|validator| {
+            serde_json::json!({
+                "id": validator.id(),
+                "version": validator.version(),
+                "bundle_sha256": validator_bundle_digest,
+            })
+        });
+        let plugin_identity = serde_json::json!({
+            "frontend": frontend_identity,
+            "backend": backend_identity,
+            "dependency_resolver": dependency_resolver_identity.as_ref().map(|identity| {
+                serde_json::json!({
+                    "id": identity,
+                    "bundle_sha256": resolver_bundle_digest,
+                })
+            }),
+            "validator": validator_identity_pre,
+        });
+        let ir_digest = ir_digest(&ir)?;
+        // A plugin whose bundle identity is unknown could change under the same
+        // key, so its output is generated every time instead of being reused.
+        let output_cache_bypass = external.is_some_and(|backend| backend.bundle_digest().is_none());
+        let output_cache_keys = targets
+            .iter()
+            .map(|(role, target)| {
+                module_output_cache_key(
+                    spec,
+                    role,
+                    target,
+                    &ir,
+                    &source_fingerprint,
+                    &ir_digest,
+                    &plugin_identity,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let parent = destination
             .parent()
@@ -2940,6 +5493,24 @@ impl UniversalApplication {
 
         let mut files = Vec::new();
         let mut report_targets = Vec::new();
+        // Reuse unchanged target output. The key binds source content (via the
+        // whole-IR digest), target configuration, versions and plugin bundle
+        // identities; an entry is only returned after its integrity digests match.
+        let mut cached_outputs = Vec::with_capacity(targets.len());
+        for key in &output_cache_keys {
+            let cached = if output_cache_bypass {
+                crate::CacheCounters::record(&MODULE_OUTPUT_COUNTERS.bypassed);
+                None
+            } else {
+                module_output_cache_lookup(
+                    module_output_cache(),
+                    &MODULE_OUTPUT_COUNTERS,
+                    key,
+                    &ir_digest,
+                )
+            };
+            cached_outputs.push(cached);
+        }
         // Independent target backends run on separate threads; the results are
         // written in the declared target order so output stays deterministic.
         // External backends are not required to be Send/Sync, so a run that
@@ -2950,24 +5521,30 @@ impl UniversalApplication {
         let generated = if has_external {
             targets
                 .iter()
-                .map(|(role, target)| {
-                    (
-                        role.clone(),
-                        target.clone(),
-                        generate_module_files(target, &ir, external),
-                    )
+                .enumerate()
+                .map(|(index, (role, target))| {
+                    let result = match &cached_outputs[index] {
+                        Some(files) => Ok(files.clone()),
+                        None => generate_module_files(target, &ir, external),
+                    };
+                    (role.clone(), target.clone(), result)
                 })
                 .collect::<Vec<_>>()
         } else {
             std::thread::scope(|scope| {
                 let handles = targets
                     .iter()
-                    .map(|(role, target)| {
+                    .enumerate()
+                    .map(|(index, (role, target))| {
                         let role = role.clone();
                         let target = target.clone();
                         let ir = &ir;
+                        let cached = cached_outputs[index].as_ref();
                         scope.spawn(move || {
-                            let result = generate_module_files(&target, ir, None);
+                            let result = match cached {
+                                Some(files) => Ok(files.clone()),
+                                None => generate_module_files(&target, ir, None),
+                            };
                             (role, target, result)
                         })
                     })
@@ -2987,7 +5564,8 @@ impl UniversalApplication {
                     .collect::<Vec<_>>()
             })
         };
-        for (role, target, generated) in generated {
+        let mut output_cache_statuses = Vec::new();
+        for (index, (role, target, generated)) in generated.into_iter().enumerate() {
             let role = &role;
             let target = &target;
             if is_cancelled() {
@@ -2995,6 +5573,21 @@ impl UniversalApplication {
             }
             let generated =
                 generated.map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+            let cache_status = if output_cache_bypass {
+                "bypass"
+            } else if cached_outputs[index].is_some() {
+                "hit"
+            } else {
+                module_output_cache_store(
+                    module_output_cache(),
+                    &MODULE_OUTPUT_COUNTERS,
+                    output_cache_keys[index].clone(),
+                    ir_digest.clone(),
+                    generated.clone(),
+                );
+                "miss"
+            };
+            output_cache_statuses.push(format!("{role}:{cache_status}"));
             let target_root = staging_guard.path().join(role);
             fs::create_dir_all(&target_root)?;
             for file in generated {
@@ -3021,11 +5614,29 @@ impl UniversalApplication {
                         .replace('\\', "/"),
                 );
             }
+            if *target == ModuleTarget::RustModule {
+                // A real Cargo package for the generated module tree: the library
+                // root is `lib.rs` at this directory, and no dependency is invented.
+                let package = cargo_package_name(&spec.project_name);
+                write_file(
+                    &target_root.join("Cargo.toml"),
+                    &format!(
+                        "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n"
+                    ),
+                )?;
+                files.push(
+                    Path::new(role)
+                        .join("Cargo.toml")
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
             report_targets.push(serde_json::json!({
                 "role": role,
                 "target": target.target_id()
             }));
         }
+        let output_cache_status = output_cache_statuses.join(",");
         let target_ids = targets
             .iter()
             .map(|(_, target)| target.target_id())
@@ -3087,6 +5698,7 @@ impl UniversalApplication {
                 "project_name": spec.project_name,
                 "source": "typescript-semantic-ir",
                 "targets": &report_targets,
+                "plugins": &plugin_identity,
                 "dependency_resolver": &dependency_resolver_identity,
                 "dependency_mappings": &dependency_mappings,
                 "validator": &validator_identity,
@@ -3098,6 +5710,7 @@ impl UniversalApplication {
             match &targets[0].1 {
                 ModuleTarget::PythonDataclasses => "typescript-to-python-module",
                 ModuleTarget::RustModule => "typescript-to-rust-module",
+                ModuleTarget::GoModule => "typescript-to-go-module",
                 ModuleTarget::External(_) => "typescript-to-plugin-module",
             }
         } else {
@@ -3105,6 +5718,7 @@ impl UniversalApplication {
         };
         files.extend(
             [
+                "project-inventory.json",
                 "universal.manifest.json",
                 "diagnostics.json",
                 "provenance.json",
@@ -3113,12 +5727,18 @@ impl UniversalApplication {
             .into_iter()
             .map(str::to_string),
         );
+        write_file(
+            &staging_guard.path().join("project-inventory.json"),
+            &serde_json::to_string_pretty(&project_inventory)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
         let manifest = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "status": "converted",
             "operation": operation_id,
             "target": target_ids.join(","),
             "targets": &report_targets,
+            "plugins": &plugin_identity,
             "dependency_resolver": &dependency_resolver_identity,
             "dependency_mappings": &dependency_mappings,
             "validator": &validator_identity,
@@ -3129,6 +5749,12 @@ impl UniversalApplication {
             "semantic_ir_schema_version": ir.metadata.schema_version,
             "build_status": "not-run",
             "test_status": "not-run",
+            "project_inventory": {
+                "artifact": "project-inventory.json",
+                "counts": &project_inventory.counts,
+                "handled": &project_inventory.handled,
+                "not_handled": &project_inventory.not_handled,
+            },
             "unsupported_features": ["TypeScript constructs outside the supported frontend subset"]
         });
         write_file(
@@ -3143,6 +5769,24 @@ impl UniversalApplication {
             "message":"Only declarations representable in the selected target were converted.",
             "remediation":"Review the frontend support boundary before integration."
         })];
+        let copyable = project_inventory.assets_and_resources.len();
+        let configuration = project_inventory.configuration_files.len();
+        let secrets = project_inventory
+            .files
+            .iter()
+            .filter(|file| file.kind == "secret")
+            .count();
+        if copyable + configuration + secrets > 0 {
+            output_diagnostics.push(serde_json::json!({
+                "code": "project-resources-not-migrated",
+                "severity": "warning",
+                "stage": "planning",
+                "message": format!(
+                    "{copyable} assets/resources, {configuration} configuration files and {secrets} secret files were classified but not migrated."
+                ),
+                "remediation": "Copy or rewrite them in the target project. Secrets and runtime configuration are never read or copied by this conversion."
+            }));
+        }
         if let Some(resolution) = &dependency_resolution {
             for diagnostic in &resolution.diagnostics {
                 output_diagnostics.push(
@@ -3171,12 +5815,14 @@ impl UniversalApplication {
                 "operation": operation_id,
                 "source": "typescript-semantic-ir",
                 "targets": &report_targets,
+                "plugins": &plugin_identity,
                 "dependency_resolver": &dependency_resolver_identity,
                 "dependency_mappings": &dependency_mappings,
                 "validator": &validator_identity,
                 "validation_status": &validation_status,
                 "source_fingerprint": source_fingerprint,
                 "config_fingerprint": config_fingerprint,
+                "ir_digest": ir_digest,
                 "ir_version": ir.metadata.ir_version,
                 "declaration_count": declaration_count
             }))
@@ -3233,10 +5879,52 @@ impl UniversalApplication {
             }
             None => String::new(),
         };
+        let count = |kind: &str| project_inventory.counts.get(kind).copied().unwrap_or(0);
+        let not_handled_lines = project_inventory
+            .not_handled
+            .iter()
+            .map(|item| format!("- {item}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let project_section = format!(
+            "\n## Project inventory\n\n- Project kind: {}\n- Files classified: {}\n- Convertible source: {} (handled {})\n- Copyable resources: {}\n- Mappable configuration: {}\n- Manual migration: {}\n- Unsupported: {}\n- Modules: {} ({} declarations)\n- Entry points: {}\n- Application roles: {}\n- Environment references: {}\n- External API contracts: {}\n\n### Not handled by this conversion\n\n{not_handled_lines}\n",
+            project_inventory.project_kind,
+            project_inventory.files.len(),
+            count("convertible-source"),
+            count("handled-files"),
+            count("copyable-resource"),
+            count("mappable-configuration"),
+            count("manual-migration"),
+            count("unsupported"),
+            count("modules"),
+            count("declarations"),
+            project_inventory.entry_points.len(),
+            project_inventory.application_roles.join(", "),
+            project_inventory.environment_references.len(),
+            project_inventory.external_api_contracts.len(),
+        );
+        let plugin_section = format!(
+            "\n## Plugins\n\n- Frontend: {}\n- Backend: {}\n- Frontend bundle SHA-256: {}\n- Backend bundle SHA-256: {}\n- Resolver bundle SHA-256: {}\n- Validator bundle SHA-256: {}\n",
+            external_frontend
+                .map(|frontend| match frontend.version() {
+                    Some(version) => format!("{}@{version}", frontend.id()),
+                    None => frontend.id().to_string(),
+                })
+                .unwrap_or_else(|| "builtin".to_string()),
+            external.map(|backend| backend.id()).unwrap_or("builtin"),
+            external_frontend
+                .and_then(|frontend| frontend.bundle_digest())
+                .unwrap_or("not-provided"),
+            external
+                .and_then(|backend| backend.bundle_digest())
+                .unwrap_or("not-provided"),
+            resolver_bundle_digest.unwrap_or("not-provided"),
+            validator_bundle_digest.unwrap_or("not-provided"),
+        );
         write_file(
             &staging_guard.path().join("universal-report.md"),
             &format!(
-                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n{dependency_section}{validator_section}\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
+                "# UNIVERSAL Conversion Report\n\n- Operation: TypeScript module to {}\n- Source fingerprint: {source_fingerprint}\n- Declarations: {declaration_count}\n- Build status: not-run\n- Test status: not-run\n{dependency_section}{validator_section}{project_section}{plugin_section}\n## Support boundary\n\n- Exported interfaces, type aliases, enums, and typed functions within the documented subset.\n- Unsupported TypeScript constructs block conversion before output is published.\n",
                 target_ids.join(", ")
             ),
         )?;
@@ -3261,12 +5949,14 @@ impl UniversalApplication {
             files,
             declaration_count,
             ir_cache_status: ir_cache_status.to_string(),
+            output_cache_status,
             build_status: "not-run".to_string(),
             test_status: "not-run".to_string(),
             dependency_resolver: dependency_resolver_identity,
             dependency_mappings,
             validator: validator_identity,
             validation_status,
+            project_inventory,
         };
         let mut envelope_diagnostics = vec![universal_core::Diagnostic {
             code: "partial-module-conversion".to_string(),
@@ -3299,12 +5989,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> PathBuf {
+        // The wall clock can be coarse on Windows, so two parallel tests may read
+        // the same nanosecond. A process-wide counter keeps every path unique.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "universal-module-test-{}-{nonce}",
+            "universal-module-test-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir_all(&path).unwrap();
@@ -3365,6 +6059,99 @@ export function sum(values: number[]): number {
 "#;
 
     #[test]
+    fn python_map_and_set_literals_render_as_ordered_python_collections() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("collections_app.py"),
+            "def ordered() -> int:\n    d: dict[int, int] = {2: 20, 1: 10}\n    total: int = 0\n    for k in d:\n        total = total * 10 + d[k]\n    return total\n\ndef set_sum() -> int:\n    s: set[int] = {3, 1, 2}\n    total: int = 0\n    for x in s:\n        total = total + x\n    return total\n",
+        )
+        .unwrap();
+        let sources = universal_project::read_python_sources(&source).unwrap();
+        let ir = universal_project::extract_python_semantic_ir(&sources).unwrap();
+        let kinds = ir.modules[0]
+            .declarations
+            .iter()
+            .filter_map(|declaration| match &declaration.kind {
+                DeclarationKind::Function(function) => function.body.as_ref(),
+                _ => None,
+            })
+            .flat_map(body_expressions)
+            .collect::<Vec<_>>();
+        assert!(
+            kinds.contains(&"map".to_string()),
+            "non-string dict literal must lower to Map: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"set".to_string()),
+            "set literal must lower to Set: {kinds:?}"
+        );
+
+        let files = generate_python_project(&ir).unwrap();
+        let output = root.join("generated");
+        for file in &files {
+            let path = output.join(&file.relative_path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, &file.contents).unwrap();
+        }
+        let python = std::process::Command::new("python")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, 'backend'); import collections_app; assert collections_app.ordered() == 210, collections_app.ordered(); assert collections_app.set_sum() == 6, collections_app.set_sum()",
+            ])
+            .current_dir(&output)
+            .output()
+            .unwrap();
+        assert!(
+            python.status.success(),
+            "generated Python failed: {}",
+            String::from_utf8_lossy(&python.stderr)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn body_expressions(statement: &Statement) -> Vec<String> {
+        let mut kinds = Vec::new();
+        match &statement.kind {
+            StatementKind::Block { statements } => {
+                for statement in statements {
+                    kinds.extend(body_expressions(statement));
+                }
+            }
+            StatementKind::Let {
+                initializer: Some(initializer),
+                ..
+            } => kinds.extend(expression_kinds(initializer)),
+            StatementKind::Expression { expression } => kinds.extend(expression_kinds(expression)),
+            StatementKind::Return { value: Some(value) } => {
+                kinds.extend(expression_kinds(value));
+            }
+            StatementKind::ForEach { body, .. } | StatementKind::While { body, .. } => {
+                kinds.extend(body_expressions(body));
+            }
+            StatementKind::Assignment { value, .. } => kinds.extend(expression_kinds(value)),
+            _ => {}
+        }
+        kinds
+    }
+
+    fn expression_kinds(expression: &Expression) -> Vec<String> {
+        let mut kinds = vec![match &expression.kind {
+            ExpressionKind::Map { .. } => "map",
+            ExpressionKind::Set { .. } => "set",
+            _ => "",
+        }
+        .to_string()];
+        kinds.retain(|kind| !kind.is_empty());
+        kinds
+    }
+
+    #[test]
     fn converts_a_typescript_module_to_python_and_rust() {
         let root = temp_dir();
         let source = root.join("source");
@@ -3382,6 +6169,7 @@ export function sum(values: number[]): number {
             "backend/models.py",
             "backend/pyproject.toml",
             "shared/models.rs",
+            "shared/Cargo.toml",
             "universal.manifest.json",
             "diagnostics.json",
             "provenance.json",
@@ -3516,7 +6304,7 @@ export function sum(values: number[]): number {
         fs::create_dir(&source).unwrap();
         fs::write(
             source.join("models.ts"),
-            "export function loop(value: string): string {\n  for (;;) {}\n  return value;\n}\n",
+            "export function loop(value: string): string {\n  do {} while (false);\n  return value;\n}\n",
         )
         .unwrap();
         let output = root.join("generated");
@@ -3664,7 +6452,11 @@ export function classify(value: number): string {
             base < derived,
             "base class must be emitted first:\n{python}"
         );
-        assert!(python.contains("except Exception as error:"), "{python}");
+        assert!(
+            python.contains("except Exception as _universal_caught:")
+                && python.contains("error = _universal_caught.universal_value"),
+            "{python}"
+        );
         let python_run = std::process::Command::new("python")
             .args([
                 "-I",
@@ -3842,11 +6634,15 @@ export function classify(value: number): string {
             "export class Accumulator {\n  constructor(public total: number) {\n  }\n  public add(amount: number): number {\n    this.total = this.total + amount;\n    return this.total;\n  }\n}\n",
         )
         .unwrap();
-        let error = UniversalApplication
+        // Field mutation is lowered to an exclusive `&mut self` receiver.
+        UniversalApplication
             .convert_typescript_module_for_spec(&source, &spec(), &root.join("mutation"))
-            .unwrap_err();
-        assert!(error.to_string().contains("mutate fields"), "{error}");
-        assert!(!root.join("mutation").exists());
+            .unwrap();
+        let generated = fs::read_dir(root.join("mutation/shared"))
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+            .collect::<String>();
+        assert!(generated.contains("fn add(&mut self"), "{generated}");
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -4090,6 +6886,7 @@ export function classify(value: number): string {
                     backend: None,
                     dependency_resolver: Some(&resolver),
                     validator: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4147,6 +6944,7 @@ export function classify(value: number): string {
                     backend: None,
                     dependency_resolver: Some(&resolver),
                     validator: None,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -4177,8 +6975,8 @@ export function classify(value: number): string {
         };
         let cases = [
             (
-                "array index",
-                "export function first(values: number[]): number { return values[0]; }\n",
+                "negative array index",
+                "export function first(values: number[]): number { return values[-1]; }\n",
             ),
             (
                 "string index",
@@ -4427,6 +7225,7 @@ export function classify(value: number): string {
                 backend: None,
                 dependency_resolver: None,
                 validator: Some(&validator),
+                ..Default::default()
             },
         )
     }
@@ -4495,6 +7294,525 @@ export function classify(value: number): string {
             convert_with_validator(&root, &malformed, ValidatorMode::Malformed).unwrap_err();
         assert!(matches!(error, ApplicationError::Unsupported(_)), "{error}");
         assert!(!malformed.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_inventory_classifies_files_and_reports_what_was_not_handled() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("models.ts"), SOURCE).unwrap();
+        fs::write(
+            source.join("main.ts"),
+            "import { User } from \"./models\";\nexport function describe(user: User): string {\n  return user.name;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("app.test.ts"),
+            "export function helper(value: number): number {\n  return value;\n}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(source.join("assets")).unwrap();
+        fs::write(source.join("assets/logo.png"), [0u8, 1, 2]).unwrap();
+        fs::write(source.join(".env"), "SECRET=value\n").unwrap();
+        fs::write(
+            source.join("package.json"),
+            r#"{"name":"inventory-fixture","version":"1.0.0","dependencies":{"react":"^19.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            source.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{"name":"inventory-fixture","dependencies":{"react":"^19.0.0"}},"node_modules/react":{"version":"19.0.0","integrity":"sha512-react","license":"MIT"}}}"#,
+        )
+        .unwrap();
+        fs::write(source.join("tsconfig.json"), "{}").unwrap();
+        fs::write(source.join("README.md"), "docs").unwrap();
+        fs::write(source.join("openapi.yaml"), "openapi: 3.0.0\n").unwrap();
+        fs::write(source.join("run.sh"), "echo hi\n").unwrap();
+
+        let output = root.join("generated");
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &output)
+            .unwrap();
+        let inventory = &result.data.project_inventory;
+
+        let source_file = inventory
+            .files
+            .iter()
+            .find(|file| file.path == "models.ts")
+            .unwrap();
+        assert_eq!(source_file.disposition, FileDisposition::ConvertibleSource);
+        assert!(source_file.handled);
+        let asset = inventory
+            .files
+            .iter()
+            .find(|file| file.path == "assets/logo.png")
+            .unwrap();
+        assert_eq!(asset.disposition, FileDisposition::CopyableResource);
+        assert!(!asset.handled);
+        let secret = inventory
+            .files
+            .iter()
+            .find(|file| file.path == ".env")
+            .unwrap();
+        assert_eq!(secret.disposition, FileDisposition::ManualMigration);
+        assert!(!secret.handled);
+        assert!(inventory.test_files.contains(&"app.test.ts".to_string()));
+        assert!(inventory
+            .assets_and_resources
+            .contains(&"assets/logo.png".to_string()));
+        assert!(inventory
+            .configuration_files
+            .contains(&"package.json".to_string()));
+        assert!(inventory
+            .external_api_contracts
+            .contains(&"openapi.yaml".to_string()));
+        assert!(inventory
+            .build_and_packaging_files
+            .contains(&"package-lock.json".to_string()));
+
+        // Module graph and dependency graph are modeled from the IR and manifests.
+        assert!(inventory.module_graph.iter().any(|node| {
+            node.module == "main.ts" && node.imports.contains(&"models.ts".to_string())
+        }));
+        assert!(inventory
+            .dependency_graph
+            .resolved
+            .iter()
+            .any(|dependency| {
+                dependency.name == "react"
+                    && dependency.resolved_version.as_deref() == Some("19.0.0")
+                    && dependency.checksum.as_deref() == Some("sha512-react")
+            }));
+        assert!(inventory
+            .framework_architecture
+            .contains(&"React".to_string()));
+        assert!(inventory
+            .application_roles
+            .contains(&"web-frontend".to_string()));
+
+        // Honest reporting: what was not done is explicit, and never claimed as handled.
+        for claim in [
+            "secret files were not read",
+            "asset/resource files were not copied",
+            "configuration files were not rewritten",
+            "runtime configuration and environment values were not migrated",
+            "dependencies were not installed",
+            "source lockfiles were not reused",
+        ] {
+            assert!(
+                inventory
+                    .not_handled
+                    .iter()
+                    .any(|entry| entry.contains(claim)),
+                "missing non-claim `{claim}` in {:?}",
+                inventory.not_handled
+            );
+        }
+        assert!(!inventory
+            .handled
+            .iter()
+            .any(|entry| entry.contains("secret") || entry.contains("asset")));
+
+        // The full inventory is an artifact and is referenced by the manifest/report.
+        assert!(output.join("project-inventory.json").is_file());
+        let manifest = fs::read_to_string(output.join("universal.manifest.json")).unwrap();
+        assert!(manifest.contains("project-inventory.json"));
+        let report = fs::read_to_string(output.join("universal-report.md")).unwrap();
+        assert!(report.contains("Not handled by this conversion"));
+        assert!(report.contains("secret files were not read"));
+        let diagnostics = fs::read_to_string(output.join("diagnostics.json")).unwrap();
+        assert!(diagnostics.contains("project-resources-not-migrated"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn project_inventory_records_environment_references() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("config.ts"),
+            "// Reads process.env.API_TOKEN at runtime.\nexport function echo(value: string): string {\n  return value;\n}\n",
+        )
+        .unwrap();
+        fs::write(source.join(".env.example"), "API_TOKEN=\nDB_URL=\n").unwrap();
+        let output = root.join("generated");
+        let result = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &output)
+            .unwrap();
+        let references = &result.data.project_inventory.environment_references;
+        assert!(references.iter().any(|reference| {
+            reference.name == "API_TOKEN"
+                && reference.path == "config.ts"
+                && reference.pattern == "process.env"
+        }));
+        assert!(references.iter().any(|reference| {
+            reference.name == "DB_URL" && reference.pattern == "env-file-key"
+        }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ir_digest_is_stable_across_clones_and_detects_changes() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("models.ts"), SOURCE).unwrap();
+        let sources = universal_project::read_typescript_sources(&source).unwrap();
+        let ir = extract_typescript_semantic_ir(&sources).unwrap();
+        let first = ir_digest(&ir).unwrap();
+        assert_eq!(first, ir_digest(&ir.clone()).unwrap());
+        let mut changed = ir.clone();
+        changed.modules[0].declarations.pop();
+        assert_ne!(first, ir_digest(&changed).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Every file under `root` as sorted (relative path, bytes).
+    fn read_output_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(base: &std::path::Path, dir: &std::path::Path, files: &mut Vec<(String, Vec<u8>)>) {
+            let mut entries = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(base, &path, files);
+                } else {
+                    files.push((
+                        path.strip_prefix(base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        fs::read(&path).unwrap(),
+                    ));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, root, &mut files);
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn output_cache_hit_is_byte_identical_to_a_clean_build() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        // Unique content keeps this test independent of entries other tests cached.
+        fs::write(
+            source.join("models.ts"),
+            format!("{SOURCE}export function unique_marker_9f3(): number {{ return 903; }}\n"),
+        )
+        .unwrap();
+        let first = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("first"))
+            .unwrap();
+        let second = UniversalApplication
+            .convert_typescript_module_for_spec(&source, &spec(), &root.join("second"))
+            .unwrap();
+
+        assert!(
+            first.data.output_cache_status.contains("miss"),
+            "{}",
+            first.data.output_cache_status
+        );
+        assert!(
+            second.data.output_cache_status.contains("hit"),
+            "{}",
+            second.data.output_cache_status
+        );
+        assert_eq!(second.data.ir_cache_status, "hit");
+        assert_eq!(
+            first.data.output_fingerprint,
+            second.data.output_fingerprint
+        );
+        assert_eq!(
+            read_output_tree(&root.join("first")),
+            read_output_tree(&root.join("second")),
+            "a cache hit must publish exactly the clean-build bytes"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupted_output_cache_entries_are_never_reused() {
+        let cache = Mutex::new(VecDeque::new());
+        let counters = crate::CacheCounters::new();
+        let files = vec![GeneratedFile {
+            relative_path: "backend/models.py".to_string(),
+            contents: "value = 1\n".to_string(),
+        }];
+        module_output_cache_store(
+            &cache,
+            &counters,
+            "key".to_string(),
+            "ir".to_string(),
+            files.clone(),
+        );
+        assert_eq!(
+            module_output_cache_lookup(&cache, &counters, "key", "ir"),
+            Some(files.clone())
+        );
+        assert_eq!(crate::CacheCounters::value(&counters.hits), 1);
+
+        cache.lock().unwrap()[0].files[0].contents = "value = 2\n".to_string();
+        assert_eq!(
+            module_output_cache_lookup(&cache, &counters, "key", "ir"),
+            None
+        );
+        assert_eq!(crate::CacheCounters::value(&counters.corrupted), 1);
+
+        // A mismatched IR digest is refused even with an intact file payload.
+        module_output_cache_store(
+            &cache,
+            &counters,
+            "key2".to_string(),
+            "ir-a".to_string(),
+            files.clone(),
+        );
+        assert_eq!(
+            module_output_cache_lookup(&cache, &counters, "key2", "ir-a"),
+            Some(files.clone())
+        );
+        assert_eq!(
+            module_output_cache_lookup(&cache, &counters, "key2", "ir-b"),
+            None
+        );
+    }
+
+    #[test]
+    fn output_cache_is_bounded_and_evicts_oldest_entries() {
+        let cache = Mutex::new(VecDeque::new());
+        let counters = crate::CacheCounters::new();
+        for index in 0..(MAX_MODULE_OUTPUT_CACHE_ENTRIES + 2) {
+            module_output_cache_store(
+                &cache,
+                &counters,
+                format!("key-{index}"),
+                "ir".to_string(),
+                vec![GeneratedFile {
+                    relative_path: "backend/m.py".to_string(),
+                    contents: format!("value = {index}\n"),
+                }],
+            );
+        }
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            MAX_MODULE_OUTPUT_CACHE_ENTRIES,
+            "the entry cap must be enforced"
+        );
+        assert!(crate::CacheCounters::value(&counters.evicted) >= 2);
+        assert_eq!(
+            module_output_cache_lookup(&cache, &counters, "key-0", "ir"),
+            None,
+            "the oldest entry must have been evicted"
+        );
+        assert!(module_output_cache_lookup(
+            &cache,
+            &counters,
+            &format!("key-{}", MAX_MODULE_OUTPUT_CACHE_ENTRIES + 1),
+            "ir"
+        )
+        .is_some());
+    }
+
+    struct FixtureFrontend {
+        bundle_digest: &'static str,
+    }
+
+    impl ExternalFrontend for FixtureFrontend {
+        fn id(&self) -> &str {
+            "fixture-frontend"
+        }
+
+        fn version(&self) -> Option<&str> {
+            Some("0.1.0")
+        }
+
+        fn bundle_digest(&self) -> Option<&str> {
+            Some(self.bundle_digest)
+        }
+
+        fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<SemanticIr, String> {
+            extract_typescript_semantic_ir(sources).map_err(|error| error.to_string())
+        }
+    }
+
+    #[test]
+    fn config_fingerprint_changes_when_the_plugin_bundle_changes() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Model { id: string; }\n",
+        )
+        .unwrap();
+        let convert = |digest: &'static str, output: &std::path::Path| {
+            let frontend = FixtureFrontend {
+                bundle_digest: digest,
+            };
+            UniversalApplication
+                .convert_typescript_module_for_spec_with_plugins(
+                    &source,
+                    &spec(),
+                    output,
+                    ModulePluginSet {
+                        frontend: Some(&frontend),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let first = convert(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &root.join("first"),
+        );
+        let second = convert(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &root.join("second"),
+        );
+
+        assert_ne!(
+            first.data.config_fingerprint, second.data.config_fingerprint,
+            "the plugin bundle digest must be part of the config fingerprint"
+        );
+        // Generated module content does not depend on which bundle produced the same IR.
+        assert_eq!(
+            fs::read(root.join("first").join("backend/models.py")).unwrap(),
+            fs::read(root.join("second").join("backend/models.py")).unwrap()
+        );
+        let manifest =
+            fs::read_to_string(root.join("first").join("universal.manifest.json")).unwrap();
+        assert!(manifest.contains("aaaaaaaaaaaaaaaa"), "{manifest}");
+        let report = fs::read_to_string(root.join("first").join("universal-report.md")).unwrap();
+        assert!(report.contains("## Plugins"), "{report}");
+        assert!(report.contains("fixture-frontend@0.1.0"), "{report}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rust_module_target_emits_a_deterministic_cargo_manifest() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Model { id: string; }\n",
+        )
+        .unwrap();
+        let rust_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "My Module App".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+        let output = root.join("generated");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&source, &rust_spec, &output)
+            .unwrap();
+
+        let manifest = fs::read_to_string(output.join("backend/Cargo.toml")).unwrap();
+        assert_eq!(
+            manifest,
+            "[package]\nname = \"my-module-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n"
+        );
+        assert_eq!(cargo_package_name("My Module App"), "my-module-app");
+        assert_eq!(cargo_package_name("my_module.app"), "my-module-app");
+        assert_eq!(cargo_package_name("9lives"), "m-9lives");
+        assert_eq!(cargo_package_name("---"), "universal-module");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn python_float_division_by_zero_is_checked_in_rust() {
+        let root = temp_dir();
+        let rust_spec = ArchitectureSpec {
+            schema_version: 1,
+            project_name: "float-division".to_string(),
+            mode: "convert".to_string(),
+            targets: BTreeMap::from([(
+                "backend".to_string(),
+                TargetSpec {
+                    language: "rust".to_string(),
+                    framework: Some("module".to_string()),
+                    platform: Some("library".to_string()),
+                },
+            )]),
+            output_strategy: "new-directory".to_string(),
+        };
+
+        let python_source = root.join("python-source");
+        fs::create_dir(&python_source).unwrap();
+        fs::write(
+            python_source.join("calc.py"),
+            "def ratio(a: float, b: float) -> float:\n    return a / b\n",
+        )
+        .unwrap();
+        let python_output = root.join("python-generated");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&python_source, &rust_spec, &python_output)
+            .unwrap();
+        let generated = fs::read_to_string(python_output.join("backend/calc.rs")).unwrap();
+        assert!(generated.contains("numeric::div_float"), "{generated}");
+
+        fs::write(
+            root.join("check.rs"),
+            "#[path = \"python-generated/backend/calc.rs\"]\nmod calc;\nfn main() {\n    assert_eq!(calc::ratio(1.0, 2.0), 0.5);\n    let _ = calc::ratio(1.0, 0.0);\n}\n",
+        )
+        .unwrap();
+        let executable = root.join("check.exe");
+        let compile = std::process::Command::new("rustc")
+            .args(["--edition=2021", "-o"])
+            .arg(&executable)
+            .arg(root.join("check.rs"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "generated Rust did not compile: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = std::process::Command::new(&executable).output().unwrap();
+        assert!(!run.status.success(), "zero divisor must fail loudly");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("float division by zero"),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        // TypeScript division by zero is infinity, which Rust reproduces exactly,
+        // so the TypeScript source keeps plain float division.
+        let typescript_source = root.join("typescript-source");
+        fs::create_dir(&typescript_source).unwrap();
+        fs::write(
+            typescript_source.join("models.ts"),
+            "export function ratio(a: number, b: number): number { return a / b; }\n",
+        )
+        .unwrap();
+        let typescript_output = root.join("typescript-generated");
+        UniversalApplication
+            .convert_typescript_module_for_spec(&typescript_source, &rust_spec, &typescript_output)
+            .unwrap();
+        let generated = fs::read_to_string(typescript_output.join("backend/models.rs")).unwrap();
+        assert!(!generated.contains("numeric::div_float"), "{generated}");
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -27,22 +27,22 @@ existing-project translation; the DTO pair is explicitly partial and blocks unsu
 - M0/M1: audit, architecture decisions, Cargo workspace, CLI executable, pinned dependency lock, and dependency policy checks are present. CLI parsing is first-party rather than clap.
 - M2: manifest/extension discovery and evidence are implemented with ignored-directory pruning; JavaScript package-manager declarations/lockfiles and common framework dependencies are detected, Cargo direct/workspace/target dependencies and Python project/Poetry/requirements dependencies are inventoried, declared Cargo/npm/Yarn/pnpm workspace members resolve supported patterns and exclusions, and local Cargo, Poetry, PEP 621 `file:`, and resolvable JavaScript workspace/path dependencies produce bounded project-graph edges. pnpm `packages` parsing supports block and one-line flow scalar lists and rejects unsupported YAML/glob shapes. Malformed supported manifests fail explicitly, and CLI/MCP project-candidate listing is available. General package/module resolution remains.
 - M3: spec validation, terminal prompts, a manifest-backed project-root chooser with typed-path fallback, and `init --editor` support the implemented scaffold target combinations; broader target-dimension menus remain.
-- M5: versioned scaffold/conversion plan envelope, deterministic plan IDs, and a JSON-serializable versioned semantic IR foundation with spans, modules, declarations, types, expressions, statements, feature metadata, structural validation, and strict deserialization with round-trip tests are implemented. The bounded TypeScript DTO frontend emits validated typed struct IR with source spans, conversion plans include that IR when supported and report explicit gaps otherwise, and the Pydantic/Rust DTO backends consume the same IR. The TypeScript semantic module frontend performs real scope resolution for parameters and locals and resolves named types through same-file declarations and relative imports. General source AST extraction for other languages, type checking, and compatibility lowering remain.
-- M4: license-compliant Tree-sitter TypeScript/TSX syntax parsing is implemented, and the TypeScript semantic frontend now performs scope resolution, imported-declaration resolution, class/member lowering, and source mapping. Frontends for the other priority languages remain unavailable.
+- M5: versioned scaffold/conversion plan envelope, deterministic plan IDs, and a JSON-serializable versioned semantic IR foundation with spans, modules, declarations, types, expressions, statements, feature metadata, structural validation, and strict deserialization with round-trip tests are implemented. The bounded TypeScript DTO frontend emits validated typed struct IR with source spans, conversion plans include that IR when supported and report explicit gaps otherwise, and the Pydantic/Rust DTO backends consume the same IR. The TypeScript semantic module frontend performs real scope resolution for parameters and locals and resolves named types through same-file declarations and relative imports. General source AST extraction for languages without a frontend, full type checking, and compatibility lowering remain.
+- M4: license-compliant Tree-sitter TypeScript/TSX syntax parsing is implemented, and the TypeScript semantic frontend now performs scope resolution, imported-declaration resolution, class/member lowering, and source mapping. Python, JSDoc-typed JavaScript and Go semantic frontends are also implemented (partial). A Rust source frontend is unavailable.
 - M6: the narrow TypeScript interface → Pydantic/FastAPI DTO and Rust struct conversions are implemented, planned through semantic IR, and reported. Primitive fields, arrays, optional/nullable properties, same-file references, and uniquely resolved named relative imports to exported interfaces are supported; unresolved/ambiguous/package imports, unsupported syntax, and Rust by-value recursive cycles block, while array-indirected recursion is supported. The semantic module frontend converts exported interfaces, aliases, enums, typed functions with resolved scopes, and classes to Python packages and Rust module trees, preserving directory structure and cross-file imports; generated Python is executed and generated Rust is compiled by tests. Full multi-language project conversion remains unavailable.
 - M8: local Rust, C/C++, Swift/Xcode, Java/Kotlin, .NET, Python, JavaScript/TypeScript, npm (including its Windows JavaScript entry point), and Dart command probes plus output inspection are implemented; detection distinguishes missing commands from failed probes, reports grouped human-readable and JSON output, and includes resolved executable paths with bounded SHA-256 fingerprints when available. Xcode is explicitly platform-gated to macOS. Fingerprints do not verify publisher signatures. Flutter is not invoked because a first version check may bootstrap SDK files. Other package managers, installation, and approved build/test execution remain unavailable.
-- M8 progress: explicit fixed-command TypeScript, Python syntax, and standalone Rust compile checks are available behind `--allow-execution` and typed confirmation. CLI/MCP output inspection recognizes generated Python DTO modules and Rust DTOs under both backend and shared output paths; generated Rust targets are compiled individually. Application tests, shell/project scripts, and package installation remain unavailable.
+- M8 progress: explicit fixed-command TypeScript, Python syntax, standalone Rust compile and Go build checks are available behind `--allow-execution` and typed confirmation. CLI/MCP output inspection recognizes generated Python DTO modules and Rust DTOs under both backend and shared output paths; generated Rust DTO models are compiled individually. Application tests, shell/project scripts, and package installation remain unavailable.
 - M12 reports: scaffold and DTO outputs include deterministic manifest, diagnostics, provenance, and Markdown report files; build/test statuses remain `not-run` until explicit validation runs.
 - M7: scaffold replacement is staged and backup/restore is available behind exact typed confirmations. Replacement and restore publishes are journaled (`.universal-transaction-*.json`), and `recover` can inspect, roll back, or complete interrupted transactions after an explicit confirmation; journals outside their directory or in inconsistent states are left for manual review. In-place source editing and Git worktree transactions remain unavailable.
-- M9: the official rmcp 3.15.0 service and bounded stdio transport back the MCP server, with 33 implemented/cataloged tools, read-only discovery by default, static resources, workspace-scoped persisted jobs, approval challenges, preview/retry/dependency-action tools, approval-gated backup restore, and prompts; safe new-output DTO jobs require an explicit process flag. SEP-2663 tasks, progress notifications, and form elicitation are implemented for conversion jobs. Toolchain installation remains unavailable.
+- M9: the official rmcp 3.15.0 service and bounded stdio transport back the MCP server, with 36 implemented/cataloged tools, read-only discovery by default, static resources, workspace-scoped persisted jobs, approval challenges, preview/retry/dependency-action tools, approval-gated backup restore, and prompts; safe new-output DTO jobs require an explicit process flag. SEP-2663 tasks, progress notifications, and form elicitation are implemented for conversion jobs. Toolchain installation remains unavailable.
 - M9 progress: MCP discovery, planning/retrieval, bounded IR summaries, validation, bounded report/diagnostic retrieval, locked SBOM access, static catalogs, workflow prompts, protocol negotiation, stdio doctor, and bounded DTO/module job start/list/status/result/cancel/retry tools are implemented. Job records are isolated by canonical workspace under the current user's state directory; persisted results and failures are retrievable after restart, interrupted active work is marked recovered, raw conversion TOML is not persisted, and persistence failures are reported. Restore approvals are expiring, action/target-bound and one-time; the MCP interface receives no token and cannot approve. Granting approval requires a local interactive CLI confirmation. Toolchain installation remains unavailable.
 - M9 progress: SEP-2663 tasks are implemented for conversion jobs (tasks/get, cooperative tasks/cancel, TTL, restart recovery from persisted job records), progress notifications are forwarded when a client supplies a progress token, and form elicitation can collect missing conversion target/output parameters. An independent rmcp client acceptance test covers discovery, analysis, planning, task execution, progress, elicitation, failure, cancellation, and restart recovery.
 - M9 parity progress: MCP toolchain detection and project comparison are implemented; destructive write approval remains local-only.
 - M9 recovery progress: MCP can list backups and provides static recovery guidance; restore/replace remain local and typed-confirmation-gated.
 - M9 contract tests: stdio enforces the full initialize/initialized lifecycle, negotiates a supported protocol version, advertises tools/resources/resource templates/prompts, and tests discovery/calls, invalid-request errors, bounded message/report handling, doctor health checks, Rust DTO compatibility/planning, job polling/recovery, default write denial, and startup-root path confinement.
-- M12: project comparison and deterministic scaffold reports are implemented; persistent report history is available through CLI/MCP; `watch` mode re-plans on source changes. Output-file reuse remains unavailable.
+- M12: project comparison and deterministic scaffold reports are implemented; persistent report history is available through CLI/MCP; `watch` mode re-plans on source changes. Output-file reuse was later added in Wave 3b (see the checkpoints below).
 - M12 production progress: release builds are gated on `cargo-deny` and `cargo-audit`; cross-platform native packaging, SHA-256 checksums, and a lockfile-derived CycloneDX 1.5 SBOM with checksum are configured for Linux, macOS, and Windows artifacts. Release binaries run version, doctor, MCP-doctor, scaffold, output-validation, and history smoke checks; packaging verifies both checksums. The pinned GitHub `actions/attest` action is configured for asset provenance and an SBOM attestation bound to each binary; no tagged release has yet exercised this path. The SBOM is a workspace dependency inventory, not a per-platform binary SBOM. A package registry remains unavailable.
-- M11 progress: deterministic source/spec fingerprints plus application version and selected plugin-manifest fingerprints produce cache keys; cached-plan integrity is checked, project comparison reports bounded per-file additions/removals/modifications, and persistent manifest/report history is available through CLI/MCP. DTO extraction uses an in-process LRU keyed by source and frontend-manifest fingerprints, while backend output caching keys on the DTO model and backend manifest; each cache is capped at 64 entries and 16 MiB of serialized/estimated data. The semantic module IR is cached by source fingerprint and frontend version with a bounded 32-entry/32 MiB LRU, and parse/generation results expose hit/miss/bypass status. TypeScript file parsing and independent module target generation run on bounded scoped threads while preserving deterministic output order; a determinism test compares published output fingerprints and proves cache state never changes published content. `watch` re-plans on fingerprint changes (`--once` for one cycle). Output-file reuse remains unavailable.
+- M11 progress: deterministic source/spec fingerprints plus application version and selected plugin-manifest fingerprints produce cache keys; cached-plan integrity is checked, project comparison reports bounded per-file additions/removals/modifications, and persistent manifest/report history is available through CLI/MCP. DTO extraction uses an in-process LRU keyed by source and frontend-manifest fingerprints, while backend output caching keys on the DTO model and backend manifest; each cache is capped at 64 entries and 16 MiB of serialized/estimated data. The semantic module IR is cached by source fingerprint and frontend version with a bounded 32-entry/32 MiB LRU, and parse/generation results expose hit/miss/bypass status. TypeScript file parsing and independent module target generation run on bounded scoped threads while preserving deterministic output order; a determinism test compares published output fingerprints and proves cache state never changes published content. `watch` re-plans on fingerprint changes (`--once` for one cycle). Output-file reuse was later added in Wave 3b (see below).
 - M11 multi-target progress: supported frontend and backend scaffold targets are generated together in one staged publish. Pydantic backend plus Rust shared-target DTO conversion extracts the DTO model once per parse-cache miss and publishes both target outputs with a combined manifest/report; identical backend generation can be reused, while output assembly and publishing run each operation.
 - M10 progress: dynamic plugins are installed and run through the process-isolated `universal-plugin-runtime` (bounded JSON protocol over stdio, cleared environment, empty sandbox directory, manifest and path validation, message-size and timeout limits, atomic install/replace/remove with typed confirmations). The fixture plugin is exercised end-to-end by runtime and CLI tests. An experimental compile-time frontend/backend and provider API is exercised by independent integration-test plugins. The `universal-plugin-conformance` crate offers fixture runners for language/framework frontends, target backends, dependency mappers, build providers, and formatter providers; it checks manifests, results, generated paths, and command-plan validity without executing provider commands. CLI and MCP can retrieve individual plugin records.
 - M6/M7: deterministic scaffolding, two narrow DTO backends over a source-only interface model, new-directory staging, and typed-confirmation replacement/restore are implemented; general conversion and Git worktree transactions remain.
@@ -292,10 +292,10 @@ clean, 139 tests in 31 suites, Clippy clean, `cargo deny` and `cargo audit` clea
   diagnostics, round-trip/property tests, frontend lowering and backend support or an
   explicit unsupported status, and document why non-required features are deferred.
 
-Remaining master-plan phases (7-14) are NOT STARTED: IR completion,
+Remaining master-plan phases (7-14) were NOT STARTED at this checkpoint: IR completion,
 fuzzing/benchmarks, CLI audit, security/transaction audit, cross-platform CI,
 release engineering, PR/main merge (requires explicit owner authorization) and post-merge
-verification.
+verification. See the progress board at the end of this file for current states.
 
 ## Major risks
 
@@ -303,3 +303,577 @@ verification.
 - Cross-platform path safety requires explicit tests.
 - Semantic conversion cannot be claimed from syntax alone.
 - MCP approval must be granted by an interactive local user interface, not by the requesting MCP client; destructive writes beyond backup restore remain unavailable.
+
+## Checkpoint: Linux baseline (Rust 1.97.0)
+
+- `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -D warnings` and
+  `cargo test --workspace --locked` pass on Linux: 165 tests, 32 suites (2 Windows-only npm
+  tests are cfg-gated). Fixed a Linux-only dead-code Clippy failure (`npm_cli_script`).
+- Phase A: Rust-only audit recorded in `docs/RUST-ONLY-IMPLEMENTATION.md`.
+- Not done / unverified: `cargo deny`/`cargo audit` at this HEAD, GitHub Actions status, Phases B–R
+  (semantic behavior harness, fuzzing, sandboxing, release artifacts, security review). Their status is unchanged.
+
+## Checkpoint: supply chain, CI diagnosis, docs (Linux, 2026-12-20)
+
+- `cargo deny check`: advisories, bans, licenses, sources ok (one warning: unused `ISC` allowance in `deny.toml`).
+- `cargo audit` (advisory DB, 1667 advisories, 157 crates): exit 0, no vulnerabilities.
+- `cargo build --release --locked`: ok; `universal --version`, `doctor`, `languages` run.
+- CI (runs 50696397718 and 50696392301, plus earlier): every job (supply-chain, ubuntu, macOS, windows)
+  concludes `failure` with 0 steps and no runner assigned, so jobs never start. Source/test failures
+  are ruled out for these runs; the cause (likely Actions billing/runner availability or repository
+  Actions settings) cannot be confirmed from the API. Owner action: check Settings → Actions and billing.
+  Linux/macOS/Windows remote results remain UNVERIFIED.
+- `docs/ARCHITECTURE.md` reconciled with the current implementation.
+
+## Still not done at the 2026-12-20 checkpoint (historical; superseded by the current board below)
+
+Phases B (behavioral equivalence harness), C (IR gaps), D (more frontends), E (project conversion breadth),
+F (WASI sandbox, provider kinds), G–K (MCP parity, incremental output reuse, benchmarks), L (fuzzing/property tests),
+M (independent security review), N–O (green CI, release artifacts/attestation), Q–R (reviewed PR, post-merge verification).
+
+## Checkpoint: verification infrastructure (Linux, Rust 1.97.0, 2026-12-21)
+
+Added and passing (179 tests, 37 suites; fmt, Clippy `-D warnings`, deny, audit clean):
+
+- **Phase B (partial):** `tests/behavior.rs` runs Python source (real `python3`) against the generated Rust
+  (compiled with `rustc`) and compares stdout across 15 cases (loops, recursion, int arithmetic, strings);
+  `%`, `//`, operand-returning `and` and truthiness are verified to be refused with nothing published.
+  Still OPEN: integer overflow (Python bigint vs `i64`) is documented, not preserved; TS→Rust/Python
+  have executable/compile evidence only (`tests/fixtures.rs`), not a comparison harness.
+- **Phases C/L (partial):** proptest properties for frontends (no panic, deterministic, valid IR + round trip),
+  spec TOML parsing, plus existing IR property tests. `fuzz/` holds cargo-fuzz targets that were NOT run
+  (need nightly + Unix).
+- **Phase M (partial):** `tests/adversarial.rs` and `docs/THREAT-MODEL.md`. Plugin OS sandboxing, Windows
+  reparse-point/case-folding tests, journal/cache tampering remain OPEN.
+- **Phase K (partial):** `tests/determinism.rs` asserts byte-identical repeated conversions. No statistical benchmarks.
+- **Phase N (partial):** CI workflow now has least-privilege permissions, concurrency and `--locked`.
+  Third-party actions are not SHA-pinned (could not be resolved from this environment); CI jobs still do not start.
+
+OPEN (no implementation yet): generic/trait/pattern IR nodes, further frontends (JavaScript, Go, …),
+framework/build/formatter provider dispatch, WASI sandbox, toolchain/dependency installation, incremental
+output reuse, release artifacts/attestation, independent security review, reviewed PR and post-merge verification.
+
+## Checkpoint: checked integer arithmetic; known flake (2026-12-21)
+
+- Generated Rust `+ - *` now go through a private per-module checked adapter (`numeric`), so integer overflow
+  panics with `integer overflow …` instead of wrapping; verified by `tests/behavior.rs`.
+- FIXED: the `mcp_stdio` flake was a test race (stdin closed before responses were read). Tests now wait for the expected
+  response count before closing stdin (`finish()` helper); 0 failures in 6 full-workspace runs under 4-core CPU load.
+
+## Checkpoint: TypeScript behavior oracle (2026-12-21)
+
+- `apps/universal-cli/tests/ts_behavior.rs`: TypeScript run by Node (type stripping) vs generated Python (real interpreter)
+  vs generated Rust (rustc) on 14 cases (loops, recursion, float arithmetic, string concat, branching): all agree.
+  The test skips if `node` is absent. Scope is the fixture's supported subset only; TS truthiness/loose equality etc.
+  remain covered only by refusal tests (`typescript_unsupported`).
+- Phase B status: Python→Rust and TS→{Python,Rust} have executable behavior evidence for their fixture subsets; Python→Rust
+  overflow fails loudly; no behavior harness yet for classes/enums/async/collections.
+
+## Checkpoint: stateful classes (2026-12-21)
+
+- Rust backend: methods that assign fields now take `&mut self` (previously refused). Verified by
+  `tests/behavior.rs::python_class_state_mutation_matches_in_rust` (Python vs compiled Rust, 7 observations).
+- BUG FIXED (found by that test): Python frontend declared a field twice when it was both annotated and assigned in
+  `__init__`; generated Rust failed to compile (`E0124`). Duplicate derived fields are now skipped.
+- Known limits: Python constructor *calls* inside converted functions are still refused (`unresolved function`);
+  aliasing of mutable objects (Python reference semantics vs Rust ownership) has no equivalence evidence.
+
+## Checkpoint: Python constructor and method calls (2026-12-21)
+
+- Python frontend lowers `ClassName(args)` to IR `New` (enums excluded) and `receiver.method(args)` to a member call,
+  only when the receiver is a variable typed as a user class. Calls on builtins (`s.upper()`, `xs.append()`) are refused.
+- Rust backend declares class-typed locals `let mut` so `&mut self` calls compile.
+- Evidence: `tests/behavior.rs::python_class_state_mutation_matches_in_rust` now also compares `make_and_bump`/`describe_after`
+  (construct + mutate + observe) against Python; `python_hazards_are_refused_and_publish_nothing` covers `s.upper()`.
+- Known limits: arity/keyword args are only checked by the generated Rust compiler, not the frontend; passing a class
+  instance by value moves it in Rust (a later use fails to compile rather than aliasing); no enum behavior test yet.
+
+## Checkpoint: enum member references (2026-12-21)
+
+- Python and TypeScript frontends resolve `Enum.Member` to an IR member access on the enum type; Python and Rust
+  backends render `Enum.Member` / `Enum::Member` (previously "unresolved identifier" refusals).
+- Evidence: `tests/behavior.rs::python_enum_dispatch_matches_in_rust` (Python vs Rust) and the extended
+  `tests/ts_behavior.rs` (Node with `--experimental-transform-types` vs generated Python vs generated Rust, now 17 cases).
+- Limits: only payload-free enums; enum value semantics (`Color.RED.value`, iteration, int-valued TS enums used as numbers) are not modeled.
+
+## Checkpoint: Python `list[T]` (2026-12-21)
+
+- BUG FIXED: the Python frontend rejected every `list[int]`-style annotation (`generic_type` node from the current
+  tree-sitter-python grammar was unhandled), so list-typed Python never converted. `list/set/dict[...]` annotations now lower.
+- Evidence: `tests/behavior.rs::python_list_iteration_matches_in_rust` (iteration, accumulation, list literal, strings) vs Python;
+  `xs[0]` is still refused (negative/out-of-range index semantics differ) and covered by the hazard test.
+- Limits: no list mutation (`append`), slicing, comprehensions; list parameters move into Rust callees.
+
+## Checkpoint: generic function declarations (IR, Phase C slice) (2026-12-21)
+
+- IR: `FunctionDeclaration.type_parameters` (`TypeParameter {id,name,span}`), additive and emitted only when non-empty, so
+  existing IR bytes are unchanged; strict deserialization updated; validator registers parameter IDs (uniqueness +
+  type-reference resolution); supported-feature list gains `generic-functions`.
+- TypeScript frontend lowers `function f<A, B>(...)`; constraints (`extends`) and defaults are refused. Backends: Rust `fn f<T>`,
+  Python `TypeVar`.
+- Evidence: `ts_behavior.rs` (identity on number and string vs Node), IR round trip + tamper-detection test in
+  `universal-project/tests/frontend_properties.rs`.
+- Known weakness: type-parameter IDs are validated globally, not scoped to their function. Interfaces/traits as first-class
+  IR declarations, constraints, generic classes, pattern matching and ownership metadata are NOT implemented.
+
+## Checkpoint: scoped type parameters; first benchmarks (2026-12-21)
+
+- Validator: a generic function's type parameters are now visible only inside that function (cross-function references
+  produce `invalid_type_reference`); test `type_parameter_is_not_visible_outside_its_function`. This closes the weakness noted above.
+- `docs/BENCHMARKS.md`: std-only benchmark of frontends and IR validate/serialize/deserialize with environment metadata.
+  Finding: IR serialization (~70 ms / 100 modules) is far slower than parsing (~9 ms).
+- Phase K remains PARTIAL: no backend/transaction/plugin/cache benchmarks, no stored baseline gate.
+
+## Checkpoint: async TypeScript → Python (2026-12-21)
+
+- TS frontend: `async function f(): Promise<T>` is modeled as an async function returning `T` (previously refused as
+  "unresolved TypeScript type Promise"). Python backend emits `async def`/`await`.
+- Evidence: `tests/ts_async.rs` — Node vs Python `asyncio` on 5 awaited calls (single-task, sequential awaits only);
+  Rust target refuses with no output published.
+- Not modeled: concurrency (`Promise.all`), rejection/exception propagation, event-loop ordering, Python `async def` as a source.
+- IR serialization speed was investigated and deliberately NOT changed: ~735 KB for 100 small modules in ~46 ms is allocation-bound
+  by the `serde_json::Value` tree; a streaming rewrite must preserve sorted key order (fingerprints depend on it).
+
+## Checkpoint: conversion performance (2026-12-21)
+
+- Profiling found the module-IR cache serialized the entire IR to JSON on every miss only to measure its size; replaced by a source-size
+  estimate. End-to-end Python→Rust conversion of 200 modules: ~0.25 s → ~0.075 s. See `docs/BENCHMARKS.md` (method, flat remaining profile).
+- Phase K remains PARTIAL: no stored baseline/regression gate, no backend/transaction/plugin benchmarks, no incremental output reuse.
+
+## Checkpoint: interfaces as first-class IR declarations (2026-12-21)
+
+- IR: `DeclarationKind::Interface { extends, members }` (bodiless methods only); strict JSON read/write, validator
+  (`invalid_interface_member`, dangling `extends`). Data-only interfaces remain `Type` structs; mixed interfaces are refused.
+- TS frontend: interface method signatures; NEW `receiver.method(args)` calls (receiver must be a variable or `this` typed as a user
+  class/interface; builtin methods still refused).
+- Backends: Python `Protocol`; Rust `trait` + `impl Trait for Type`, trait-typed parameters as `impl Trait`.
+- Evidence: Node vs generated Python vs generated Rust agree on `run(3|0|2.5)` (`ts_behavior.rs`); IR round-trip/tamper/refusal tests.
+- Interface `extends` now supported end to end (Rust emits supertraits and `impl` for each, behavior-tested); extending a non-interface is refused by both backends.
+- Still open: generic interfaces/classes, Python `Protocol` as a source,
+  `dyn Trait` for interface-typed fields.
+
+## Checkpoint: generic classes + Rust ownership/string fixes (2026-12-22)
+
+- IR: `ClassDeclaration.type_parameters` (optional in JSON, scoped to the class, validator-checked). TS frontend lowers unconstrained
+  class generics; generic methods and constraints are refused. `receiver.method()` accepts `Box<T>` receivers.
+- Backends: Python `Generic[T]`; Rust `struct Box<T>` / `impl<T: Clone>`.
+- FOUND AND FIXED (pre-existing, not generics-related): Rust codegen emitted `numeric::add(a, b)` for `String + String` when neither
+  operand was a literal (rustc rejects), returned non-Copy fields out of `&self` (E0507), and passed `String` variables by value
+  then reused them (E0382). Now: string-typed ids/fields tracked, `+` on strings becomes `format!`, `self.<non-Copy field>` reads are
+  cloned when moved, string variable arguments are cloned. Class/Vec arguments are deliberately NOT cloned (it would break aliasing).
+- Lesson recorded: Rust output is only trustworthy where the three-way behavior test compiles it; ownership analysis is still
+  heuristic (no real borrow/move analysis). Reusing a moved non-String, non-Copy value (e.g. a class instance passed by value then used)
+  can still produce rustc errors.
+
+## Checkpoint: use-after-move analysis for the Rust backend (2026-12-22)
+
+- New `move_check.rs`: source-order analysis (loops run twice, `if` branches merged, returning/throwing branches discarded, `let`/assignment
+  revive). A non-`Copy`, non-String identifier passed as a call/`new`/array argument is moved; any later use makes conversion fail with
+  a clear message and nothing published. Strings are cloned instead (see previous checkpoint).
+- Evidence: `tests/ownership.rs` (reuse after move, reuse in loop refused; early return / fresh-per-iteration / reassignment compiled with rustc).
+- Limits: still no borrow checking (`&mut` aliasing), no field-level moves, lambdas ignored, refusal can be conservative for exotic flows.
+
+## Checkpoint: Python Protocol as a source (2026-12-22)
+
+- Python frontend: `class X(Protocol)` with stub methods -> IR `interface` (bases that are Protocols become `extends`); a normal class
+  inheriting a Protocol records `implements`. Protocol classes are not constructible.
+- Evidence: `behavior.rs::python_protocol_dispatch_matches_in_rust` (real Python vs rustc-compiled trait dispatch, two protocols on one class).
+- Still open: Python generics (`TypeVar`/`Generic[T]`) as a source, structural (non-inherited) protocol conformance.
+
+## Checkpoint: Python generics as a source (2026-12-22)
+
+- Python frontend: module `TypeVar` symbols; generic functions (TypeVars used in the signature become scoped `type_parameters`);
+  `class X(Generic[T])`; `Box[int]` annotations lower to `Generic { base: Named, args }`; method calls on generic receivers.
+- Evidence: `behavior.rs::python_generics_match_in_rust` (real Python vs rustc, int and str instantiations) and refusal tests.
+- Still open: cross-module TypeVars, `Protocol[T]`, bounded/constrained TypeVars, generic methods.
+
+## Checkpoint: generic constraints (2026-12-22)
+
+- IR: `TypeParameter.bounds` (interface ids; optional JSON; validator treats them as type references).
+- TS `T extends Shape` and Python `TypeVar("T", bound=Shape)` lower when the bound is an interface/Protocol; others refused.
+- Backends: Rust `T: Shape` (and `T: Clone + Shape` on class impls); Python `bound="Shape"`; non-interface bounds refused.
+- Evidence: Node/Python/Rust behavior tests (`bounded`) and IR round-trip/tamper tests.
+- Still open: bounds on generic-class receivers (`this.item.area()` needs member-chain method calls), multiple bounds in TS, union/primitive constraints.
+
+## Checkpoint: Go backend (2026-12-22)
+
+- NEW third target language. `go_backend.rs` (Rust-only first-party code; the Go toolchain is only a test oracle) generates a flat Go package from
+  the shared IR: functions, classes (struct + constructor + pointer methods), interfaces, generics with interface constraints, enums, checked
+  integer arithmetic, string concatenation.
+- Evidence: TypeScript fixture compiles with `go build`/`go vet` and matches Node on 35 calls (together with Python and Rust);
+  the Python fixture app (calc, counter, color, lists, shapes, boxes) matches real Python on 15 calls; overflow panics; truthiness and `and`
+  are refused with nothing published (`tests/go_backend.rs`, `tests/ts_behavior.rs`).
+- Not done: Go for `for`/`switch`/exceptions/async/maps/optionals/inheritance, multi-package output, `gofmt` normalization of output,
+  Go as a *source* language, cross-platform runs (Linux only).
+
+## Checkpoint: member-chain method calls (2026-12-22)
+
+- TypeScript frontend gained a pre-pass class-field table (`ClassTable`, `scan_class_fields`) and `receiver_type`, so `this.item.m()` / `a.b.m()`
+  type-check instead of being refused. Bounded generic classes now work with real behavior (four-way agreement incl. Go).
+- Refusal evidence: `frontend_properties.rs::member_chain_method_calls_are_typed_through_class_fields`.
+- Not done: Python-source chains, call-result receivers, explicit generic `new` type arguments.
+
+## Checkpoint: Python member chains (2026-12-22)
+
+- Python frontend: `PyClassTable` + `scan_class_fields` (class annotations and folded `__init__`) + `receiver_type`; `self.a.area()` / `p.a.area()` accepted,
+  untyped chains refused. `pair_total` matches real Python in Rust and Go.
+
+## Checkpoint: Go switch + TypeScript switch-case bug fix (2026-12-22)
+
+- BUG FIXED (frontend): `lower_switch_body` used `child_by_field_name("body")`, which returns only the first statement of a `case`, silently dropping the
+  rest (e.g. `n = 10; break;` lost the `break`). Backends happened to refuse the result, so no wrong output shipped, but valid programs were rejected.
+  Regression: `frontend_properties.rs::switch_case_keeps_every_statement`; behavior: `sw` in `ts_behavior.rs` (Node = Python = Rust = Go).
+- Go backend: `switch` with grouped empty cases; fall-through refused.
+- Flaky-test hunt: one unexplained failure in a full run was not reproduced in 11 further full runs (3 under CPU load). Unresolved, not diagnosed.
+
+## Checkpoint: Go exceptions, `new C<T>()`, `new C().m()` (2026-12-22)
+
+- Go: `throw`/`try`/`catch`/`finally` via panic/recover (nested try verified against Node); control flow escaping a try closure refused.
+- TypeScript: explicit `new X<T>(...)` type arguments are validated (must resolve); `new C(...).m()` and parenthesized receivers typed.
+- Not done: call-result receivers (`f().m()`; needs function return-type table), JavaScript frontend (needs JSDoc typing design; plain JS has no types and the
+  frontend refuses untyped declarations), Go maps/optionals/async, Python/Rust exception targets.
+
+## Checkpoint: call-result receivers (2026-12-22)
+
+- TS and Python frontends type `f().m()` via function return-type tables; refusal tests in `frontend_properties.rs`; behavior `via_factory` in both fixtures.
+
+## Checkpoint: Python exception fix (2026-12-22)
+
+- BUG FIXED (Python backend): `throw "x"` emitted `raise "x"`, invalid Python (TypeError); it only appeared to work because `except Exception` caught the TypeError,
+  and the catch binding held the TypeError instead of the thrown value. Now raises `_UniversalThrown(value)`; catch re-raises non-source exceptions and binds the value.
+- Rust target still refuses `throw`/`try`.
+
+## Checkpoint: flaky test identified (2026-12-22)
+
+- Captured by looping the workspace suite (failed on run 25 of a 25-run loop; roughly 1 failure per ~15-25 full runs):
+  `apps/universal-cli/src/main.rs::mcp_conversion_job_runs_to_a_pollable_result` panicked in *test teardown*
+  (`remove_dir_all` -> `DirectoryNotEmpty` on the job-state directory) while the finished job's background threads were still writing.
+  Cause is hypothesized (late progress persistence), not proven; product behavior (status/results) was unaffected in the observed failure.
+  Mitigation: teardown retries (`remove_dir_all_retrying`). If it recurs, investigate whether progress persistence can land after terminal status.
+
+## Checkpoint: JavaScript (JSDoc) frontend + frontend fixes (2026-12-22)
+
+- NEW `javascript_jsdoc.rs`: JSDoc -> TypeScript normalization feeding the TS lowering; Node = Python = Rust = Go on the JS fixture; untyped JS refused.
+- BUGS FIXED (both frontends): comments in blocks/class bodies were refused; functions that return a value without a return annotation were typed as unit.
+- Not done: IR spans map to normalized text, arrow-function/`@typedef`/nullable JSDoc, CommonJS `require`.
+
+## Checkpoint: Rust exceptions (2026-12-22)
+
+- Rust backend: `throw`/`try`/`catch`/`finally` via `resume_unwind`/`catch_unwind` with a cross-module marker; Node = Go = Python = Rust, stderr clean.
+  Thrown values are not carried in Rust; catch bodies reading the binding are refused.
+
+## Checkpoint: JS arrow functions; CI pinning blocked (2026-12-22)
+
+- JavaScript: top-level `const f = (..) => ..` declarations rewritten to functions before the JSDoc pass; Node = Python = Rust = Go; untyped arrow refused.
+- CI SHA-pinning remains BLOCKED: the session's GitHub access is scoped to this repository, so third-party action commit SHAs cannot be resolved here, and hashes are
+  not invented. Owner action: pin `actions/checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, `actions/upload-artifact`, `actions/download-artifact`
+  to full commit SHAs (e.g. with `pin-github-action`/Dependabot) and fix Actions billing/settings so jobs start.
+
+## Checkpoint: Go as a source language (2026-12-22)
+
+IMPLEMENTED: `crates/universal-project/src/go_semantic.rs` (Tree-sitter Go; new dependency
+`tree-sitter-go` 0.25, `cargo deny`/`cargo audit` clean), `SourceLanguage::Go` routing, and
+backend support for boolean `and`/`or` and grouped switch cases (Python/Rust). TESTED:
+real `go run` of the original source equals generated Python, Rust and Go on 15 calls;
+8 refusal cases publish nothing. NOT DONE: Go maps/interfaces/generics/multi-value returns,
+multiple packages, imports, integer division/modulo, wrapping overflow semantics.
+
+## Checkpoint: flaky MCP test re-looped (2026-12-22)
+
+`mcp_conversion_job_runs_to_a_pollable_result` was run 30 times in isolation after the
+teardown-retry change: 0 failures. The original failure rate was ~1 in 15-25 full-suite runs,
+so this is encouraging but not proof (isolated runs, not under full-suite load); root cause
+remains unproven.
+
+## Checkpoint: nullable values (2026-12-22)
+
+IMPLEMENTED/TESTED: TS `null` literal, `T | null` params, `x is None` in Python, Option handling in
+Rust (unwrap on guarded reads; see SEMANTIC-COMPATIBILITY). Before this, Rust emitted
+uncompilable code for an optional used in arithmetic. NOT DONE: flow-sensitive narrowing proof,
+optional assignment in Rust, Go optionals, `undefined` distinct from `null`.
+
+## Checkpoint: Python `is None` (2026-12-22)
+
+IMPLEMENTED/TESTED: Python frontend accepts `is None` / `is not None`; Python -> Rust output
+matches real Python (`ts_nullable.rs`). Other identity tests and membership (`in`) remain refused.
+
+## Checkpoint: Go optionals (2026-12-22)
+
+IMPLEMENTED/TESTED: optional primitive parameters in the Go target (`*T`), verified against Node
+with Python and Rust (`ts_nullable.rs`). NOT DONE: optional locals/fields/returns in Go, maps.
+
+## Checkpoint: JSDoc nullable types (2026-12-22)
+
+IMPLEMENTED/TESTED: `{?T}` and `{T|null}` in JS (Python and Rust vs Node). NOT DONE: `@typedef`, `[param]`.
+
+## Checkpoint: frontend robustness (2026-12-22)
+
+FOUND AND FIXED: the Go frontend overflowed the stack (process abort) on deeply parenthesized input
+(depth 5,000 at an 8 MiB stack). All three Tree-sitter frontends (Go, Python, TypeScript) now refuse
+syntax deeper than 200 levels with an iterative check before lowering; regression tests cover depths
+up to 50,000. Go joined the proptest robustness suite (2,000 cases per property run once, no panics)
+and has a `fuzz/` target (`go_frontend`). NOT DONE: `cargo fuzz` itself has never run (no nightly
+toolchain or cargo-fuzz in this environment); the proptest suite is the substitute, not equivalent.
+Whether Python/TypeScript overflowed before the guard was not checked.
+
+## Checkpoint: unsafe/FFI audit (2026-12-22, inventory updated 2026-12-23)
+
+Audit of first-party code: the only `unsafe` is in `apps/universal-cli/src/main.rs`, now four functions
+(`terminate_process_group` on Unix: `kill(-pid, SIGKILL)` for the child's own process group, pid range-checked;
+`process_is_alive` on Unix: `kill(pid, 0)` with pid range-checked, signal 0 sends nothing;
+`process_is_alive` on Windows: `OpenProcess`/`GetExitCodeProcess`/`CloseHandle`, handle always closed;
+`replace_private_file` on Windows: `MoveFileExW` with NUL-terminated buffers alive across the call).
+Reviewed by reading, not by an independent reviewer. The Windows functions are not compiled or run in
+a Linux environment and the Unix ones are not exercised on Windows. Policy now enforced by the compiler:
+workspace lint `unsafe_code = "deny"` for every first-party crate, with `#[allow(unsafe_code)]` only on those
+four functions; any new unsafe fails the build. Dependencies' unsafe (e.g. Tree-sitter C code) is out of scope
+for this audit. The current inventory with per-function justification is in `docs/RUST-ONLY-IMPLEMENTATION.md`
+and `docs/THREAT-MODEL.md`.
+
+## Checkpoint: performance gate (2026-12-22)
+
+FOUND AND FIXED: quadratic method collection in the Go frontend (2.5x faster at 100 modules). TESTED: scaling-ratio gate
+for all three frontends. NOT DONE: absolute-time baselines/regression gating in CI (CI does not run), backend/transaction/
+plugin benchmarks.
+
+## Checkpoint: array length (2026-12-22)
+
+IMPLEMENTED/TESTED: IR `Length` node, three frontends, three backends, strict (de)serialization, behavior tests against
+Node/Python/Go. Found while probing: `len` was unsupported everywhere. NOT DONE: indexing in Rust/Go, string length,
+Go `int` vs `int64` are conflated by the Go frontend (it accepts some programs real Go would reject).
+
+## Checkpoint: array indexing reads (2026-12-22)
+
+IMPLEMENTED/TESTED: index reads in Rust and Go backends (Python oracle, plus out-of-range panic check); Rust index
+assignment refused. NOT DONE: verified Go index assignment, string indexing, negative-index wraparound parity.
+
+## Checkpoint: Go index assignment (2026-12-22)
+
+CORRECTION: the previous checkpoint's doc said the Go backend emitted index assignment; it actually refused it. It now
+emits it and aliasing with the caller's slice is verified against Python (`length.rs`). Rust still refuses (owned `Vec`).
+
+## Checkpoint: loops, compound assignment, reserved words (2026-12-22)
+
+IMPLEMENTED/TESTED: TS C-style `for`, `++/--/+=/-=/*=`, IR identifier-renaming pass for Python/Rust reserved words
+(found by a probe program: a function named `loop` generated invalid Rust). NOT DONE: Go ternary (`?:`) mapping, `%`
+operator (no IR operator yet), `continue` in three-clause loops, reserved-word handling for DTO paths and Go beyond its table.
+
+## Checkpoint: Windows baseline reproduced (2026-12-22, master-plan Phase A)
+
+- This workspace is a snapshot (`Universal-Compiler-main`) with NO `.git` directory. Branch/HEAD
+  confirmation, commits, the pull request and the merge (Phases Q/R) cannot be performed here; they need
+  the real clone, remote access and owner authorization. Recorded, not silently skipped.
+- Platform: Windows (MSVC), Rust 1.99.1, Node 24.22.2, Python 3.11.9, Go 1.27.5.
+- Baseline at this snapshot: `cargo fmt --all -- --check` clean;
+  `cargo check --workspace --all-targets --locked` clean;
+  `cargo test --workspace --locked` 235 tests across 39 test binaries, 0 failures;
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` clean;
+  `cargo deny check` (advisories/bans/licenses/sources) ok;
+  `cargo audit` 158 crates against 1683 advisories, no vulnerabilities.
+- Windows-only test-harness portability fixes (no product behavior change): the module-conversion
+  temp-dir nonce could collide between parallel tests (now includes an atomic counter); Node ESM
+  rejected bare `C:\...` import paths (now `file://` URLs or relative paths with `current_dir`);
+  raw stdout comparisons broke on Python's CRLF (now compare logical lines); the Unix-only `walk`
+  helper is `#[cfg(unix)]` to keep Clippy clean on Windows.
+- Remote CI status is unchanged and BLOCKED (jobs never start; owner Actions/billing action required).
+
+## Checkpoint: master-plan Wave 1 - Phases C+D, E+I, F+M, G+H (2026-12-22)
+
+Integrated and re-verified by the orchestrator after all four lanes finished: fmt and check clean,
+`cargo test --workspace` **292 tests, 0 failures**, Clippy `-D warnings` clean, `cargo deny check` and
+`cargo audit` clean on Windows with Rust 1.99.1.
+
+- **Phase C/D (IR and frontends):** stored-IR schema-migration read policy (current schema only; older
+  invalidated explicitly, newer rejected); `walk_spans`/`source_map` complete source mapping with
+  1-based line/column spans; related spans on duplicate-ID diagnostics; Python literal `match` lowers
+  to `Switch` with unmodelable patterns refused; Python `if/elif/else` fixed (else was rejected);
+  loop `else`, narrowed `except` and `raise ... from` refused instead of silently dropped;
+  TypeScript export lists, re-exports, default/namespace/side-effect imports and decorators refused
+  explicitly instead of dropped; CommonJS refused in the JSDoc frontend; Go tagless `switch` added
+  with oracle evidence. Map/set expressions remain blocked on cross-lane exhaustive matches;
+  ownership metadata and generic interfaces remain.
+- **Phase E/I (conversion and discovery):** project-conversion inventory with eight-way file
+  classification, module/dependency graphs, entry points, application roles, assets/config/test/build
+  classification, env-var references and explicit non-claims (`project-inventory.json`,
+  `project-resources-not-migrated` diagnostic); Go ternary and three-clause `for` with `continue`,
+  extended Go reserved words, and Pydantic keyword renaming with aliases; manifest adapters for Maven,
+  Gradle, Go modules, .NET, SwiftPM, CMake/Meson, Dart/Flutter, Bun, uv/Poetry/Pipfile and
+  requirements formats, with a richer dependency graph. No package manager is executed.
+- **Phase F/M (plugins and security):** hardened process-isolated runtime (bounded line reader,
+  write-stall deadline, desync termination, atomic staging, duplicate-ID and symlink rejection,
+  re-fingerprinted installs, bundle SHA-256); validator compile-time API and conformance runner;
+  provider kinds formally deferred with reasons; WASI sandbox risk decision recorded and native
+  plugins marked TRUSTED/UNSANDBOXED; expanded threat model and adversarial tests (Windows
+  junction/device names, journal tampering, cache poisoning, concurrent publish races, plugin
+  protocol abuse). Bundle digest in CLI fingerprints and plugin signing remain.
+- **Phase G/H (MCP and CLI):** one shared support-matrix source of truth for CLI and MCP catalogs;
+  new bounded `universal_get_validation_results`/`universal_get_provenance` tools; real dependency
+  mappings in `universal_list_dependency_actions`; richer preview; plan/source binding check;
+  added the missing `preview` command and `jobs result`; per-command flag validation; Go target
+  validation coverage; wizard journey fixes; protocol contract tests (schema shape, elicitation
+  gating, cross-workspace isolation, retry, plan/source mismatch). Real coding-agent integration
+  test remains environment-blocked.
+
+## Checkpoint: master-plan Wave 2 - Phases B, J, K (2026-12-23)
+
+Re-verified by the orchestrator after both lanes finished: `cargo test --workspace` **330 tests, 0
+failures**; fmt, check, Clippy `-D warnings`, `cargo deny check` and `cargo audit` clean on Windows
+with Rust 1.99.1.
+
+- **Phase B (semantic correctness):** reusable semantic harness (`tests/fixtures/behavior_harness`)
+  that runs the real CLI conversion, executes the source with the official runtime as oracle,
+  compiles and links generated Rust, compares logical output lines and asserts refusals publish
+  nothing. Added 9 Python->Rust and 13 TypeScript behavior tests plus ~15 hazard cases. Fixed:
+  checked integer division, reference iteration of `Vec`, `HashMap` element reads, boolean-only
+  `!`, `mut` class parameters, Python `not`, dict-read lowering. Refused instead of mistranslating:
+  TS default parameters, class field initializers, sparse arrays, mixed string concatenation,
+  loose/cross-type equality, object identity equality, collection truthiness; Python string
+  repetition and mixed string comparisons. `SEMANTIC-COMPATIBILITY.md` rows corrected to reality.
+- **Phase J (toolchain):** complete detection (explicit classification, bounded probes, real
+  binary-format/architecture inspection, SHA-256 fingerprint explicitly not a signature),
+  installation kept UNAVAILABLE with a structured refusal listing the eight required controls and
+  the owner action, and a full execution policy (exact executable, structured argv, allowlisted
+  environment, timeout, output caps, process-tree termination, parsed rustc JSON diagnostics,
+  recorded consent).
+- **Phase K (incremental/performance):** versioned cache keys with payload-integrity digests,
+  bounded/evicting/atomic plan cache with schema migration, `cache stats|inspect|clear`, bounded
+  probe concurrency, and a std-only benchmark suite with a stored machine-readable Windows
+  baseline in `benches/`. Output-file reuse and per-file incremental compilation remain open.
+
+Cross-lane remaining items recorded for Wave 3: map/set expressions end to end, IR `%` operator,
+ownership/mutability metadata, generic interfaces, Go string indexing, plugin bundle digest in
+fingerprints, output-file reuse, application-level benchmarks, and the final docs/support-matrix
+freeze.
+
+## Checkpoint: master-plan Wave 3a - compiler-core cross-lane completion (2026-12-23)
+
+Re-verified by the orchestrator: `cargo test --workspace` **342 tests, 0 failures**; fmt, Clippy
+`-D warnings`, `cargo deny check` and `cargo audit` clean on Windows with Rust 1.99.1.
+
+- **IR:** `Modulo` (floor, Python) and `Remainder` (truncating, TS/JS/Go) keep source meaning;
+  `Map`/`Set` expression nodes with ordered entries; `LocalBinding.mutable`;
+  `InterfaceDeclaration.type_parameters`. Each has serializer, strict reader, validator,
+  source-span walker, renamer and round-trip/tamper tests.
+- **Frontends:** all four lower the new forms where honest (`%`/`%=`; Python dict/set literals;
+  generic interfaces from TS; mutability from `const`/`let`/`var`/reassignment); tsconfig JSONC
+  evidence with unhonored options refused; bounded incremental tree-sitter parse reuse with
+  `Tree::edit` invalidation and a determinism test.
+- **Backends:** Python renders `%` and ordered dict/set; Rust `numeric::rem`/`rem_trunc` give exact
+  floor/truncating semantics with zero-divisor refusals, `let mut` from mutability, and generic
+  `Protocol[T]`; Go `uniRemFloor`/`uniRemTrunc` and string-index refusal. Rust and Go refuse
+  map/set expressions rather than silently reordering them.
+- `move_check` treats loop iterables as moves unless iterated by reference.
+- Deliberate limits documented: TS `new Map`/`new Set` refused (no member-operation IR);
+  generic interfaces render only in the Python target (Rust cannot name the trait
+  instantiation; Go forbids type parameters on interfaces).
+
+## Checkpoint: master-plan Wave 3b - pipeline/product completion (2026-12-23)
+
+Re-verified by the orchestrator: 351 tests, 0 failures; fmt, Clippy `-D warnings`, `cargo deny check`
+and `cargo audit` clean on Windows with Rust 1.99.1.
+
+- **Output-file reuse (Phase K):** bounded/evicting in-memory target-output cache (16 entries /
+  16 MiB) keyed by schema version, compiler/IR/plugin-API environment, project name, output
+  strategy, whole-IR SHA-256 digest (file contents plus transitive dependencies), IR
+  schema/version, target role and configuration, and every plugin's identity/version/bundle
+  digest. Per-file and payload digests are re-verified before reuse; corrupted entries are
+  discarded. The module IR cache now also verifies a stored digest. Hit/miss appears in the
+  conversion result, CLI output and `universal cache stats`; a determinism test proves a hit
+  publishes byte-identical output to a clean build.
+- **Plugin bundle digest:** frontend/backend default `version()`/`bundle_digest()` plus
+  `PluginBundleIdentity` for resolver/validator digests all feed `config_fingerprint`, the
+  manifest, provenance, report and dynamic plugin catalog; a test proves the fingerprint changes
+  when the digest changes while content stays identical.
+- **Rust module target:** emits a deterministic `Cargo.toml` with a sanitized package name and no
+  invented dependencies.
+- **Report surfacing:** CLI `report` and MCP `universal_get_conversion_report` include
+  `project-inventory.json` when present (optional, so older outputs still work).
+- **Benchmarks:** `universal-application/benches/workloads.rs` measures planning, backend
+  generation, publishing, multi-target generation, plugin invocation and module-cache hit/miss;
+  results recorded in `docs/BENCHMARKS.md` with environment metadata.
+- **Float division:** Python-source float division now uses a checked Rust adapter (zero divisor
+  panics, matching `ZeroDivisionError`); TypeScript/Go sources keep IEEE infinity semantics. The
+  TypeScript→Python zero-division divergence is reported, not claimed fixed.
+
+## Master progress board (2026-12-23)
+
+States follow the master plan's vocabulary: NOT STARTED, IN PROGRESS, IMPLEMENTED,
+VERIFIED, BLOCKED. A phase is VERIFIED only when its acceptance evidence exists and was
+reproduced; percentages are not estimated from commit counts.
+
+| Phase | Objective | Current state | Evidence |
+|---|---|---|---|
+| A | Reconcile repository, docs, baseline and current CI | VERIFIED locally / BLOCKED for CI | 351-test baseline reproduced on Windows (below); docs reconciled in this pass; remote CI never starts (Phase N). |
+| B | Semantic correctness across current pairs | IN PROGRESS | Behavior harness (`tests/fixtures/behavior_harness`), `behavior.rs`, `ts_behavior.rs`, `ts_nullable.rs`, `length.rs`, `go_backend.rs`, `go_frontend.rs`, `js_frontend.rs`; per-construct table in `docs/SEMANTIC-COMPATIBILITY.md`. Open: TS→Python zero division, full audit of every advertised subset. |
+| C | IR completeness and source mapping | IN PROGRESS | Versioned IR with strict readers, spans and source map; Wave 3a added `Modulo`/`Remainder`, map/set expressions, `LocalBinding.mutable`, generic interface parameters. Open: ownership metadata, TS `new Map`/`new Set` member operations, richer pattern matching. |
+| D | Frontend language roadmap | IN PROGRESS | Semantic frontends for TypeScript, Python, JavaScript (JSDoc) and Go; other languages identified only. No Rust source frontend, no C#/Java/Kotlin/Swift frontend. |
+| E | Backends and full project conversion | IN PROGRESS | Python, Rust and Go module backends; Pydantic and Rust DTO backends; two scaffolds. Multi-file project conversion with inventory exists; general semantics-preserving conversion does not. |
+| F | Plugin runtime, sandbox and extension ecosystem | IN PROGRESS | Runtime dispatch for frontend/backend/resolver/validator; provider kinds manifest/conformance only; WASI sandbox deferred; plugin signing absent. |
+| G | MCP completeness and independent clients | IN PROGRESS | 36 tools, SEP-2663 tasks, progress, elicitation, workspace authorization, independent rmcp-client acceptance tests (`mcp_client.rs`, `mcp_jobs.rs`, `mcp_stdio.rs`). Destructive operations remain local-only; no coding-agent integration test. |
+| H | CLI workflow and product completeness | IN PROGRESS | Full command surface in `universal --help`; wizard, watch, preview, jobs, cache, report, recover. |
+| I | Discovery/dependency/framework intelligence | IN PROGRESS | Manifest adapters, dependency graph, framework evidence, explicit mapping table, plugin resolver. Package/module resolution is bounded; no package managers run. |
+| J | Toolchain management and safe execution | IN PROGRESS | Detection, fingerprints, fixed-command execution policy implemented; installation UNAVAILABLE (owner action in `docs/TOOLCHAINS.md`). |
+| K | Incremental compilation and performance | IN PROGRESS | Plan cache, module IR cache, output-file reuse, benchmarks and a scaling gate. Per-file incremental compilation remains open. |
+| L | Tests, fuzzing and quality | IN PROGRESS | 351 tests, property tests, five fuzz targets (not run - need nightly/Unix), benchmarks, adversarial/determinism suites. Gate L is not complete until fuzzing has recorded execution. |
+| M | Security and transaction review | IN PROGRESS | `docs/THREAT-MODEL.md`, adversarial tests, journaled recovery. Independent security review outstanding; native plugins are trusted/unsandboxed by decision. |
+| N | Cross-platform CI and supply chain | BLOCKED | CI jobs never get a runner (GitHub Actions billing/settings). Owner action: fix Actions billing/settings, then pin third-party actions to commit SHAs. |
+| O | Release artifacts and installation | BLOCKED | Release workflow configured (native packages, checksums, SBOM, attestations) but no tagged release has run. Owner action: after a green CI, push a `v*` tag and verify artifacts, checksums and attestations; publish the release. |
+| P | Documentation/support matrix freeze | IMPLEMENTED | This pass reconciled README, matrix, build plan, architecture, CLI/MCP/plugin/toolchain/security docs, changelog and install docs; the architecture doc is no longer stale. Owner review pending. |
+| Q | PR, review and main merge | NOT STARTED | Not possible in this snapshot: there is no `.git` directory, remote or branch. Owner action: in the real clone, open the PR from `implementation/productionization` into `main`, obtain review/approval and merge under repository policy. |
+| R | Post-merge verification | NOT STARTED | Owner action after Q: fetch origin, confirm the merge commit, run main CI and smoke tests, rebuild/verify release artifacts, tag the release and re-check README/matrix/changelog. |
+
+## Still not done (current)
+
+Externally blocked phases:
+
+- **N - cross-platform CI.** Owner action: fix GitHub Actions billing/settings so jobs are
+  assigned a runner, then pin `actions/checkout`, `dtolnay/rust-toolchain`,
+  `Swatinem/rust-cache`, `actions/upload-artifact` and `actions/download-artifact` to full
+  commit SHAs. CI has never started a job, so Windows/Linux/macOS remote results are
+  unverified, not green.
+- **O - release artifacts and installation.** Owner action: after a green CI, create and push a
+  `v*` tag, let the release workflow build the three native artifacts, verify their SHA-256
+  checksums, SBOM and GitHub attestations, then publish the release. Until then, building from
+  source is the only supported installation.
+- **Q - PR and merge.** Owner action: from the real clone, open the PR from
+  `implementation/productionization` into `main`, request review, and merge with the
+  repository's permitted strategy. This snapshot has no git metadata and no owner authorization
+  to merge.
+- **R - post-merge verification.** Owner action: after Q, run the main-branch CI and smoke tests,
+  rebuild and verify the tagged artifacts, and confirm README, matrix and changelog match the
+  released behavior.
+
+Open engineering items (not externally blocked):
+
+- WASI/WASM plugin sandboxing is deferred; native plugins remain trusted and unsandboxed until
+  the owner accepts the risk or approves the new dependencies and bundle format.
+- Plugin signing: the bundle SHA-256 digest proves integrity, not publisher identity.
+- Generic interfaces render only in the Python target; Rust cannot name the trait instantiation
+  and Go forbids type parameters on interfaces.
+- TypeScript `new Map`/`new Set` member operations are refused (no IR representation).
+- TypeScript→Python float zero-division differs (IEEE infinity vs `ZeroDivisionError`).
+- A real coding-agent MCP integration test is environment-blocked; an independent rmcp client
+  is the current evidence.
+- No independent security review has been completed.
+- `cargo-fuzz` needs nightly and a Unix-like host; the targets exist but have not run on Windows.
+
+## Final Phase L evidence pass (2026-12-23, this snapshot)
+
+Platform: Windows (MSVC), x86_64, Rust 1.99.1, Node 24.22.2, Python 3.11.9, Go 1.27.5.
+Commands were run from the workspace root in this snapshot; `cargo` commands use
+`--locked`.
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | exit 0, no changes |
+| `cargo check --workspace --all-targets --locked` | exit 0 |
+| `cargo test --workspace --locked` | 351 passed, 0 failed (45 test-result suites including doc tests) |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0, no warnings |
+| `cargo deny check` | exit 0: advisories/bans/licenses/sources ok (warnings only: unused 0BSD/BSD-2-Clause/BSD-3-Clause/ISC allowances; duplicate `syn` and `windows-link` entries in the lock graph) |
+| `cargo audit` | exit 0: 158 locked crates scanned against 1683 advisories, no vulnerabilities |
+| `cargo build --workspace --release --locked` | exit 0; `target/release/universal.exe version` prints `universal 0.1.0 (schema 1)` |
+
+Unverified at this snapshot: remote GitHub Actions (never starts), Linux and macOS runs,
+fuzzing (nightly/Unix only), and the release artifacts (no tag). The Windows result is the
+only reproduced baseline; earlier Linux checkpoints in this file are history for older
+commits.

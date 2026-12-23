@@ -12,7 +12,8 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -123,13 +124,14 @@ pub struct DynamicPluginManifest {
 impl DynamicPluginManifest {
     pub fn validate(&self) -> Result<(), PluginRuntimeError> {
         let valid_id = !self.id.is_empty()
+            && self.id.len() <= 128
             && self
                 .id
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
         if !valid_id {
             return Err(PluginRuntimeError::InvalidManifest(
-                "id must contain lowercase ASCII letters, digits, or hyphens".to_string(),
+                "id must be at most 128 lowercase ASCII letters, digits, or hyphens".to_string(),
             ));
         }
         if self.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
@@ -138,9 +140,12 @@ impl DynamicPluginManifest {
                 self.schema_version
             )));
         }
-        if self.version.trim().is_empty() {
+        if self.version.trim().is_empty()
+            || self.version.len() > 128
+            || self.version.chars().any(char::is_control)
+        {
             return Err(PluginRuntimeError::InvalidManifest(
-                "version must not be empty".to_string(),
+                "version must be 1-128 printable characters".to_string(),
             ));
         }
         if self.api_version != PLUGIN_API_VERSION {
@@ -217,7 +222,12 @@ impl DynamicPluginManifest {
 }
 
 fn validate_relative_path(path: &str) -> Result<(), PluginRuntimeError> {
-    if path.is_empty() || path.starts_with(['/', '\\']) || path.contains(':') || path.contains('\0')
+    if path.is_empty()
+        || path.len() > 4096
+        || path.starts_with(['/', '\\'])
+        || path.contains(':')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
     {
         return Err(PluginRuntimeError::InvalidManifest(format!(
             "path is not a safe relative path: {path:?}"
@@ -328,10 +338,13 @@ fn collect_bundle_files(bundle: &Path) -> Result<Vec<(String, PathBuf, u64)>, Pl
 }
 
 fn unique_suffix() -> u128 {
-    SystemTime::now()
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let monotonic = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    (nanos << 16) | u128::from(monotonic & 0xffff)
 }
 
 /// User-scoped store of installed dynamic plugins.
@@ -362,7 +375,13 @@ impl PluginStore {
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
-            if !entry.file_type()?.is_dir() {
+            let file_type = entry.file_type()?;
+            // Staging/backup directories and any other hidden bookkeeping are
+            // never installed plugins, even when they contain a valid manifest.
+            if entry.file_name().to_string_lossy().starts_with('.')
+                || file_type.is_symlink()
+                || !file_type.is_dir()
+            {
                 continue;
             }
             let manifest_path = path.join(PLUGIN_MANIFEST_FILE);
@@ -375,6 +394,15 @@ impl PluginStore {
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Err(PluginRuntimeError::InvalidManifest(format!(
                     "plugin `{}` entrypoint is missing or unsafe",
+                    manifest.id
+                )));
+            }
+            if plugins
+                .iter()
+                .any(|existing: &InstalledPlugin| existing.manifest.id == manifest.id)
+            {
+                return Err(PluginRuntimeError::InvalidManifest(format!(
+                    "plugin `{}` is installed more than once",
                     manifest.id
                 )));
             }
@@ -413,9 +441,19 @@ impl PluginStore {
             )));
         }
         let files = collect_bundle_files(&bundle)?;
+        let source_fingerprint = fingerprint_files(&files)?;
         let destination = self.root.join(&manifest.id);
-        if destination.starts_with(&self.root) && destination.exists() && !replace {
-            return Err(PluginRuntimeError::AlreadyInstalled(manifest.id));
+        if destination.exists() {
+            let metadata = std::fs::symlink_metadata(&destination)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(PluginRuntimeError::InvalidManifest(format!(
+                    "installed plugin path is not a regular directory: {}",
+                    destination.display()
+                )));
+            }
+            if !replace {
+                return Err(PluginRuntimeError::AlreadyInstalled(manifest.id));
+            }
         }
         let nonce = unique_suffix();
         let staging = self.root.join(format!(".staging-{}-{nonce}", manifest.id));
@@ -427,6 +465,12 @@ impl PluginStore {
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::copy(source, &target)?;
+            }
+            let staged_fingerprint = fingerprint_files(&collect_bundle_files(&staging)?)?;
+            if staged_fingerprint != source_fingerprint {
+                return Err(PluginRuntimeError::InvalidManifest(
+                    "plugin bundle changed while it was being installed".to_string(),
+                ));
             }
             if replace && destination.exists() {
                 let backup = self.root.join(format!(".backup-{}-{nonce}", manifest.id));
@@ -480,11 +524,59 @@ impl PluginStore {
     }
 }
 
+/// Maximum bytes buffered for one protocol line. A plugin that streams more
+/// than this before a newline is refused instead of being buffered unboundedly.
+const MAX_PLUGIN_LINE_BYTES: usize = MAX_PLUGIN_MESSAGE_BYTES;
+
+fn oversized_line(limit: usize) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("response exceeds the {limit}-byte message limit"),
+    )
+}
+
+/// Read one newline-terminated line without ever buffering more than `limit`
+/// bytes, even when the peer never sends a newline.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(if line.is_empty() { None } else { Some(line) });
+        }
+        match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => {
+                let consumed = index + 1;
+                if line.len() + consumed > limit {
+                    return Err(oversized_line(limit));
+                }
+                line.extend_from_slice(&available[..consumed]);
+                reader.consume(consumed);
+                return Ok(Some(line));
+            }
+            None => {
+                let length = available.len();
+                if line.len() + length > limit {
+                    return Err(oversized_line(limit));
+                }
+                line.extend_from_slice(available);
+                reader.consume(length);
+            }
+        }
+    }
+}
+
 /// A running plugin subprocess speaking the bounded JSON protocol.
 pub struct PluginProcess {
     child: Arc<Mutex<Child>>,
-    stdin: ChildStdin,
-    responses: Receiver<Result<String, String>>,
+    writer: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    writes: Option<Receiver<Result<(), String>>>,
+    writer_thread: Option<std::thread::JoinHandle<()>>,
+    responses: Option<Receiver<Result<String, String>>>,
     reader: Option<std::thread::JoinHandle<()>>,
     sandbox: PathBuf,
     next_id: u64,
@@ -529,26 +621,76 @@ impl PluginProcess {
                 return Err(error.into());
             }
         };
-        let stdin = child.stdin.take().ok_or_else(|| {
-            PluginRuntimeError::Protocol("plugin stdin is unavailable".to_string())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            PluginRuntimeError::Protocol("plugin stdout is unavailable".to_string())
-        })?;
-        let child = Arc::new(Mutex::new(child));
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(PluginRuntimeError::Protocol(
+                    "plugin stdin is unavailable".to_string(),
+                ));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(PluginRuntimeError::Protocol(
+                    "plugin stdout is unavailable".to_string(),
+                ));
+            }
+        };
+
+        // Requests are written by a dedicated thread so a plugin that stops
+        // reading stdin can never block the host past its request deadline.
+        let (writer, write_requests) = sync_channel::<Vec<u8>>(1);
+        let (write_results, writes) = std::sync::mpsc::channel::<Result<(), String>>();
+        let writer_thread = match std::thread::Builder::new()
+            .name("universal-plugin-writer".to_string())
+            .spawn(move || {
+                let mut stdin = stdin;
+                while let Ok(bytes) = write_requests.recv() {
+                    let result = stdin
+                        .write_all(&bytes)
+                        .and_then(|()| stdin.flush())
+                        .map_err(|error| error.to_string());
+                    if write_results.send(result).is_err() {
+                        break;
+                    }
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(error.into());
+            }
+        };
+
         let (sender, responses) = sync_channel(16);
-        let reader = std::thread::Builder::new()
+        let reader = match std::thread::Builder::new()
             .name("universal-plugin-reader".to_string())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => {
+                    match read_bounded_line(&mut reader, MAX_PLUGIN_LINE_BYTES) {
+                        Ok(None) => {
                             let _ = sender.send(Err("plugin closed its output".to_string()));
                             break;
                         }
-                        Ok(_) => {
+                        Ok(Some(line)) => {
+                            let line = match String::from_utf8(line) {
+                                Ok(line) => line,
+                                Err(_) => {
+                                    let _ = sender
+                                        .send(Err("plugin output is not valid UTF-8".to_string()));
+                                    break;
+                                }
+                            };
                             if sender.send(Ok(line)).is_err() {
                                 break;
                             }
@@ -559,12 +701,24 @@ impl PluginProcess {
                         }
                     }
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(writer);
+                let _ = writer_thread.join();
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(error.into());
+            }
+        };
 
         Ok(Self {
-            child,
-            stdin,
-            responses,
+            child: Arc::new(Mutex::new(child)),
+            writer: Some(writer),
+            writes: Some(writes),
+            writer_thread: Some(writer_thread),
+            responses: Some(responses),
             reader: Some(reader),
             sandbox,
             next_id: 1,
@@ -597,25 +751,64 @@ impl PluginProcess {
                 "request exceeds the {MAX_PLUGIN_MESSAGE_BYTES}-byte message limit"
             )));
         }
-        self.stdin.write_all(&line)?;
-        self.stdin.flush()?;
-
         let deadline = Instant::now() + self.timeout;
+
+        // Discard write results left over from an earlier timed-out request so
+        // they cannot be mistaken for this request's result.
+        if let Some(writes) = self.writes.as_ref() {
+            while writes.try_recv().is_ok() {}
+        }
+        let writer = self.writer.as_ref().ok_or_else(|| {
+            PluginRuntimeError::Protocol("plugin request channel is unavailable".to_string())
+        })?;
+        if writer.send(line).is_err() {
+            return Err(PluginRuntimeError::Protocol(
+                "plugin writer has stopped".to_string(),
+            ));
+        }
+        let writes = self.writes.as_ref().ok_or_else(|| {
+            PluginRuntimeError::Protocol("plugin write channel is unavailable".to_string())
+        })?;
+        match writes.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.kill();
+                return Err(PluginRuntimeError::Protocol(format!(
+                    "could not write request to plugin: {error}"
+                )));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill();
+                return Err(PluginRuntimeError::Timeout(self.timeout));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.kill();
+                return Err(PluginRuntimeError::Protocol(
+                    "plugin write channel closed".to_string(),
+                ));
+            }
+        }
+
+        let responses = self.responses.as_ref().ok_or_else(|| {
+            PluginRuntimeError::Protocol("plugin response channel is unavailable".to_string())
+        })?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 self.kill();
                 return Err(PluginRuntimeError::Timeout(self.timeout));
             }
-            match self.responses.recv_timeout(remaining) {
+            match responses.recv_timeout(remaining) {
                 Ok(Ok(line)) => {
-                    if line.len() > MAX_PLUGIN_MESSAGE_BYTES {
-                        self.kill();
-                        return Err(PluginRuntimeError::Protocol(format!(
-                            "response exceeds the {MAX_PLUGIN_MESSAGE_BYTES}-byte message limit"
-                        )));
-                    }
-                    let value: serde_json::Value = serde_json::from_str(&line)?;
+                    let value: serde_json::Value = match serde_json::from_str(&line) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            self.kill();
+                            return Err(PluginRuntimeError::Protocol(format!(
+                                "plugin sent malformed JSON: {error}"
+                            )));
+                        }
+                    };
                     if value["id"].as_u64() != Some(id) {
                         continue;
                     }
@@ -629,10 +822,16 @@ impl PluginProcess {
                         });
                     }
                     return value.get("result").cloned().ok_or_else(|| {
+                        self.kill();
                         PluginRuntimeError::Protocol("response has no result".to_string())
                     });
                 }
-                Ok(Err(error)) => return Err(PluginRuntimeError::Protocol(error)),
+                Ok(Err(error)) => {
+                    // The reader stopped: the stream is desynchronized or the
+                    // plugin is gone, so the process cannot answer again.
+                    self.kill();
+                    return Err(PluginRuntimeError::Protocol(error));
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     self.kill();
                     return Err(PluginRuntimeError::Timeout(self.timeout));
@@ -654,7 +853,15 @@ impl PluginProcess {
 
 impl Drop for PluginProcess {
     fn drop(&mut self) {
+        // Terminate first so both worker threads observe closed pipes, then
+        // close their channels and join them.
         self.kill();
+        self.writer.take();
+        self.writes.take();
+        if let Some(writer) = self.writer_thread.take() {
+            let _ = writer.join();
+        }
+        self.responses.take();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -662,10 +869,8 @@ impl Drop for PluginProcess {
     }
 }
 
-/// SHA-256 identity of an installed plugin bundle for provenance records.
-pub fn bundle_fingerprint(plugin: &InstalledPlugin) -> Result<String, PluginRuntimeError> {
+fn fingerprint_files(files: &[(String, PathBuf, u64)]) -> Result<String, PluginRuntimeError> {
     use sha2::{Digest, Sha256};
-    let files = collect_bundle_files(&plugin.directory)?;
     let mut hasher = Sha256::new();
     for (relative, path, size) in files {
         hasher.update(relative.as_bytes());
@@ -674,4 +879,20 @@ pub fn bundle_fingerprint(plugin: &InstalledPlugin) -> Result<String, PluginRunt
         hasher.update(std::fs::read(path)?);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// SHA-256 identity of an installed plugin bundle for provenance records.
+///
+/// This is an integrity digest, not a signature: it detects substitution or
+/// corruption of bundle files but does not authenticate the publisher.
+pub fn bundle_fingerprint(plugin: &InstalledPlugin) -> Result<String, PluginRuntimeError> {
+    let files = collect_bundle_files(&plugin.directory)?;
+    fingerprint_files(&files)
+}
+
+impl InstalledPlugin {
+    /// SHA-256 identity of this installed bundle (integrity, not authenticity).
+    pub fn fingerprint(&self) -> Result<String, PluginRuntimeError> {
+        bundle_fingerprint(self)
+    }
 }

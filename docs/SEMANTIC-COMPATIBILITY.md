@@ -18,7 +18,15 @@ Legend:
 
 Columns: `TS-Py` TypeScript module to Python dataclasses, `TS-Rs` TypeScript
 module to Rust module, `Py-Rs` Python module to Rust module. DTO slices are
-covered separately at the end.
+covered separately at the end, and the Go target (from any supported source)
+has its own section below.
+
+The behavioral harness lives in `apps/universal-cli/tests/fixtures/behavior_harness/mod.rs`
+and is included by `behavior.rs`, `ts_behavior.rs` and `ts_nullable.rs`: it converts
+through the real CLI, runs the original program with its official runtime only as a
+test oracle, compiles/runs the generated target with the real toolchain, compares
+output lines, and proves refusals publish nothing. Every `P` below is backed by such
+a test.
 
 ## Language constructs
 
@@ -26,18 +34,23 @@ covered separately at the end.
 |---|---|---|---|---|
 | Primitive fields and parameters | P | P | P | Generated Python is executed and generated Rust is compiled by the workspace tests. |
 | Interfaces / structs | P | P | P | Simple field records. |
-| Optional and nullable fields | P | P | P | Both `null` and `undefined` collapse to `Option`/`None`; the distinction is lost (`R` for TS sources). |
-| Arrays as fields and parameters | P | P | R | Rust `Vec<T>`; Python `list[T]`. Python `list[T]` *annotations* are rejected by the frontend (`X`), list literals work. |
-| Map and set type references | R | R | N | IR supports `Map`/`Set`; Rust uses `HashMap`/`HashSet`, which do not preserve insertion order. Iteration-order-sensitive code must be reviewed. |
-| Union types | P | X | X | Python target emits `A | B`; Rust backend refuses unions. |
-| Generic type arguments | R | R | N | Type references are preserved; generic *declarations* and constraints are not implemented. |
+| Optional and nullable fields | P | P | P | `null` maps to `Option`/`None`; `undefined` is a distinct JavaScript value with no IR representation and is refused. |
+| Arrays as fields and parameters | P | P | R | Rust `Vec<T>`; Python `list[T]`. Python `list[T]` annotations and literals convert; iteration, length and positive index reads are supported, while `append`, slicing and negative indices are refused. |
+| Map and set type references | R | R | R | IR supports `Map`/`Set`; Rust uses `HashMap`/`HashSet`, which do not preserve insertion order, so iterating a dict/set is refused there. A dict element read lowers to `HashMap::get(&key).cloned().expect(..)` (behavior-tested in `behavior.rs`, including a missing key failing instead of defaulting). Map/set literals and `Map`/`Set` expressions are refused by the Rust and Go targets; the Python target renders them in source order (see the Map and set expressions row). Python dict parameters/reads convert; Python dict literals and set literals are refused on the Rust path. |
+| Union types | P | X | X | Python target emits `A \| B`; Rust backend refuses unions. |
+| Generic type arguments | R | R | R | Type references are preserved. Unconstrained generic *function* declarations (`function f<T>`) are lowered (IR `type_parameters`, Rust `<T>`, Python `TypeVar`) and tested against Node; constraints, defaults, generic classes/methods are refused. Python generics (`TypeVar`, `Generic[T]`, `Box[int]`) are supported as a source for the tested subset (see the Python generics row); variance, multiple bounds and cross-module TypeVars are refused. |
 | Enums | P | P | P | Unit variants. |
-| Type aliases | P | P | P | |
+| Type aliases | P | P | X | TypeScript aliases convert. A Python module-level alias assignment is refused as an untyped module constant (no alias form is supported). |
 | Typed functions | P | P | P | Parameter, return and local types are required. |
-| Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; `&self` methods cannot mutate fields (`X`). |
-| Inheritance | P | X | X | Python target preserves base ordering; Rust refuses inheritance. |
-| Exceptions (`try`/`catch`/`throw`) | P | X | X | Rust has no exception semantics. |
-| `async`/`await` | P | X | X | Rust has no generated async runtime. |
+| Classes, constructors, methods | P | R | P | Rust lowers to a struct plus `impl`; Methods that assign fields are emitted with `&mut self` (behavior-tested for Python counters); callers need a mutable binding. Python inheritance is preserved when the subclass declares no explicit constructor; a subclass constructor calling `super(...)` is refused. Class field initializers (`x: number = 0`) are refused because the IR field has no initializer and dropping it would change the constructed value. |
+| Generic classes (`class Box<T>`) | P | P | X | Unconstrained class type parameters only (IR `type_parameters` on classes, scoped to the class). Python `Generic[T]`; Rust `struct Box<T>` + `impl<T: Clone>`. Behavior-tested with number and string instantiations. Refused: constraints/defaults, generic methods, generic class + `implements` on Rust. `new Box<T>(..)` type arguments are inferred from the declared type, not read. |
+| Python `Protocol` as a source | n/a | n/a | P | `class Shape(Protocol)` with stub methods lowers to an IR interface (Rust `trait`); a class that explicitly lists the Protocol as a base becomes `implements`. Behavior-tested against real Python (`behavior.rs`). Structural conformance without an explicit base is NOT inferred. Refused: data members, async methods, non-stub bodies, `ABC`. |
+| Python generics as a source | n/a | n/a | P | `T = TypeVar("T")` with generic functions and `class Box(Generic[T])`; `Box[int]` annotations; behavior-tested against real Python (`behavior.rs`). Bounds, constraints, variance and cross-module TypeVars are refused. |
+| Generic constraints (`T extends Shape`, `TypeVar(bound=Shape)`) | P | P | P | Bound must be an interface/Protocol in the same compilation. IR `bounds` on type parameters (validated); Rust `T: Shape`, Python `TypeVar("T", bound="Shape")`. Behavior-tested in TS (Node) and Python. Refused: primitive/class bounds, several bounds on Python, defaults, variance. |
+| Interfaces (method signatures) | P | P | P | TS `interface` with only method signatures is a first-class IR `interface` declaration: Python `Protocol`, Rust `trait` (+ `impl Trait for Type`; parameters become `impl Trait`). Behavior-tested against Node (`ts_behavior.rs`). Rust refuses interface-typed fields/locals/returns and implementing methods that mutate fields; mixed data+method interfaces are refused. Interface `extends` is supported. Generic interfaces (`interface Sized<T>`) are modeled in the IR (scoped type parameters with optional bounds) and rendered by the Python backend as `Protocol[T]`; Rust and Go refuse them (a Rust trait instantiation is not modeled, and Go forbids type parameters on interfaces). Python `Protocol` classes are supported as a source (see that row); data members and non-stub bodies are refused. |
+| Inheritance | P | X | X | Python target preserves base ordering (behavior-tested against Node); the subclass must inherit the parent constructor - an explicit subclass constructor calling `super(...)` is refused. Rust refuses inheritance. |
+| Exceptions (`try`/`catch`/`throw`) | P | R | R | All three targets convert source-level `throw`/`try`/`catch`/`finally` with documented restrictions. Rust uses a panic-marker (`resume_unwind`/`catch_unwind`) and does not carry the thrown value, so a catch body that reads its binding is refused; Python raises `_UniversalThrown(v)` and re-raises non-source exceptions; Go wraps the body in `uniTry` closures with `recover`, so `return`/`break`/`continue` leaving the body are refused. Only source-level throws are caught; runtime errors abort or propagate. Behavior-tested against Node and Python (`go_backend.rs`, `behavior.rs`); the restrictions are recorded, not claimed as preserved. |
+| `async`/`await` | P | X | X | TS `async f(): Promise<T>` lowers to an async function returning `T`; behavior-tested against Node via Python `asyncio` (`tests/ts_async.rs`). Rust has no generated async runtime and refuses. Python async is not yet supported as a source. |
 | `while`, `for`, `for ... of` | P | P | P | Loop bindings are scoped. |
 | `switch` without fallthrough | P | P | P | Lowered to `if`/`elif` or `if`/`else` chains. |
 | `switch` with fallthrough | X | X | X | Refused. |
@@ -47,23 +60,29 @@ covered separately at the end.
 
 | Construct | TS-Py | TS-Rs | Py-Rs | Restriction / evidence |
 |---|---|---|---|---|
-| Non-boolean truthiness in conditions | R | X | R | The Rust backend accepts only syntactically boolean conditions (comparisons, booleans, `!`, and identifiers/locals declared boolean); numeric or collection conditions are refused. Array/collection truthiness is also refused by the TypeScript frontend. Python truthiness (empty list is false) differs from JavaScript (empty array is true) in the Python target. |
-| `&&` / `\|\|` / `and` / `or` returning operands | R | X | X | Rust `&&`/`||` are boolean-only. The Rust backend now refuses them instead of emitting uncompilable code. Python `and`/`or` return operands but use Python truthiness. |
-| Division `/` | P | R | R | Rust emits `f64` division, matching Python/JavaScript float results for small numbers. Precision above 2^53 and division by zero differ (`ZeroDivisionError` vs infinity); a literal zero divisor is refused (`X`). |
-| Floor division `//` and `%` | N | N | N | Not represented in the IR; refused. |
-| Integer width and overflow | R | R | R | Python integers are arbitrary precision; Rust uses fixed-width integers. Overflow panics in debug builds and wraps in release. No range proof is performed. Integer literals that cannot fit `i64` are refused (`X`). |
-| Indexing `value[index]` | P | X | X | Rust refused: JS/Python numeric indices are not `usize` and `String` indexing has no faithful equivalent. Element types are not tracked. |
-| String indexing and slicing | R | X | N | Python target string indexing works; Rust refuses. Slicing is not represented. |
-| Collection/object aliasing and mutation | R | X | X | Python/JavaScript assignment aliases heap values. Rust moves non-`Copy` values, so binding from an identifier with a non-`Copy` type is refused; index assignment is refused. |
+| Non-boolean truthiness in conditions | R | X | R | The Rust backend accepts only syntactically boolean conditions (comparisons, booleans, `!`, and identifiers/locals declared boolean); numeric or collection conditions are refused. Array/collection truthiness is refused by the TypeScript frontend for conditions, `!` and `&&`/`\|\|` operands. Python truthiness (empty list is false) differs from JavaScript (empty array is true) in the Python target; number/string truthiness agrees and is behavior-tested. |
+| `&&` / `\|\|` / `and` / `or` returning operands | R | X | X | Rust `&&`/`\|\|` are boolean-only: the Rust backend refuses them unless both operands are provably boolean (behavior-tested for boolean `and`/`or` in `behavior.rs`). The Python target keeps operand-returning semantics but uses Python truthiness; primitive operand-returning `&&`/`\|\|` is behavior-tested against Node, and collection operands are refused by the TypeScript frontend. |
+| Division `/` | P | R | R | Rust emits `f64` division, matching Python/JavaScript float results for small numbers. Integer operands in the Python→Rust path go through a checked adapter: a zero divisor panics exactly where Python raises (behavior-tested in `behavior.rs`). Float division by zero still differs (`ZeroDivisionError` in Python versus infinity in Rust/JS); a literal zero divisor is refused. |
+| `%` (modulo / remainder) | P | P | P | Two IR operators keep the source meaning: `modulo` is floor modulo (Python `%`, sign of the divisor) and `remainder` is truncating (JavaScript/Go/Rust `%`, sign of the dividend). Python `%` lowers to `modulo`, TypeScript/JavaScript/Go `%` to `remainder`. Python target: `modulo` is native `%`; `remainder` uses a generated `_universal_rem` helper (one evaluation per operand). Rust target: both go through the checked numeric adapter (`rem` floors, `rem_trunc` truncates; integer `MIN % -1` cannot overflow, a zero divisor panics). Go target: `uniRemFloor`/`uniRemTrunc` generic helpers (`math.Mod` for floats). Behavior-tested with positive and negative operands against Python (behavior.rs) and Node/Go (ts_behavior.rs, go_frontend.rs, go_backend.rs). Refused: `%` on strings/booleans in TypeScript (JS coerces, Python formats), `%` on strings/booleans in Python, Go `%` on floats (Go rejects it), and a literal zero divisor for `modulo` in the Rust/Go targets (Python raises where float targets yield NaN). A runtime zero divisor fails in every target (panic/exception), except float `remainder` where NaN agrees. |
+| Floor division `//` | N | N | N | Not represented in the IR; refused. |
+| Integer width and overflow | R | R | R | Python integers are arbitrary precision; Rust uses fixed-width integers. Generated `+`, `-`, `*` go through a per-module checked adapter that panics with `integer overflow` instead of wrapping (tested in `tests/behavior.rs`); the result differs from Python only in that it fails where Python would produce a bigint. Integer literals that cannot fit `i64` are refused (`X`). |
+| Indexing `value[index]` | P | R | R | Rust reads `Vec` elements through a checked `usize` conversion and clones the element (out-of-range panics; a literal negative index is refused because Python wraps and JavaScript yields `undefined`). Element types are not tracked and index assignment is refused in Rust. Go emits index assignment and aliases slices like Python (verified in `length.rs`). |
+| String indexing and slicing | R | X | N | Python target string indexing works (code-point based, unlike JavaScript's UTF-16 units: a documented restriction for non-BMP text; `for..of` over a string has the same restriction). Rust refuses. Go refuses too: Go indexes strings by byte, which is neither the source's character index nor a `string` result. Slicing is not represented. |
+| String repetition (`s * n`) | X | X | X | No IR operator represents repetition; refused by the Python frontend instead of emitting an invalid numeric operation in Rust/Go. |
+| String + non-string concatenation | X | X | X | JavaScript converts the other operand (`"v" + 2` is `"v2"`, booleans and null differ too) and Python raises `TypeError`; no target reproduces this, so both frontends refuse it. String+string concatenation converts. |
+| Collection/object aliasing and mutation | R | X | X | Python/JavaScript assignment aliases heap values; the Python target keeps that (behavior-tested array aliasing in `ts_behavior.rs`). Rust moves non-`Copy` values: binding from an identifier with a non-`Copy` type, index assignment and map mutation are refused. Loops over `Vec` elements that are `Copy` or `String` iterate by reference (`.iter().copied()`/`.cloned()`), so the collection stays usable afterwards as in the source (behavior-tested in `behavior.rs`). |
 | `None`/`null`/`undefined` equality | P | P | P | `x == None` lowers to `is_none()`/`is_some()`; optional returns of `None` and literals lower to `None`/`Some(..)`. Returning an identifier from an optional function is refused because it may already be an `Option`. JS `null` versus `undefined` identity is not preserved. |
 | Identity (`is`, `===` on objects) | N | N | N | Not represented. |
 | Membership (`in`) | N | N | N | Not represented. |
-| Default arguments | X | X | X | Python frontend rejects defaults. |
+| Default arguments | X | X | X | Python and TypeScript frontends reject default parameter values (the IR cannot carry them; dropping one changes the function contract). |
 | Unknown built-ins | X | X | X | Only documented built-ins convert. |
-| JS `NaN` / infinities | R | R | R | IEEE-754 floats are preserved, but JavaScript number semantics are not fully modeled. |
-| Loose versus strict equality | N | N | N | Only the represented equality operator converts. |
-| Sparse arrays | N | N | N | Not modeled. |
+| JS `NaN` / infinities | X | X | X | `NaN` and `Infinity` are not resolvable identifiers: refused rather than approximated. IEEE-754 values that arise at runtime are preserved, but JavaScript number semantics are not fully modeled. |
+| Loose versus strict equality | R | R | R | Same known primitive types on both sides convert (`==` equals `===` there) with behavior tests; mixed or unknown loose equality is refused because JavaScript coerces (`1 == "1"`), and `===` on objects/arrays is refused because JavaScript compares identity while the targets compare values. |
+| Sparse arrays | X | X | X | A hole is a real `undefined` element in JavaScript; the frontend refuses instead of silently shortening the array. |
+| Object literals | R | X | X | TypeScript object literals convert only for map-typed bindings (the Python target emits a dict); class-typed object literals are refused because the target would emit a dict where the class is expected. Rust refuses object literals; Python dict literals are refused on the Rust path (map iteration order). |
 | Object key ordering | R | R | R | Rust maps are unordered; Python dictionaries and JS objects preserve insertion order. |
+| Map and set expressions | R | X | X | IR `map`/`set` expressions hold entries in source order (never a `HashMap`). Python `{k: v}` with a non-string key and `{1, 2}` set literals lower to them and the Python target renders ordered `dict`/`set` literals (empty set is `set()`); a Python→Python unit test executes the output. Rust and Go refuse map/set expressions because `HashMap`/`HashSet`/Go maps reorder and would silently change observable iteration. String-keyed dict literals stay the `object` expression (Python target only). TypeScript `new Map`/`new Set` are refused: their member operations (`get`/`set`/`add`/`has`) have no IR representation. |
+| Local mutability metadata | P | P | P | `LocalBinding.mutable` records whether the source allows reassignment: TS `let`/`var`, Go `var`/`:=` and Python locals that are assigned again are `true`; `const` and never-rebound Python locals are `false`. Additive JSON field (absent means `false`, so old IR bytes are unchanged). Consumed by the Rust backend for `let mut` and to refuse assigning to a `const`/never-rebound binding instead of emitting non-compiling Rust (`tests/ownership.rs`). |
 | Evaluation order and side effects | R | R | R | Left-to-right is assumed, not proved for every expression. |
 | Promise / asynchronous return | N | X | X | Rust async is refused; Promise semantics are not modeled. |
 | `undefined` return values | R | R | R | Mapped to `None` / `()`; no JS `undefined` identity. |
@@ -82,10 +101,12 @@ covered separately at the end.
 ## Known open audit work
 
 - Operand-returning logical expressions for the Python target with JavaScript
-  truthiness edge cases.
-- Object/array aliasing in the Python target.
-- Map iteration ordering.
-- Python arbitrary-precision arithmetic and Rust runtime overflow behavior.
+  truthiness edge cases (collections are refused; primitive truthiness agrees).
+- Object/array aliasing in the Python target beyond the tested mutation case.
+- Map iteration ordering (refused for Rust; the Python target keeps insertion
+  order).
+- Python arbitrary-precision arithmetic and Rust runtime overflow behavior
+  (overflow fails loudly; it cannot keep computing like a bigint).
 - Full property-based semantic comparison between source and generated code.
 
 Every newly discovered semantic bug should become a minimized regression
@@ -94,3 +115,143 @@ this audit found and closed: indexing, operand-returning logical operators,
 literal zero divisors, non-`Copy` aliasing bindings, numeric conditions,
 out-of-range integer literals, and `Option` equality/return handling. Each is
 covered by a regression test in `universal-application`.
+
+The behavioral audit added: checked integer division, borrowed `Vec`
+iteration, `HashMap` reads, Python `not` on booleans, refusal of string
+repetition/mixed concatenation, refusal of sparse arrays and default
+parameters, refusal of loose equality across types and identity equality on
+objects, and refusal of `!`/conditions on collections whose truthiness differs.
+Each positive case runs the source oracle against the generated target; each
+refusal asserts that nothing is published (`behavior.rs`, `ts_behavior.rs`).
+
+## Go target (from TypeScript, Python, JavaScript or Go sources)
+
+Spec: `language = "go"`, `framework = "module"`, `platform = "library"`. Output is one flat `package backend` plus `go.mod` and a
+small generated runtime (`uni_runtime.go`). Behavior-tested against Node (TypeScript fixture, 35 calls) and real Python (15 calls)
+with the real Go toolchain (`ts_behavior.rs`, `go_backend.rs`).
+
+| Construct | Go mapping / restriction |
+|---|---|
+| Functions, locals, `if`, `while`, `for ... of`/`in` | Direct. Every local is followed by `_ = x` so Go's unused-variable rule cannot reject valid source. |
+| Arithmetic | `+ - *` use generic helpers: `int64` overflow panics (Python ints are unbounded), floats and strings behave natively. `/` is float division; a literal zero divisor is refused. |
+| Conditions | Must be provably boolean; truthiness (`if n:`) is refused because Go has none. `and`/`or` refused (operand-returning in the source languages). |
+| Classes | `struct` + `NewX` constructor + pointer-receiver methods; generic classes use Go generics. Inheritance, abstract classes, optional fields refused. |
+| Interfaces / Protocols | Go `interface` (structural, so no `implements` emission); interface `extends` embeds. |
+| Generics and bounds | Go type parameters; an interface bound becomes the constraint. |
+| Enums | `type E int64` with `iota` constants named `E_Variant`; variants with data refused. |
+| `switch` | `switch`/`case`; empty cases group into `case a, b:`. Each non-empty case must end in `break`/`return`/`continue` (fall-through is refused because Go has none). |
+| Exceptions | `throw` -> `panic(uniThrown{...})`; `try/catch/finally` -> `uniTry` closures with `recover`, so function signatures are unchanged. Only source-level throws are catchable (runtime panics such as integer overflow still propagate). `return`/`break`/`continue` inside a closure-wrapped body are refused. Catch bindings are `any`. Verified against Node (`go_backend.rs`). The Python and Rust targets support them too (see below). |
+| Refused | async, `for` with update, optional/map/set/union/tuple types, index expressions, lambdas, object literals, nested source paths (one flat package; declaration names must be unique across modules). |
+
+## Method calls through member chains (TypeScript source)
+
+`this.item.area()`, `p.left.area()` and deeper `a.b.c()` chains are accepted when every link resolves statically: the root is a typed
+variable/parameter or `this`, and each field is found in a pre-scanned class-field table (declared fields and constructor parameter
+properties). The final receiver must be a user class/interface/bounded type parameter. Unknown fields and primitive-typed receivers are
+refused. This makes bounded generic classes (`class Holder<T extends Shape>`) usable end to end; verified Node = Python = Rust = Go
+(`ts_behavior.rs`: `pair_total`, `holder_twice`). Python sources get the same treatment (annotated fields and `self.x = x` constructor folds feed the table; verified vs real Python in Rust and Go via `pair_total`). Not covered: chains through optional/union fields, call results
+as receivers (`f().m()`), `new Holder<Square>(...)` explicit type arguments.
+
+Call-result receivers: `make_square(s).area()` (TypeScript and Python) resolve through a pre-pass table of non-async, non-generic top-level function
+return types; a function returning a primitive or an unknown type is refused as a receiver. Verified Node/Python = Rust = Go (`via_factory`).
+
+Python target exceptions: `throw v` raises `_UniversalThrown(v)` (defined at the end of each module that throws) because Python cannot raise arbitrary
+values; `catch` handles only source-level throws (duck-typed on `universal_value`, so cross-module throws work) and re-raises everything else; the catch binding is
+the thrown value. Verified against Node alongside Go (`go_backend.rs::go_try_catch_finally_matches_node`).
+
+## JavaScript (JSDoc-typed) source
+
+`.js`/`.mjs` files are accepted only when their types are written as JSDoc: `@param {T} name`, `@returns {T}` on functions and methods, `/** @type {T} */`
+before `let`/`const`/`var`, and constructors of the form `constructor(a, b) { this.a = a; this.b = b; }` with `@param` types (rewritten to parameter
+properties; bare field declarations that the constructor re-declares are dropped). The text is normalized to TypeScript and goes through the normal
+lowering, so every TypeScript refusal applies: missing `@param`/`@returns`/`@type` is refused, never guessed. Verified against Node executing the original
+`.js` (`js_frontend.rs`: Python, Rust and Go agree). Limits: spans in the IR refer to the normalized text, not the `.js` bytes; imports resolve `./x`, `./x.js`,
+`./x.mjs`; `export const f = (a, b) => ...` / `x => ...` (non-async, single-declarator `const`) is rewritten to a function declaration so the JSDoc above it applies (verified vs Node); no optional/nullable JSDoc types or `@typedef`.
+
+## Go source language
+
+Go is parsed with Tree-sitter Go (no toolchain is invoked) and lowered to the same IR, so
+Go converts to Python, Rust and Go. Accepted: one package; package-level functions, typed
+`const`, struct types and **pointer-receiver** methods; `int`/`int64`, `float64`, `string`,
+`bool`, `[]T`, `*Struct`; `var`, `:=` (types inferred statically, never guessed), `=`, `op=`,
+`++`/`--`, tuple assignment (right-hand sides evaluated first), `if`/`else`, `for` (condition,
+three-clause, `range` over a slice as `_, v := range xs`), tag `switch` on int/string (cases
+never fall through; `case 1, 2:` groups), arithmetic, comparisons, `&&`/`||`/`!`, calls,
+field access, indexing, `&T{field: v}` literals and same-type `int64(x)`/`float64(x)`.
+
+Refused with file:line:column (nothing is published): imports, goroutines/`defer`/`select`,
+multiple results, maps, interfaces, generics, integer `/` (Go truncates), mixed-type
+operands, value-typed structs and value receivers (Go copies; IR classes are references),
+`continue` inside a three-clause `for` (the update clause would be skipped), `fallthrough`,
+labels, package-level `var`, untyped constants. Go integers wrap on overflow while the
+backends fail loudly; programs that stay in range behave identically. Verified against the
+real Go toolchain in `apps/universal-cli/tests/go_frontend.rs`. The Python, Rust and Go
+backends now also accept `and`/`or` when both operands are provably boolean, and grouped
+empty `switch` cases (Python and Rust).
+
+## Nullable values (TypeScript `T | null`)
+
+`null` lowers to the IR unit literal and `T | null` to an optional type. Python emits
+`x is None` / `x is not None`; Rust uses `Option<T>` with `.is_none()`/`.is_some()`. A read of an
+optional outside a null comparison is emitted as `.clone().unwrap()` (the source is assumed to
+have narrowed it with a guard such as `if (x === null) return ...;`), so a `None` there panics
+rather than computing with `null`. Assigning to an optional variable and returning a non-literal
+optional are refused in Rust. Go maps optional primitive parameters (`int`, `float`, `string`, `bool`) to `*T`: `x === null` becomes `x == nil` and a guarded read becomes `(*x)` (nil dereference panics). Optional locals, fields and non-primitive optionals are still refused or fail to compile in Go. Python source accepts `x is None` / `x is not None` (the only identity test supported) with the same lowering. Verified against Node and real Python in
+`apps/universal-cli/tests/ts_nullable.rs`.
+
+JSDoc nullable types `{number|null}` and `{?number}` (rewritten to `number | null`) take the same path, verified against Node in `ts_nullable.rs`. JSDoc `@typedef` and optional `[param]` syntax remain unsupported.
+
+## Array length
+
+New IR expression `Length { value, float }` (IR JSON kind `length`). Frontends: TypeScript `xs.length`, Python `len(xs)`,
+Go `len(xs)`, each only on values statically typed as arrays (`T[]`, `list[T]`, `[]T`); strings, dicts and maps are
+refused because their length differs per language/encoding. `float` is true for TypeScript (`number`). Backends: Python
+`len(x)` (`float(len(x))`), Rust `(x.len() as i64|f64)`, Go `int64|float64(len(x))`. Verified against Node, Python and
+Go in `apps/universal-cli/tests/length.rs`. 
+Indexing reads (`xs[i]`): Rust `xs[usize::try_from(i as i64).expect(..)].clone()` and Go `xs[int64(i)]`; a negative
+or out-of-range index panics in Rust/Go (Python raises `IndexError`; Python negative indices wrap and JavaScript yields
+`undefined`, which the targets do not reproduce, so literal negative indices are refused). String indexing is refused in
+Rust and fails to compile in Go (byte vs string). Assignment through an index is refused in Rust (`Vec` parameters are
+owned, so the caller would not see the mutation). The Go backend emits it; slices alias like Python lists, verified against Python in `length.rs`.
+
+## Loops, compound assignment, reserved words
+
+TypeScript `for (init; cond; update)` lowers to `{ init; while (cond) { body; update } }`; `x++`, `x--`, `x += e`, `x -= e`,
+`x *= e` lower to plain assignments (as statements and as the `for` update clause). A `continue` inside a three-clause
+`for` is refused (the targets would skip the update). TypeScript numbers are floats, so the implicit `1` of `++` is a
+float literal. Identifiers that are reserved in a target are renamed consistently by an IR pass before generation
+(`universal_core::rename_identifiers`): Python appends `_` (`pass` -> `pass_`), Rust uses raw identifiers (`loop` ->
+`r#loop`; `self`/`Self`/`super`/`crate`/`_` get `_`). The Go backend already had its own reserved-word table.
+Found when a TypeScript function named `loop` produced uncompilable Rust. Verified against Node in `length.rs`.
+
+## Frontend fixes in this round
+
+- Comments inside blocks and class bodies no longer cause "unsupported ... `comment`" refusals (TypeScript and Python).
+- A function with no return annotation that returns a value is refused (it used to be silently typed as unit).
+
+Rust target exceptions: `throw` -> `std::panic::resume_unwind(Box::new("universal-throw"))` (skips the panic hook, so caught throws print nothing); `try` ->
+`catch_unwind(AssertUnwindSafe(|| ...))` recognizing only that marker payload (a `&'static str`, so it works across generated modules), re-raising anything else;
+`finally` runs on every path before any unwind continues. Function signatures are unchanged. Refused: `return`/`break`/`continue` that would leave the closure,
+and a catch body that reads its binding (the thrown value is not carried). Verified against Node together with Go and Python (`go_backend.rs`).
+
+## TypeScript project configuration (`tsconfig.json`)
+
+When a `tsconfig.json` sits next to the sources it is read (as JSONC: comments and trailing commas
+are accepted) and only the options that change what the converter reads are modeled:
+`compilerOptions.allowJs` decides whether `.js`/`.mjs` files are part of the project (tsc's default
+is `false`; without a tsconfig the converter keeps reading them). Options that would change which
+file an import means (`baseUrl`, `paths`, `rootDirs`, `moduleSuffixes`, `noResolve`) and
+project-shape keys (`extends`, `files`) are refused with a diagnostic instead of being ignored.
+Type-checking and emit options (`strict`, `target`, `module`, `lib`, ...) are deliberately ignored:
+the frontend neither type-checks nor emits, and relative imports resolve the same way.
+
+## Incremental parse reuse
+
+The three Tree-sitter frontends keep a bounded (64-entry) process-global cache of the last tree
+parsed per (grammar, source path) and re-parse a changed file from it. The cached tree is first
+informed of the text change through `Tree::edit` (minimal common-prefix/suffix edit), which is
+required for correctness. Reuse is a pure optimization: imports, symbols and lowering run again
+on the fresh trees, so changing one module's exports invalidates its dependents even when their
+trees were reused (unit test with an unchanged importer). A determinism test compares the IR of a
+reused parse with a cold parse of the same text; the module IR cache key still includes the whole
+source fingerprint and frontend version, so cache state can never change published output.

@@ -1,0 +1,13 @@
+schema_version = 1
+
+[project]
+name = "go-behavior"
+mode = "convert"
+
+[targets.backend]
+language = "rust"
+framework = "module"
+platform = "library"
+
+[output]
+strategy = "new-directory"

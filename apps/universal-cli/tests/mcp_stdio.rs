@@ -14,6 +14,37 @@ fn temporary_root() -> std::path::PathBuf {
     root.canonicalize().unwrap()
 }
 
+/// Waits for `expected` stdout lines BEFORE closing stdin, then shuts the server
+/// down. Closing stdin immediately after writing requests races in-flight
+/// handlers on a loaded machine; real clients keep the pipe open.
+fn finish(mut child: std::process::Child, expected: usize) -> std::process::Output {
+    use std::io::BufRead;
+    let stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if sender.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    while lines.len() < expected {
+        match receiver.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(line) => lines.push(line),
+            Err(_) => break,
+        }
+    }
+    drop(child.stdin.take());
+    // Drain anything emitted during shutdown (an unexpected extra line fails the count assert).
+    while let Ok(line) = receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+        lines.push(line);
+    }
+    let mut output = child.wait_with_output().unwrap();
+    output.stdout = lines.join("\n").into_bytes();
+    output
+}
+
 #[test]
 fn stdio_protocol_initializes_and_serves_tools_and_resources() {
     let root = temporary_root();
@@ -252,7 +283,7 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         }
     }
 
-    let output = child.wait_with_output().unwrap();
+    let output = finish(child, 34);
     assert!(
         output.status.success(),
         "MCP process failed: {}",
@@ -305,10 +336,15 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         "universal_get_ir_summary",
         "universal_validate_output",
         "universal_get_diagnostics",
+        "universal_get_validation_results",
+        "universal_get_provenance",
         "universal_get_conversion_report",
         "universal_compare_projects",
         "universal_list_backups",
         "universal_history",
+        "universal_preview_changes",
+        "universal_retry_job",
+        "universal_list_dependency_actions",
         "universal_start_conversion",
         "universal_list_jobs",
         "universal_get_job_status",
@@ -319,6 +355,19 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         assert!(
             tools.iter().any(|tool| tool["name"] == required_tool),
             "required MCP tool {required_tool} is missing"
+        );
+    }
+    let mut tool_names = std::collections::BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert!(tool_names.insert(name), "duplicate MCP tool {name}");
+        assert_eq!(
+            tool["inputSchema"]["type"], "object",
+            "MCP tool {name} must declare an object input schema"
+        );
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"], false,
+            "MCP tool {name} must reject unknown arguments"
         );
     }
     assert_eq!(responses[2]["id"], 3);
@@ -555,7 +604,7 @@ fn mcp_doctor_probes_the_stdio_protocol() {
     assert_eq!(report["status"], "healthy");
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["protocol_version"], "2025-11-25");
-    assert_eq!(report["tools"], 34);
+    assert_eq!(report["tools"], 36);
     assert_eq!(report["resources"], 14);
     assert_eq!(report["prompts"], 9);
     assert_eq!(report["resource_templates"], 1);
@@ -630,7 +679,7 @@ fn mcp_history_tool_lists_reports_within_the_startup_root() {
         .unwrap();
     }
 
-    let output = child.wait_with_output().unwrap();
+    let output = finish(child, 3);
     assert!(output.status.success());
     let responses = String::from_utf8(output.stdout)
         .unwrap()
@@ -701,7 +750,7 @@ fn stdio_server_bounds_request_lines_and_recovers_for_the_next_request() {
         .unwrap();
     }
 
-    let output = child.wait_with_output().unwrap();
+    let output = finish(child, 1);
     assert!(output.status.success());
     let responses = String::from_utf8(output.stdout)
         .unwrap()

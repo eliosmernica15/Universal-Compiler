@@ -16,11 +16,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use universal_core::{
     BinaryOperator, CatchClause, ClassDeclaration, ClassMember, ClassMemberKind, Declaration,
-    DeclarationKind, Expression, ExpressionKind, Field, FunctionDeclaration, LiteralValue,
-    LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr, SemanticIrMetadata,
-    SemanticModule, SourceSpan, Statement, StatementKind, SwitchCase, TypeDeclaration,
-    TypeDefinition, TypeRef, TypeRefKind, UnaryOperator, Visibility, SEMANTIC_IR_SCHEMA_VERSION,
-    SEMANTIC_IR_VERSION,
+    DeclarationKind, Expression, ExpressionKind, Field, FunctionDeclaration, InterfaceDeclaration,
+    LiteralValue, LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr,
+    SemanticIrMetadata, SemanticModule, SourceSpan, Statement, StatementKind, SwitchCase,
+    TypeDeclaration, TypeDefinition, TypeParameter, TypeRef, TypeRefKind, UnaryOperator,
+    Visibility, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
 };
 
 use crate::ProjectError;
@@ -36,6 +36,7 @@ struct ParsedFile {
 #[derive(Clone)]
 struct TypeSymbol {
     declaration_id: String,
+    is_enum: bool,
 }
 
 #[derive(Clone)]
@@ -119,6 +120,113 @@ fn exports<'a>(root: tree_sitter::Node<'a>) -> Vec<tree_sitter::Node<'a>> {
         }
     }
     declarations
+}
+
+/// Rejects top-level module forms the frontend cannot represent instead of
+/// silently dropping them.
+///
+/// Only named imports and exported declarations are modeled. Re-exports,
+/// export lists, default value exports, default/namespace imports and
+/// side-effect imports have no IR representation (the IR has no import nodes;
+/// cross-file references are resolved by name), so accepting them would either
+/// lose code or change initialization behavior.
+fn check_module_forms(files: &[ParsedFile]) -> Result<(), ProjectError> {
+    for file in files {
+        // Decorators wrap declarations at runtime; the frontend never lowers them,
+        // so a decorated file is refused as a whole rather than lowered undecorated.
+        reject_decorators(file, file.tree.root_node())?;
+        let root = file.tree.root_node();
+        let mut cursor = root.walk();
+        for statement in root.children(&mut cursor) {
+            match statement.kind() {
+                "import_statement" => {
+                    let mut inner = statement.walk();
+                    let clause = statement
+                        .children(&mut inner)
+                        .find(|child| child.kind() == "import_clause");
+                    let Some(clause) = clause else {
+                        return Err(location(
+                            file,
+                            statement,
+                            "side-effect imports are unsupported",
+                        ));
+                    };
+                    let mut clause_cursor = clause.walk();
+                    for child in clause.children(&mut clause_cursor) {
+                        match child.kind() {
+                            "named_imports" => {}
+                            "identifier" => {
+                                return Err(location(
+                                    file,
+                                    child,
+                                    "default imports are unsupported; use a named import",
+                                ))
+                            }
+                            "namespace_import" => {
+                                return Err(location(
+                                    file,
+                                    child,
+                                    "namespace imports are unsupported; use named imports",
+                                ))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "export_statement" => {
+                    let mut inner = statement.walk();
+                    let declarations = statement
+                        .children(&mut inner)
+                        .filter(|child| {
+                            matches!(
+                                child.kind(),
+                                "interface_declaration"
+                                    | "type_alias_declaration"
+                                    | "enum_declaration"
+                                    | "function_declaration"
+                                    | "class_declaration"
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if declarations.is_empty() {
+                        return Err(location(
+                            file,
+                            statement,
+                            "export lists, re-exports and default value exports are unsupported; export a declaration",
+                        ));
+                    }
+                    for declaration in declarations {
+                        if declaration.child_by_field_name("name").is_none() {
+                            return Err(location(
+                                file,
+                                declaration,
+                                "anonymous default exports are unsupported; name the declaration",
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decorators are runtime behavior (wrapping, metadata) that the IR does not model,
+/// so a decorated file is refused instead of being lowered undecorated.
+fn reject_decorators(file: &ParsedFile, node: tree_sitter::Node<'_>) -> Result<(), ProjectError> {
+    if node.kind() == "decorator" {
+        return Err(location(
+            file,
+            node,
+            "decorators are unsupported; they are runtime behavior the IR does not model",
+        ));
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        reject_decorators(file, child)?;
+    }
+    Ok(())
 }
 
 fn imports_for_file(
@@ -233,18 +341,39 @@ fn parse_source_file(path: String, source: Vec<u8>) -> Result<Option<ParsedFile>
     let extension = std::path::Path::new(&path)
         .extension()
         .and_then(|value| value.to_str());
-    let grammar = match extension {
-        Some("ts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-        Some("tsx") => tree_sitter_typescript::LANGUAGE_TSX,
+    let (grammar, source, grammar_tag) = match extension {
+        Some("ts") => (
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            source,
+            "typescript",
+        ),
+        Some("tsx") => (
+            tree_sitter_typescript::LANGUAGE_TSX,
+            source,
+            "typescript-tsx",
+        ),
+        // JSDoc-typed JavaScript is normalized to TypeScript text first.
+        Some("js" | "mjs") => (
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+            crate::javascript_jsdoc::jsdoc_to_typescript(&path, &source)?,
+            "typescript",
+        ),
         _ => return Ok(None),
     };
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&grammar.into())
         .map_err(|error| ProjectError::Scan(error.to_string()))?;
-    let tree = parser
-        .parse(&source, None)
+    // Re-parse incrementally from the previous tree of this file when one is
+    // cached; the result is a complete tree for the current text either way.
+    let tree = crate::parse_with_cached_tree(&mut parser, grammar_tag, &path, &source)
         .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
+    if crate::syntax_depth_exceeded(tree.root_node()) {
+        return Err(ProjectError::Unsupported(format!(
+            "TypeScript nesting deeper than {} levels is unsupported: {path}",
+            crate::MAX_SYNTAX_DEPTH
+        )));
+    }
     if tree.root_node().has_error() {
         return Err(ProjectError::Scan(format!(
             "TypeScript syntax errors block semantic extraction: {path}"
@@ -485,8 +614,18 @@ fn resolve_type_symbol(
     types.get(name).cloned()
 }
 
+/// Field types per class (declaration id), and the type-parameter ids that carry an
+/// interface bound. Lets `this.item.method()` and `a.b.method()` be type-checked.
+#[derive(Default)]
+struct ClassTable {
+    fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    /// Return types of non-async, non-generic top-level functions by declaration id.
+    returns: BTreeMap<String, TypeRef>,
+}
+
 #[derive(Clone, Copy)]
 struct LoweringContext<'a> {
+    classes: &'a ClassTable,
     types: &'a BTreeMap<String, TypeSymbol>,
     imports: &'a BTreeMap<String, ImportSymbol>,
     global_types: &'a BTreeMap<(String, String), TypeSymbol>,
@@ -494,6 +633,7 @@ struct LoweringContext<'a> {
 }
 
 struct FunctionLowering<'a> {
+    classes: &'a ClassTable,
     file: &'a ParsedFile,
     function_id: &'a str,
     types: &'a BTreeMap<String, TypeSymbol>,
@@ -527,6 +667,84 @@ impl<'a> FunctionLowering<'a> {
         None
     }
 
+    fn primitive_type(&self, node: tree_sitter::Node<'_>, primitive: PrimitiveType) -> TypeRef {
+        TypeRef {
+            span: source_span(&self.file.path, node),
+            kind: TypeRefKind::Primitive(primitive),
+        }
+    }
+
+    /// Static type of a simple expression, used only to reject operators whose
+    /// semantics differ between JavaScript and the targets (loose equality,
+    /// truthiness of collections). Unknown expressions answer `None`.
+    fn expression_type(&self, node: tree_sitter::Node<'_>) -> Option<TypeRef> {
+        match node.kind() {
+            "number" => Some(self.primitive_type(node, PrimitiveType::Float)),
+            "string" => Some(self.primitive_type(node, PrimitiveType::String)),
+            "true" | "false" => Some(self.primitive_type(node, PrimitiveType::Boolean)),
+            "null" => Some(self.primitive_type(node, PrimitiveType::Unit)),
+            "identifier" | "this" | "call_expression" | "member_expression" | "new_expression" => {
+                self.receiver_type(node)
+            }
+            "parenthesized_expression" => self.expression_type(node.named_child(0)?),
+            "unary_expression" => {
+                let operator = node.child_by_field_name("operator")?;
+                let argument = node.child_by_field_name("argument")?;
+                if operator.kind() == "!" {
+                    Some(self.primitive_type(node, PrimitiveType::Boolean))
+                } else {
+                    self.expression_type(argument)
+                }
+            }
+            "binary_expression" => {
+                let operator = node.child_by_field_name("operator")?;
+                match operator.kind() {
+                    "==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||" => {
+                        Some(self.primitive_type(node, PrimitiveType::Boolean))
+                    }
+                    "+" | "-" | "*" | "/" => {
+                        let left = self.expression_type(node.child_by_field_name("left")?)?;
+                        let right = self.expression_type(node.child_by_field_name("right")?)?;
+                        let either = |primitive: PrimitiveType| {
+                            matches!(left.kind, TypeRefKind::Primitive(kind) if kind == primitive)
+                                || matches!(right.kind, TypeRefKind::Primitive(kind) if kind == primitive)
+                        };
+                        if either(PrimitiveType::String) {
+                            Some(self.primitive_type(node, PrimitiveType::String))
+                        } else if either(PrimitiveType::Float) || operator.kind() == "/" {
+                            Some(self.primitive_type(node, PrimitiveType::Float))
+                        } else {
+                            Some(self.primitive_type(node, PrimitiveType::Integer))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// True when `===` on this type compares object identity in JavaScript but
+    /// value equality in the targets.
+    fn is_identity_only(&self, ty: &TypeRef) -> bool {
+        match &ty.kind {
+            TypeRefKind::Array(_)
+            | TypeRefKind::Map { .. }
+            | TypeRefKind::Set(_)
+            | TypeRefKind::Generic { .. } => true,
+            TypeRefKind::Named(id) => !self.is_enum_type(id),
+            TypeRefKind::Optional(inner) => self.is_identity_only(inner),
+            _ => false,
+        }
+    }
+
+    fn is_enum_type(&self, declaration_id: &str) -> bool {
+        self.types
+            .values()
+            .chain(self.global_types.values())
+            .any(|symbol| symbol.declaration_id == declaration_id && symbol.is_enum)
+    }
+
     /// Reject conditions whose truthiness differs between TypeScript and the
     /// supported target languages. TypeScript treats empty arrays and objects
     /// as truthy; Python treats them as falsy.
@@ -545,19 +763,134 @@ impl<'a> FunctionLowering<'a> {
                 "array/object truthiness differs between TypeScript and the target languages",
             ));
         }
-        if node.kind() == "identifier" {
-            let name = text(self.file, node).trim();
-            if let Some((_, ty)) = self.resolve_value(name) {
-                if matches!(ty.kind, TypeRefKind::Array(_) | TypeRefKind::Generic { .. }) {
-                    return Err(location(
-                        self.file,
-                        node,
-                        "array/collection truthiness differs between TypeScript and the target languages",
-                    ));
-                }
+        if let Some(ty) = self.expression_type(node) {
+            if matches!(
+                ty.kind,
+                TypeRefKind::Array(_)
+                    | TypeRefKind::Map { .. }
+                    | TypeRefKind::Set(_)
+                    | TypeRefKind::Generic { .. }
+            ) {
+                return Err(location(
+                    self.file,
+                    node,
+                    "array/collection truthiness differs between TypeScript and the target languages",
+                ));
             }
         }
         Ok(())
+    }
+
+    /// `receiver.method(args)` where `receiver` is a variable (or `this`) typed as a
+    /// user class or interface. Anything else (builtin methods, chained receivers) is refused.
+    /// Static type of a method-call receiver: a variable, `this`, or a field chain
+    /// (`this.item`, `a.b.c`) resolved through the class field table.
+    fn receiver_type(&self, node: tree_sitter::Node<'_>) -> Option<TypeRef> {
+        match node.kind() {
+            "identifier" | "this" => {
+                let name = if node.kind() == "this" {
+                    "this".to_string()
+                } else {
+                    text(self.file, node).trim().to_string()
+                };
+                self.resolve_value(&name).map(|(_, ty)| ty)
+            }
+            "new_expression" => {
+                let constructor = node.child_by_field_name("constructor")?;
+                if constructor.kind() != "identifier" {
+                    return None;
+                }
+                let name = text(self.file, constructor).trim();
+                let symbol =
+                    resolve_type_symbol(name, self.types, self.imports, self.global_types)?;
+                (!symbol.is_enum).then(|| TypeRef {
+                    span: source_span(&self.file.path, node),
+                    kind: TypeRefKind::Named(symbol.declaration_id),
+                })
+            }
+            "parenthesized_expression" => self.receiver_type(node.named_child(0)?),
+            "call_expression" => {
+                let callee = node.child_by_field_name("function")?;
+                if callee.kind() != "identifier" {
+                    return None;
+                }
+                let symbol = self.functions.get(text(self.file, callee).trim())?;
+                self.classes.returns.get(&symbol.declaration_id).cloned()
+            }
+            "member_expression" => {
+                let object = node.child_by_field_name("object")?;
+                let property = node.child_by_field_name("property")?;
+                let owner = self.receiver_type(object)?;
+                let class_id = match owner.kind {
+                    TypeRefKind::Named(id) => id,
+                    TypeRefKind::Generic { base, .. } => match base.kind {
+                        TypeRefKind::Named(id) => id,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                self.classes
+                    .fields
+                    .get(&class_id)?
+                    .get(text(self.file, property).trim())
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_method_call(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        callee: tree_sitter::Node<'_>,
+        span: SourceSpan,
+    ) -> Result<Expression, ProjectError> {
+        let target = callee
+            .child_by_field_name("object")
+            .ok_or_else(|| location(self.file, callee, "member expression has no object"))?;
+        let method = callee
+            .child_by_field_name("property")
+            .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
+        let receiver_name = text(self.file, target).trim().to_string();
+        let is_user_type = self.receiver_type(target).is_some_and(|ty| match ty.kind {
+            TypeRefKind::Named(_) => true,
+            TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
+            _ => false,
+        });
+        if !is_user_type {
+            return Err(location(
+                self.file,
+                callee,
+                format!(
+                    "method call on `{receiver_name}` is unsupported: only user-defined class or interface receivers are modeled"
+                ),
+            ));
+        }
+        let arguments = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| location(self.file, node, "call expression has no arguments"))?;
+        let mut cursor = arguments.walk();
+        let mut lowered = Vec::new();
+        for argument in arguments.named_children(&mut cursor) {
+            lowered.push(self.lower_expression(argument)?);
+        }
+        let callee_span = source_span(&self.file.path, callee);
+        let target = self.lower_expression(target)?;
+        Ok(Expression {
+            id: format!("{span:?}"),
+            span,
+            kind: ExpressionKind::Call {
+                callee: Box::new(Expression {
+                    id: format!("{callee_span:?}"),
+                    span: callee_span,
+                    kind: ExpressionKind::Member {
+                        target: Box::new(target),
+                        member: text(self.file, method).trim().to_string(),
+                    },
+                }),
+                arguments: lowered,
+            },
+        })
     }
 
     fn lower_expression(
@@ -589,6 +922,9 @@ impl<'a> FunctionLowering<'a> {
             "true" | "false" => ExpressionKind::Literal {
                 value: LiteralValue::Boolean(node.kind() == "true"),
             },
+            "null" => ExpressionKind::Literal {
+                value: LiteralValue::Unit,
+            },
             "identifier" => {
                 let name = text(self.file, node).trim();
                 let (declaration_id, _) = self.resolve_value(name).ok_or_else(|| {
@@ -614,10 +950,28 @@ impl<'a> FunctionLowering<'a> {
                         operator: UnaryOperator::Negate,
                         operand: Box::new(self.lower_expression(argument)?),
                     },
-                    ("!", _) => ExpressionKind::Unary {
-                        operator: UnaryOperator::Not,
-                        operand: Box::new(self.lower_expression(argument)?),
-                    },
+                    ("!", _) => {
+                        // `![]` is false in JavaScript but true in Python: refuse
+                        // collection truthiness for the same reason conditions do.
+                        if self.expression_type(argument).is_some_and(|ty| {
+                            matches!(
+                                ty.kind,
+                                TypeRefKind::Array(_)
+                                    | TypeRefKind::Map { .. }
+                                    | TypeRefKind::Set(_)
+                            )
+                        }) {
+                            return Err(location(
+                                self.file,
+                                argument,
+                                "array/collection truthiness differs between TypeScript and the target languages",
+                            ));
+                        }
+                        ExpressionKind::Unary {
+                            operator: UnaryOperator::Not,
+                            operand: Box::new(self.lower_expression(argument)?),
+                        }
+                    }
                     (other, _) => {
                         return Err(location(
                             self.file,
@@ -642,6 +996,7 @@ impl<'a> FunctionLowering<'a> {
                     "-" => BinaryOperator::Subtract,
                     "*" => BinaryOperator::Multiply,
                     "/" => BinaryOperator::Divide,
+                    "%" => BinaryOperator::Remainder,
                     "===" | "==" => BinaryOperator::Equal,
                     "!==" | "!=" => BinaryOperator::NotEqual,
                     "<" => BinaryOperator::LessThan,
@@ -658,6 +1013,120 @@ impl<'a> FunctionLowering<'a> {
                         ))
                     }
                 };
+                // `&&`/`||` return an operand, so operand truthiness matters
+                // exactly as it does for conditions: refuse collections whose
+                // emptiness changes the result between JavaScript and Python.
+                if matches!(operator, BinaryOperator::And | BinaryOperator::Or) {
+                    self.ensure_condition_supported(left)?;
+                    self.ensure_condition_supported(right)?;
+                }
+                // JavaScript `%` coerces strings and booleans to numbers; no
+                // target preserves that (Python `%` on a string is formatting).
+                if matches!(operator, BinaryOperator::Remainder) {
+                    let non_numeric = |node| {
+                        self.expression_type(node).is_some_and(|ty| {
+                            matches!(
+                                ty.kind,
+                                TypeRefKind::Primitive(PrimitiveType::String)
+                                    | TypeRefKind::Primitive(PrimitiveType::Boolean)
+                            )
+                        })
+                    };
+                    if non_numeric(left) || non_numeric(right) {
+                        return Err(location(
+                            self.file,
+                            node,
+                            "`%` on strings or booleans has no semantics-preserving IR representation",
+                        ));
+                    }
+                }
+                // JavaScript coerces the non-string side of `+` differently
+                // from every target ("v" + 2 is "v2", but Python gives "v2.0",
+                // Rust formats numbers its own way, and booleans/null differ
+                // too). Only string+string concatenation is equivalent.
+                if matches!(operator, BinaryOperator::Add) {
+                    let is_string = |node| {
+                        self.expression_type(node).is_some_and(|ty| {
+                            matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String))
+                        })
+                    };
+                    if is_string(left) != is_string(right) {
+                        return Err(location(
+                            self.file,
+                            node,
+                            "string concatenation with a non-string operand has no target representation",
+                        ));
+                    }
+                }
+                // `===`/`!==` compare object identity in JavaScript while the
+                // targets compare values, and `==`/`!=` coerce mixed types.
+                // Only equalities whose JavaScript result is preserved convert.
+                let loose = matches!(operator_node.kind(), "==" | "!=");
+                let strict = matches!(operator_node.kind(), "===" | "!==");
+                if loose || strict {
+                    let left_ty = self.expression_type(left);
+                    let right_ty = self.expression_type(right);
+                    let is_null = |ty: &Option<TypeRef>| {
+                        ty.as_ref().is_some_and(|ty| {
+                            matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Unit))
+                        })
+                    };
+                    if is_null(&left_ty) != is_null(&right_ty) {
+                        let other = if is_null(&right_ty) {
+                            &left_ty
+                        } else {
+                            &right_ty
+                        };
+                        if !other
+                            .as_ref()
+                            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Optional(_)))
+                        {
+                            return Err(location(
+                                self.file,
+                                node,
+                                "comparing a non-optional value with null has no target representation",
+                            ));
+                        }
+                    } else if loose {
+                        let safe = matches!(
+                            (&left_ty, &right_ty),
+                            (Some(left), Some(right))
+                                if matches!(
+                                    (&left.kind, &right.kind),
+                                    (
+                                        TypeRefKind::Primitive(a),
+                                        TypeRefKind::Primitive(b)
+                                    ) if a == b
+                                )
+                        );
+                        if !safe {
+                            return Err(location(
+                                self.file,
+                                node,
+                                "loose equality `==`/`!=` is only converted when both operands have the same known primitive type; use `===`/`!==`",
+                            ));
+                        }
+                    } else if let (Some(left_ty), Some(right_ty)) = (&left_ty, &right_ty) {
+                        if self.is_identity_only(left_ty) || self.is_identity_only(right_ty) {
+                            return Err(location(
+                                self.file,
+                                node,
+                                "identity equality on objects/arrays has no target representation (the targets compare values)",
+                            ));
+                        }
+                        if let (TypeRefKind::Primitive(left), TypeRefKind::Primitive(right)) =
+                            (&left_ty.kind, &right_ty.kind)
+                        {
+                            if left != right {
+                                return Err(location(
+                                    self.file,
+                                    node,
+                                    "strict equality on different primitive types has no target representation",
+                                ));
+                            }
+                        }
+                    }
+                }
                 ExpressionKind::Binary {
                     operator,
                     left: Box::new(self.lower_expression(left)?),
@@ -671,8 +1140,42 @@ impl<'a> FunctionLowering<'a> {
                 let member = node.child_by_field_name("property").ok_or_else(|| {
                     location(self.file, node, "member expression has no property")
                 })?;
+                // `xs.length` on a value statically typed as an array.
+                if text(self.file, member).trim() == "length"
+                    && self
+                        .receiver_type(target)
+                        .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Array(_)))
+                {
+                    let value = self.lower_expression(target)?;
+                    return Ok(Expression {
+                        id: format!("{:?}::length", source_span(&self.file.path, node)),
+                        span: source_span(&self.file.path, node),
+                        kind: ExpressionKind::Length {
+                            value: Box::new(value),
+                            float: true,
+                        },
+                    });
+                }
+                // `Color.Red`: the object names an enum type, not a value.
+                let enum_type = (target.kind() == "identifier")
+                    .then(|| text(self.file, target).trim().to_string())
+                    .filter(|name| self.resolve_value(name).is_none())
+                    .and_then(|name| {
+                        resolve_type_symbol(&name, self.types, self.imports, self.global_types)
+                    })
+                    .filter(|symbol| symbol.is_enum);
+                let lowered_target = match enum_type {
+                    Some(symbol) => Expression {
+                        id: format!("{:?}::enum", source_span(&self.file.path, target)),
+                        span: source_span(&self.file.path, target),
+                        kind: ExpressionKind::Identifier {
+                            declaration_id: symbol.declaration_id,
+                        },
+                    },
+                    None => self.lower_expression(target)?,
+                };
                 ExpressionKind::Member {
-                    target: Box::new(self.lower_expression(target)?),
+                    target: Box::new(lowered_target),
                     member: text(self.file, member).trim().to_string(),
                 }
             }
@@ -699,6 +1202,9 @@ impl<'a> FunctionLowering<'a> {
                 let callee = node
                     .child_by_field_name("function")
                     .ok_or_else(|| location(self.file, node, "call expression has no callee"))?;
+                if callee.kind() == "member_expression" {
+                    return self.lower_method_call(node, callee, span);
+                }
                 if callee.kind() != "identifier" {
                     return Err(location(
                         self.file,
@@ -736,6 +1242,28 @@ impl<'a> FunctionLowering<'a> {
                 }
             }
             "array" => {
+                // A hole (`[1, , 3]`) is a real element (`undefined`) in
+                // JavaScript and changes the length; the IR has no hole node,
+                // so it must not be silently dropped.
+                let mut previous_was_element = false;
+                let mut all = node.walk();
+                for child in node.children(&mut all) {
+                    match child.kind() {
+                        "[" | "]" => previous_was_element = false,
+                        "," => {
+                            if !previous_was_element {
+                                return Err(location(
+                                    self.file,
+                                    child,
+                                    "sparse arrays (holes) are unsupported",
+                                ));
+                            }
+                            previous_was_element = false;
+                        }
+                        "comment" => {}
+                        _ => previous_was_element = true,
+                    }
+                }
                 let mut elements = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -833,6 +1361,15 @@ impl<'a> FunctionLowering<'a> {
                     ));
                 }
                 let name = text(self.file, callee).trim();
+                if matches!(name, "Map" | "Set") {
+                    return Err(location(
+                        self.file,
+                        callee,
+                        format!(
+                            "`new {name}` is not modeled: its member operations (get/set/add/has) have no IR representation"
+                        ),
+                    ));
+                }
                 let declaration_id = self
                     .resolve_value(name)
                     .map(|(id, _)| id)
@@ -847,6 +1384,20 @@ impl<'a> FunctionLowering<'a> {
                             format!("unresolved constructor `{name}`"),
                         )
                     })?;
+                // Explicit type arguments must at least resolve; the declared type of the
+                // binding carries the instantiation in the IR.
+                if let Some(type_arguments) = node.child_by_field_name("type_arguments") {
+                    let mut type_cursor = type_arguments.walk();
+                    for argument in type_arguments.named_children(&mut type_cursor) {
+                        lower_type(
+                            self.file,
+                            argument,
+                            self.types,
+                            self.imports,
+                            self.global_types,
+                        )?;
+                    }
+                }
                 let arguments_node = node
                     .child_by_field_name("arguments")
                     .ok_or_else(|| location(self.file, node, "new expression has no arguments"))?;
@@ -919,6 +1470,13 @@ impl<'a> FunctionLowering<'a> {
                                 "only simple arrow parameters are supported",
                             ));
                         }
+                        if parameter.child_by_field_name("value").is_some() {
+                            return Err(location(
+                                self.file,
+                                parameter,
+                                "default arrow parameter values are unsupported",
+                            ));
+                        }
                         let name = text(self.file, pattern).trim().to_string();
                         let ty = parameter.child_by_field_name("type").ok_or_else(|| {
                             location(
@@ -986,6 +1544,174 @@ impl<'a> FunctionLowering<'a> {
         Ok(Expression { id, span, kind })
     }
 
+    /// `x++`, `x--`, `x += e`, `x -= e`, `x *= e` as a plain assignment.
+    fn lower_update(&mut self, node: tree_sitter::Node<'_>) -> Result<StatementKind, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let (target_node, operator, value_node) = if node.kind() == "update_expression" {
+            let argument = node
+                .child_by_field_name("argument")
+                .ok_or_else(|| location(self.file, node, "update has no operand"))?;
+            let operator = node
+                .child_by_field_name("operator")
+                .map(|operator| text(self.file, operator).trim().to_string())
+                .unwrap_or_default();
+            (argument, operator, None)
+        } else {
+            let left = node
+                .child_by_field_name("left")
+                .ok_or_else(|| location(self.file, node, "assignment has no target"))?;
+            let operator = node
+                .child_by_field_name("operator")
+                .map(|operator| text(self.file, operator).trim().to_string())
+                .unwrap_or_default();
+            (left, operator, node.child_by_field_name("right"))
+        };
+        let operator = match operator.as_str() {
+            "++" | "+=" => BinaryOperator::Add,
+            "--" | "-=" => BinaryOperator::Subtract,
+            "*=" => BinaryOperator::Multiply,
+            "%=" => BinaryOperator::Remainder,
+            other => {
+                return Err(location(
+                    self.file,
+                    node,
+                    format!("unsupported update operator `{other}`"),
+                ))
+            }
+        };
+        let target = self.lower_expression(target_node)?;
+        let current = reid(self.lower_expression(target_node)?, "::read")
+            .ok_or_else(|| location(self.file, target_node, "unsupported assignment target"))?;
+        let operand = match value_node {
+            Some(value) => self.lower_expression(value)?,
+            None => Expression {
+                id: format!("{span:?}::one"),
+                span: span.clone(),
+                kind: ExpressionKind::Literal {
+                    value: LiteralValue::Float("1".to_string()),
+                },
+            },
+        };
+        Ok(StatementKind::Assignment {
+            target,
+            value: Expression {
+                id: format!("{span:?}::update"),
+                span,
+                kind: ExpressionKind::Binary {
+                    operator,
+                    left: Box::new(current),
+                    right: Box::new(operand),
+                },
+            },
+        })
+    }
+
+    fn lower_for_statement(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        id: &str,
+    ) -> Result<StatementKind, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let mut statements = Vec::new();
+        if let Some(initializer) = node.child_by_field_name("initializer") {
+            if initializer.kind() != "empty_statement" {
+                statements.push(self.lower_statement(initializer)?);
+            }
+        }
+        let condition = match node.child_by_field_name("condition") {
+            Some(condition) if condition.kind() != "empty_statement" => {
+                let expression = if condition.kind() == "expression_statement" {
+                    condition.named_child(0)
+                } else {
+                    Some(condition)
+                };
+                let expression = expression
+                    .ok_or_else(|| location(self.file, condition, "empty for condition"))?;
+                self.lower_expression(expression)?
+            }
+            _ => Expression {
+                id: format!("{span:?}::true"),
+                span: span.clone(),
+                kind: ExpressionKind::Literal {
+                    value: LiteralValue::Boolean(true),
+                },
+            },
+        };
+        let body_node = node
+            .child_by_field_name("body")
+            .ok_or_else(|| location(self.file, node, "for has no body"))?;
+        let mut body = self.lower_statement(body_node)?;
+        if let Some(increment) = node.child_by_field_name("increment") {
+            if universal_core::statement_contains_loop_continue(&body) {
+                return Err(location(
+                    self.file,
+                    node,
+                    "`continue` in a three-clause `for` would skip the update clause in the targets",
+                ));
+            }
+            let update = self.lower_update_or_assignment(increment, id)?;
+            let mut inner = match body.kind {
+                StatementKind::Block { statements } => statements,
+                other => vec![Statement {
+                    id: format!("{id}::body"),
+                    span: body.span.clone(),
+                    kind: other,
+                }],
+            };
+            inner.push(update);
+            body = Statement {
+                id: format!("{id}::body-with-update"),
+                span: body.span.clone(),
+                kind: StatementKind::Block { statements: inner },
+            };
+        }
+        statements.push(Statement {
+            id: format!("{id}::while"),
+            span: span.clone(),
+            kind: StatementKind::While {
+                condition,
+                body: Box::new(body),
+            },
+        });
+        Ok(StatementKind::Block { statements })
+    }
+
+    fn lower_update_or_assignment(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        id: &str,
+    ) -> Result<Statement, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let kind = if node.kind() == "assignment_expression" {
+            let target = node
+                .child_by_field_name("left")
+                .ok_or_else(|| location(self.file, node, "assignment has no target"))?;
+            let value = node
+                .child_by_field_name("right")
+                .ok_or_else(|| location(self.file, node, "assignment has no value"))?;
+            StatementKind::Assignment {
+                target: self.lower_expression(target)?,
+                value: self.lower_expression(value)?,
+            }
+        } else if matches!(
+            node.kind(),
+            "update_expression" | "augmented_assignment_expression"
+        ) {
+            self.lower_update(node)?
+        } else {
+            return Err(location(
+                self.file,
+                node,
+                "the `for` update clause must be `i++`, `i--`, `i += n` or an assignment",
+            ));
+        };
+        Ok(Statement {
+            id: format!("{id}::update"),
+            span,
+            kind,
+        })
+    }
+
     fn lower_statement(&mut self, node: tree_sitter::Node<'_>) -> Result<Statement, ProjectError> {
         let span = source_span(&self.file.path, node);
         let id = format!("{span:?}::stmt");
@@ -994,6 +1720,9 @@ impl<'a> FunctionLowering<'a> {
                 let mut statements = Vec::new();
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
+                    if child.kind() == "comment" {
+                        continue;
+                    }
                     statements.push(self.lower_statement(child)?);
                 }
                 StatementKind::Block { statements }
@@ -1007,6 +1736,11 @@ impl<'a> FunctionLowering<'a> {
             }
             "lexical_declaration" | "variable_declaration" => {
                 let mut statements = Vec::new();
+                // `const` bindings cannot be reassigned; `let`/`var` can.
+                let mutable = node
+                    .child(0)
+                    .map(|token| token.kind() != "const")
+                    .unwrap_or(true);
                 let mut cursor = node.walk();
                 for declarator in node.named_children(&mut cursor) {
                     if declarator.kind() != "variable_declarator" {
@@ -1032,8 +1766,20 @@ impl<'a> FunctionLowering<'a> {
                     })?;
                     let ty =
                         lower_type(self.file, ty, self.types, self.imports, self.global_types)?;
-                    let initializer = declarator
-                        .child_by_field_name("value")
+                    let value = declarator.child_by_field_name("value");
+                    // A structural object literal is a Python dict in the target;
+                    // it is only meaningful for map-typed bindings. A class type
+                    // must be constructed with `new`.
+                    if let Some(value) = value {
+                        if value.kind() == "object" && !matches!(ty.kind, TypeRefKind::Map { .. }) {
+                            return Err(location(
+                                self.file,
+                                value,
+                                "object literals are only supported for map-typed bindings; construct a class with `new`",
+                            ));
+                        }
+                    }
+                    let initializer = value
                         .map(|value| self.lower_expression(value))
                         .transpose()?;
                     let binding_id = format!(
@@ -1050,6 +1796,7 @@ impl<'a> FunctionLowering<'a> {
                         name: name_text,
                         span: source_span(&self.file.path, name),
                         ty: Some(ty),
+                        mutable,
                     };
                     statements.push(Statement {
                         id: format!("{binding_id}::stmt"),
@@ -1158,6 +1905,13 @@ impl<'a> FunctionLowering<'a> {
                     ));
                 }
                 let name = text(self.file, name_node).trim().to_string();
+                let mutable = match left.kind() {
+                    "lexical_declaration" => left
+                        .child(0)
+                        .map(|token| token.kind() != "const")
+                        .unwrap_or(true),
+                    _ => true,
+                };
                 let iterable = self.lower_expression(right)?;
                 let element_type = match &iterable.kind {
                     ExpressionKind::Identifier { declaration_id } => self
@@ -1199,6 +1953,7 @@ impl<'a> FunctionLowering<'a> {
                         name,
                         span: source_span(&self.file.path, name_node),
                         ty: element_type,
+                        mutable,
                     },
                     iterable,
                     body: Box::new(body),
@@ -1223,6 +1978,11 @@ impl<'a> FunctionLowering<'a> {
                     StatementKind::Expression {
                         expression: self.lower_expression(child)?,
                     }
+                } else if matches!(
+                    child.kind(),
+                    "update_expression" | "augmented_assignment_expression"
+                ) {
+                    self.lower_update(child)?
                 } else {
                     return Err(location(
                         self.file,
@@ -1230,6 +1990,14 @@ impl<'a> FunctionLowering<'a> {
                         "only call or assignment expression statements are supported",
                     ));
                 }
+            }
+            "for_statement" => {
+                // `for (init; cond; update) body` becomes `{ init; while (cond) { body; update } }`.
+                // A `continue` in the body would skip the update in the targets, so it is refused.
+                self.scopes.push(BTreeMap::new());
+                let result = self.lower_for_statement(node, &id);
+                self.scopes.pop();
+                result?
             }
             "throw_statement" => {
                 let value = node
@@ -1273,6 +2041,7 @@ impl<'a> FunctionLowering<'a> {
                                     name,
                                     span: source_span(&self.file.path, parameter),
                                     ty: None,
+                                    mutable: true,
                                 })
                             }
                             None => None,
@@ -1367,31 +2136,129 @@ impl<'a> FunctionLowering<'a> {
         &mut self,
         case: tree_sitter::Node<'_>,
     ) -> Result<Vec<Statement>, ProjectError> {
+        // `child_by_field_name("body")` yields only the FIRST statement of a case; take
+        // every named child except the case value (and comments), flattening a lone block.
         let mut statements = Vec::new();
-        match case.child_by_field_name("body") {
-            Some(body) if body.kind() == "statement_block" => {
-                let mut cursor = body.walk();
-                for child in body.named_children(&mut cursor) {
-                    statements.push(self.lower_statement(child)?);
-                }
+        let value_id = case
+            .child_by_field_name("value")
+            .map(|value| value.id())
+            .unwrap_or(usize::MAX);
+        let mut cursor = case.walk();
+        for child in case.named_children(&mut cursor) {
+            if child.id() == value_id || child.kind() == "comment" {
+                continue;
             }
-            Some(body) => statements.push(self.lower_statement(body)?),
-            None => {
-                let value_id = case
-                    .child_by_field_name("value")
-                    .map(|value| value.id())
-                    .unwrap_or(usize::MAX);
-                let mut cursor = case.walk();
-                for child in case.named_children(&mut cursor) {
-                    if child.id() == value_id {
-                        continue;
-                    }
-                    statements.push(self.lower_statement(child)?);
+            if child.kind() == "statement_block" {
+                let mut block_cursor = child.walk();
+                for inner in child.named_children(&mut block_cursor) {
+                    statements.push(self.lower_statement(inner)?);
                 }
+            } else {
+                statements.push(self.lower_statement(child)?);
             }
         }
         Ok(statements)
     }
+}
+
+/// For a return annotation `Promise<T>` (optionally wrapped in a `type_annotation`),
+/// returns the node of `T`.
+fn promise_argument<'tree>(
+    file: &ParsedFile,
+    annotation: tree_sitter::Node<'tree>,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut node = annotation;
+    if node.kind() == "type_annotation" {
+        node = node.named_child(0)?;
+    }
+    if node.kind() != "generic_type" {
+        return None;
+    }
+    let name = node.child_by_field_name("name")?;
+    if text(file, name).trim() != "Promise" {
+        return None;
+    }
+    let arguments = node.child_by_field_name("type_arguments")?;
+    if arguments.named_child_count() != 1 {
+        return None;
+    }
+    arguments.named_child(0)
+}
+
+/// Lowers `<T, U>` on a function or class into type parameters plus a type map in which
+/// they resolve. Constraints and defaults are refused.
+fn lower_type_parameters(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+) -> Result<(Vec<TypeParameter>, BTreeMap<String, TypeSymbol>), ProjectError> {
+    let mut local_types = context.types.clone();
+    let mut type_parameters = Vec::new();
+    if let Some(list) = node.child_by_field_name("type_parameters") {
+        let mut cursor = list.walk();
+        for parameter in list.named_children(&mut cursor) {
+            let name_node = parameter
+                .child_by_field_name("name")
+                .ok_or_else(|| location(file, parameter, "type parameter has no name"))?;
+            let mut bounds = Vec::new();
+            let mut parameter_cursor = parameter.walk();
+            for part in parameter.named_children(&mut parameter_cursor) {
+                if part.id() == name_node.id() {
+                    continue;
+                }
+                if part.kind() != "constraint" {
+                    return Err(location(
+                        file,
+                        part,
+                        "type parameter defaults are unsupported",
+                    ));
+                }
+                // `T extends Shape`: the bound must name a user interface.
+                let bound = part
+                    .named_child(0)
+                    .ok_or_else(|| location(file, part, "type parameter constraint has no type"))?;
+                if !matches!(bound.kind(), "type_identifier" | "identifier") {
+                    return Err(location(
+                        file,
+                        bound,
+                        "only an interface name is supported as a type parameter constraint",
+                    ));
+                }
+                let bound_name = text(file, bound).trim();
+                let symbol = resolve_type_symbol(
+                    bound_name,
+                    context.types,
+                    context.imports,
+                    context.global_types,
+                )
+                .ok_or_else(|| {
+                    location(
+                        file,
+                        bound,
+                        format!("unresolved type parameter constraint `{bound_name}`"),
+                    )
+                })?;
+                bounds.push(symbol.declaration_id);
+            }
+            let name = text(file, name_node).trim().to_string();
+            let id = format!("{declaration_id}::type_param::{name}");
+            local_types.insert(
+                name.clone(),
+                TypeSymbol {
+                    declaration_id: id.clone(),
+                    is_enum: false,
+                },
+            );
+            type_parameters.push(TypeParameter {
+                id,
+                name,
+                bounds,
+                span: source_span(&file.path, parameter),
+            });
+        }
+    }
+    Ok((type_parameters, local_types))
 }
 
 fn lower_function(
@@ -1404,11 +2271,25 @@ fn lower_function(
     let parameters_node = node
         .child_by_field_name("parameters")
         .ok_or_else(|| location(file, node, "function has no parameters"))?;
+    // Unconstrained generic parameters become type symbols visible to this function only.
+    let (type_parameters, local_types) =
+        lower_type_parameters(file, node, declaration_id, context)?;
+    let is_async = node
+        .children(&mut node.walk())
+        .any(|child| child.kind() == "async");
     let return_type = match node.child_by_field_name("return_type") {
+        // `async f(): Promise<T>` is modeled as an async function returning `T`.
+        Some(annotation) if is_async && promise_argument(file, annotation).is_some() => lower_type(
+            file,
+            promise_argument(file, annotation).expect("checked above"),
+            &local_types,
+            context.imports,
+            context.global_types,
+        )?,
         Some(node) => lower_type(
             file,
             node,
-            context.types,
+            &local_types,
             context.imports,
             context.global_types,
         )?,
@@ -1420,9 +2301,10 @@ fn lower_function(
     let body = node.child_by_field_name("body");
 
     let mut lowering = FunctionLowering {
+        classes: context.classes,
         file,
         function_id: declaration_id,
-        types: context.types,
+        types: &local_types,
         imports: context.imports,
         global_types: context.global_types,
         functions: context.functions,
@@ -1459,6 +2341,16 @@ fn lower_function(
                 "only simple identifier parameters are supported",
             ));
         }
+        // A default value is evaluated by the callee when the argument is
+        // omitted/undefined; the IR has no default and dropping it changes the
+        // function's contract, so it is refused like the Python frontend does.
+        if parameter.child_by_field_name("value").is_some() {
+            return Err(location(
+                file,
+                parameter,
+                "default parameter values are unsupported",
+            ));
+        }
         let name = text(file, pattern).trim().to_string();
         let ty = parameter.child_by_field_name("type").ok_or_else(|| {
             location(
@@ -1470,7 +2362,7 @@ fn lower_function(
         let ty = lower_type(
             file,
             ty,
-            context.types,
+            &local_types,
             context.imports,
             context.global_types,
         )?;
@@ -1503,15 +2395,28 @@ fn lower_function(
     }
     let body = match body {
         Some(body) => Some(lowering.lower_statement(body)?),
-        None if node
-            .children(&mut node.walk())
-            .any(|child| child.kind() == "abstract") =>
+        None if node.kind() == "method_signature"
+            || node
+                .children(&mut node.walk())
+                .any(|child| child.kind() == "abstract") =>
         {
             None
         }
         None => return Err(location(file, node, "function has no body")),
     };
+    if node.child_by_field_name("return_type").is_none()
+        && body
+            .as_ref()
+            .is_some_and(universal_core::statement_returns_value)
+    {
+        return Err(location(
+            file,
+            node,
+            "function returns a value but has no return type annotation",
+        ));
+    }
     Ok(FunctionDeclaration {
+        type_parameters,
         async_: node
             .children(&mut node.walk())
             .any(|child| child.kind() == "async"),
@@ -1541,6 +2446,12 @@ fn lower_class(
     declaration_id: &str,
     context: LoweringContext<'_>,
 ) -> Result<ClassDeclaration, ProjectError> {
+    let (type_parameters, class_types) =
+        lower_type_parameters(file, node, declaration_id, context)?;
+    let context = LoweringContext {
+        types: &class_types,
+        ..context
+    };
     let mut extends = Vec::new();
     let mut implements = Vec::new();
     let mut heritage_cursor = node.walk();
@@ -1619,6 +2530,13 @@ fn lower_class(
                     kind: TypeRefKind::Named(declaration_id.to_string()),
                 };
                 let function = lower_function(file, member, &member_id, context, Some(&this_type))?;
+                if !function.type_parameters.is_empty() {
+                    return Err(location(
+                        file,
+                        member,
+                        "generic methods are unsupported; only the class itself may be generic",
+                    ));
+                }
                 if name == "constructor" {
                     let parameters = member
                         .child_by_field_name("parameters")
@@ -1705,6 +2623,17 @@ fn lower_class(
                     .child_by_field_name("name")
                     .ok_or_else(|| location(file, member, "field has no name"))?;
                 let name = text(file, name_node).trim().to_string();
+                // The IR field carries a type but no initializer; dropping one
+                // would silently change the constructed value.
+                if member.child_by_field_name("value").is_some() {
+                    return Err(location(
+                        file,
+                        member,
+                        format!(
+                            "field `{name}` has an initializer; assign it in the constructor instead"
+                        ),
+                    ));
+                }
                 let ty = member.child_by_field_name("type").ok_or_else(|| {
                     location(
                         file,
@@ -1730,6 +2659,7 @@ fn lower_class(
                     kind: ClassMemberKind::Field { ty, optional },
                 });
             }
+            "comment" => {}
             other if member.is_named() => {
                 return Err(location(
                     file,
@@ -1741,6 +2671,7 @@ fn lower_class(
         }
     }
     Ok(ClassDeclaration {
+        type_parameters,
         abstract_,
         extends,
         implements,
@@ -1748,11 +2679,242 @@ fn lower_class(
     })
 }
 
+/// Field types of a class without lowering method bodies (for member-chain typing).
+fn scan_class_fields(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+) -> Result<BTreeMap<String, TypeRef>, ProjectError> {
+    let (_, class_types) = lower_type_parameters(file, node, declaration_id, context)?;
+    let mut fields = BTreeMap::new();
+    let Some(body) = node.child_by_field_name("body") else {
+        return Ok(fields);
+    };
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "public_field_definition" => {
+                let (Some(name), Some(ty)) = (
+                    member.child_by_field_name("name"),
+                    member.child_by_field_name("type"),
+                ) else {
+                    continue;
+                };
+                let ty = lower_type(
+                    file,
+                    ty,
+                    &class_types,
+                    context.imports,
+                    context.global_types,
+                )?;
+                fields.insert(text(file, name).trim().to_string(), ty);
+            }
+            "method_definition" => {
+                let is_constructor = member
+                    .child_by_field_name("name")
+                    .is_some_and(|name| text(file, name).trim() == "constructor");
+                let Some(parameters) = member.child_by_field_name("parameters") else {
+                    continue;
+                };
+                if !is_constructor {
+                    continue;
+                }
+                let mut parameter_cursor = parameters.walk();
+                for parameter in parameters.named_children(&mut parameter_cursor) {
+                    let (Some(pattern), Some(ty)) = (
+                        parameter.child_by_field_name("pattern"),
+                        parameter.child_by_field_name("type"),
+                    ) else {
+                        continue;
+                    };
+                    let ty = lower_type(
+                        file,
+                        ty,
+                        &class_types,
+                        context.imports,
+                        context.global_types,
+                    )?;
+                    fields.insert(text(file, pattern).trim().to_string(), ty);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(fields)
+}
+
 /// Read TypeScript/TSX sources under `path` for the semantic frontend.
+/// Bounded project configuration read from a `tsconfig.json` next to the sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TypeScriptProjectConfig {
+    /// `compilerOptions.allowJs`; TypeScript's default is `false`, so plain
+    /// JavaScript is only part of the project when the config opts in.
+    allow_javascript: bool,
+}
+
+impl Default for TypeScriptProjectConfig {
+    fn default() -> Self {
+        Self {
+            allow_javascript: true,
+        }
+    }
+}
+
+const MAX_TSCONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads `tsconfig.json` (JSON with comments, as TypeScript allows) and models
+/// the options that change what this converter reads.
+///
+/// Options that only affect type checking or emit (`strict`, `target`,
+/// `module`, `lib`, `types`, `declaration`, ...) are deliberately ignored: the
+/// frontend neither type-checks nor emits, and relative module specifiers are
+/// resolved by the same file-name probing either way. Options that *would*
+/// change which file an import means, or which files are part of the project,
+/// are refused explicitly instead of being silently ignored.
+fn read_typescript_project_config(
+    root: &std::path::Path,
+) -> Result<TypeScriptProjectConfig, ProjectError> {
+    let path = root.join("tsconfig.json");
+    if !path.is_file() {
+        return Ok(TypeScriptProjectConfig::default());
+    }
+    let metadata = std::fs::metadata(&path)?;
+    if metadata.len() > MAX_TSCONFIG_BYTES {
+        return Err(ProjectError::Scan(format!(
+            "tsconfig.json exceeds the {MAX_TSCONFIG_BYTES}-byte limit"
+        )));
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&strip_json_comments_and_trailing_commas(&text)).map_err(|error| {
+            ProjectError::Unsupported(format!("tsconfig.json is not readable JSON: {error}"))
+        })?;
+    let object = value.as_object().ok_or_else(|| {
+        ProjectError::Unsupported("tsconfig.json must contain a JSON object".to_string())
+    })?;
+    for key in ["extends", "files"] {
+        if object.contains_key(key) {
+            return Err(ProjectError::Unsupported(format!(
+                "tsconfig.json `{key}` is not modeled; the converter reads this project's own configuration and every TypeScript file under the root"
+            )));
+        }
+    }
+    let allow_javascript = match object.get("compilerOptions") {
+        None => false,
+        Some(options) => {
+            let options = options.as_object().ok_or_else(|| {
+                ProjectError::Unsupported(
+                    "tsconfig.json `compilerOptions` must be an object".to_string(),
+                )
+            })?;
+            for (option, effect) in [
+                ("baseUrl", "non-relative module resolution"),
+                ("paths", "path-alias module resolution"),
+                ("rootDirs", "merged virtual directories"),
+                ("moduleSuffixes", "custom module suffix resolution"),
+                ("noResolve", "imports are always resolved"),
+            ] {
+                if options.contains_key(option) {
+                    return Err(ProjectError::Unsupported(format!(
+                        "tsconfig.json compiler option `{option}` is not honored ({effect}); remove it or convert a project that does not rely on it"
+                    )));
+                }
+            }
+            options
+                .get("allowJs")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        }
+    };
+    Ok(TypeScriptProjectConfig { allow_javascript })
+}
+
+/// Strips `//` and `/* */` comments and trailing commas outside of strings, so
+/// a JSONC `tsconfig.json` can be read by the strict JSON parser.
+fn strip_json_comments_and_trailing_commas(text: &str) -> String {
+    let mut without_comments = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(character) = characters.next() {
+        if in_string {
+            without_comments.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => {
+                in_string = true;
+                without_comments.push(character);
+            }
+            '/' if characters.peek() == Some(&'/') => {
+                for next in characters.by_ref() {
+                    if next == '\n' {
+                        without_comments.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if characters.peek() == Some(&'*') => {
+                characters.next();
+                let mut previous = '\0';
+                for next in characters.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            _ => without_comments.push(character),
+        }
+    }
+    // Remove trailing commas: `,` followed only by whitespace and `}`/`]`.
+    let mut result = String::with_capacity(without_comments.len());
+    let mut characters = without_comments.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(character) = characters.next() {
+        if in_string {
+            result.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if character == '"' {
+            in_string = true;
+            result.push(character);
+            continue;
+        }
+        if character == ',' {
+            let mut lookahead = characters.clone();
+            if let Some(next) = lookahead.by_ref().find(|next| !next.is_whitespace()) {
+                if matches!(next, '}' | ']') {
+                    continue;
+                }
+            }
+        }
+        result.push(character);
+    }
+    result
+}
+
 pub fn read_typescript_sources(
     path: &std::path::Path,
 ) -> Result<Vec<(String, Vec<u8>)>, ProjectError> {
     let root = crate::canonicalize_root(path)?;
+    let config = read_typescript_project_config(&root)?;
     let walker = walkdir::WalkDir::new(&root)
         .follow_links(false)
         .into_iter()
@@ -1776,7 +2938,11 @@ pub fn read_typescript_sources(
             continue;
         }
         let extension = entry.path().extension().and_then(|value| value.to_str());
-        if !matches!(extension, Some("ts" | "tsx")) {
+        if !matches!(extension, Some("ts" | "tsx" | "js" | "mjs")) {
+            continue;
+        }
+        if matches!(extension, Some("js" | "mjs")) && !config.allow_javascript {
+            // tsc does not include JavaScript unless `allowJs` is enabled.
             continue;
         }
         let relative = entry
@@ -1801,6 +2967,7 @@ pub fn extract_typescript_semantic_ir(
             "no TypeScript or TSX source files were provided".to_string(),
         ));
     }
+    check_module_forms(&files)?;
     let source_paths = files
         .iter()
         .map(|file| file.path.clone())
@@ -1826,6 +2993,7 @@ pub fn extract_typescript_semantic_ir(
                             name.clone(),
                             TypeSymbol {
                                 declaration_id: declaration_id(&module, "type", name),
+                                is_enum: matches!(plan, DeclarationPlan::Enum(_)),
                             },
                         );
                     }
@@ -1842,6 +3010,7 @@ pub fn extract_typescript_semantic_ir(
                             name.clone(),
                             TypeSymbol {
                                 declaration_id: declaration_id(&module, "class", name),
+                                is_enum: false,
                             },
                         );
                     }
@@ -1869,6 +3038,65 @@ pub fn extract_typescript_semantic_ir(
         })
         .collect::<BTreeMap<_, _>>();
 
+    // Pre-pass: field types of every class, so member chains can be typed.
+    let mut class_table = ClassTable::default();
+    for file in &files {
+        let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
+        let imports = file_symbols
+            .get(&file.path)
+            .map(|symbols| &symbols.imports)
+            .cloned()
+            .unwrap_or_default();
+        let empty_functions = BTreeMap::new();
+        let empty_table = ClassTable::default();
+        if let Some(entries) = planned.get(&file.path) {
+            for (name, plan) in entries {
+                if let DeclarationPlan::Function(node) = plan {
+                    let is_async = node
+                        .children(&mut node.walk())
+                        .any(|child| child.kind() == "async");
+                    if is_async || node.child_by_field_name("type_parameters").is_some() {
+                        continue;
+                    }
+                    if let Some(annotation) = node.child_by_field_name("return_type") {
+                        // Annotation nodes wrap the type; unwrap `: T`.
+                        let inner = if annotation.kind() == "type_annotation" {
+                            annotation.named_child(0)
+                        } else {
+                            Some(annotation)
+                        };
+                        if let Some(inner) = inner {
+                            if let Ok(ty) =
+                                lower_type(file, inner, &file_types, &imports, &global_types)
+                            {
+                                class_table.returns.insert(
+                                    declaration_id(&module_id(&file.path), "function", name),
+                                    ty,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let DeclarationPlan::Class(node) = plan {
+                    let id = declaration_id(&module_id(&file.path), "class", name);
+                    let fields = scan_class_fields(
+                        file,
+                        *node,
+                        &id,
+                        LoweringContext {
+                            classes: &empty_table,
+                            types: &file_types,
+                            imports: &imports,
+                            global_types: &global_types,
+                            functions: &empty_functions,
+                        },
+                    )?;
+                    class_table.fields.insert(id, fields);
+                }
+            }
+        }
+    }
+
     let mut modules = Vec::new();
     for file in &files {
         let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
@@ -1894,6 +3122,27 @@ pub fn extract_typescript_semantic_ir(
         if let Some(entries) = planned.get(&file.path) {
             for (name, plan) in entries {
                 match plan {
+                    DeclarationPlan::Interface(node) if interface_has_methods(*node) => {
+                        let id = declaration_id(&module_id(&file.path), "type", name);
+                        let interface = lower_interface_methods(
+                            file,
+                            *node,
+                            &id,
+                            LoweringContext {
+                                classes: &class_table,
+                                types: &file_types,
+                                imports: &imports,
+                                global_types: &global_types,
+                                functions: &file_functions,
+                            },
+                        )?;
+                        declarations.push(Declaration {
+                            id,
+                            name: name.clone(),
+                            span: source_span(&file.path, *node),
+                            kind: DeclarationKind::Interface(Box::new(interface)),
+                        });
+                    }
                     DeclarationPlan::Interface(node) => {
                         let id = declaration_id(&module_id(&file.path), "type", name);
                         let fields = lower_interface_fields(
@@ -1947,6 +3196,7 @@ pub fn extract_typescript_semantic_ir(
                             *node,
                             &id,
                             LoweringContext {
+                                classes: &class_table,
                                 types: &file_types,
                                 imports: &imports,
                                 global_types: &global_types,
@@ -1968,6 +3218,7 @@ pub fn extract_typescript_semantic_ir(
                             *node,
                             &id,
                             LoweringContext {
+                                classes: &class_table,
                                 types: &file_types,
                                 imports: &imports,
                                 global_types: &global_types,
@@ -2038,6 +3289,114 @@ pub fn extract_typescript_semantic_ir(
         )));
     }
     Ok(ir)
+}
+
+fn interface_has_methods(node: tree_sitter::Node<'_>) -> bool {
+    node.children(&mut node.walk())
+        .any(|child| child.kind() == "extends_type_clause")
+        || node.child_by_field_name("body").is_some_and(|body| {
+            let mut cursor = body.walk();
+            let found = body
+                .children(&mut cursor)
+                .any(|member| member.kind() == "method_signature");
+            found
+        })
+}
+
+fn lower_interface_methods(
+    file: &ParsedFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: LoweringContext<'_>,
+) -> Result<InterfaceDeclaration, ProjectError> {
+    let (type_parameters, local_types) =
+        lower_type_parameters(file, node, declaration_id, context)?;
+    let context = LoweringContext {
+        classes: context.classes,
+        types: &local_types,
+        imports: context.imports,
+        global_types: context.global_types,
+        functions: context.functions,
+    };
+    let mut extends = Vec::new();
+    for child in node.children(&mut node.walk()) {
+        match child.kind() {
+            "type_parameters" => {}
+            "extends_type_clause" => {
+                for base in child.named_children(&mut child.walk()) {
+                    let name = text(file, base).trim();
+                    let symbol = resolve_type_symbol(
+                        name,
+                        context.types,
+                        context.imports,
+                        context.global_types,
+                    )
+                    .ok_or_else(|| {
+                        location(
+                            file,
+                            base,
+                            format!("unresolved extended interface `{name}`"),
+                        )
+                    })?;
+                    extends.push(symbol.declaration_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| location(file, node, "interface has no body"))?;
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for member in body.children(&mut cursor) {
+        match member.kind() {
+            "comment" | "{" | "}" | ";" | "," => {}
+            "method_signature" => {
+                let name_node = member
+                    .child_by_field_name("name")
+                    .ok_or_else(|| location(file, member, "method has no name"))?;
+                if name_node.kind() != "property_identifier" {
+                    return Err(location(
+                        file,
+                        name_node,
+                        "only plain method names are supported",
+                    ));
+                }
+                let name = text(file, name_node).trim().to_string();
+                if member
+                    .children(&mut member.walk())
+                    .any(|child| child.kind() == "?")
+                {
+                    return Err(location(file, member, "optional methods are unsupported"));
+                }
+                let member_id = format!("{declaration_id}::member::{name}");
+                let function = lower_function(file, member, &member_id, context, None)?;
+                members.push(ClassMember {
+                    id: member_id,
+                    name,
+                    span: source_span(&file.path, member),
+                    visibility: Visibility::Public,
+                    kind: ClassMemberKind::Method(function),
+                });
+            }
+            other => {
+                return Err(location(
+                    file,
+                    member,
+                    format!(
+                        "interface member `{other}` cannot be mixed with method signatures; \
+                         split data and behavior into separate interfaces"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(InterfaceDeclaration {
+        type_parameters,
+        extends,
+        members,
+    })
 }
 
 fn lower_interface_fields(
@@ -2151,6 +3510,48 @@ fn lower_enum_variants(
         });
     }
     Ok(variants)
+}
+
+/// Re-labels every node id with `suffix` so a second lowering of the same source node
+/// (a compound assignment reads its target) keeps IR ids unique. Only the plain
+/// place/value shapes a target can take are supported.
+fn reid(mut expression: Expression, suffix: &str) -> Option<Expression> {
+    expression.id.push_str(suffix);
+    match &mut expression.kind {
+        ExpressionKind::Identifier { .. } | ExpressionKind::Literal { .. } => {}
+        ExpressionKind::Member { target, .. } => {
+            let inner = std::mem::replace(&mut **target, placeholder());
+            **target = reid(inner, suffix)?;
+        }
+        ExpressionKind::Index { target, index } => {
+            let inner = std::mem::replace(&mut **target, placeholder());
+            **target = reid(inner, suffix)?;
+            let inner = std::mem::replace(&mut **index, placeholder());
+            **index = reid(inner, suffix)?;
+        }
+        ExpressionKind::Binary { left, right, .. } => {
+            let inner = std::mem::replace(&mut **left, placeholder());
+            **left = reid(inner, suffix)?;
+            let inner = std::mem::replace(&mut **right, placeholder());
+            **right = reid(inner, suffix)?;
+        }
+        _ => return None,
+    }
+    Some(expression)
+}
+
+fn placeholder() -> Expression {
+    Expression {
+        id: String::new(),
+        span: SourceSpan {
+            source_id: String::new(),
+            start_byte: 0,
+            end_byte: 0,
+        },
+        kind: ExpressionKind::Literal {
+            value: LiteralValue::Unit,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -2287,7 +3688,7 @@ export function greet(user: User, times: number): string {
 
         let error = extract_typescript_semantic_ir(&sources(&[(
             "loop.ts",
-            "export function f(value: string): string {\n  for (;;) {}\n  return value;\n}\n",
+            "export function f(value: string): string {\n  do {} while (false);\n  return value;\n}\n",
         )]))
         .unwrap_err()
         .to_string();
@@ -2349,6 +3750,123 @@ export function total(values: number[]): number {
 
         let json = serde_json::to_value(&ir).unwrap();
         assert_eq!(SemanticIr::from_json_value(&json).unwrap(), ir);
+    }
+
+    #[test]
+    fn reads_tsconfig_allow_js_and_refuses_unhonored_options() {
+        let root = std::env::temp_dir().join(format!(
+            "universal-tsconfig-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("main.ts"),
+            "export function f(n: number): number { return n; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("helper.js"),
+            "/** @param {number} n */\nexport function g(n) { return n; }\n",
+        )
+        .unwrap();
+
+        // No tsconfig: JavaScript is read as before.
+        assert_eq!(read_typescript_sources(&root).unwrap().len(), 2);
+
+        // A tsconfig is JSONC (comments, trailing commas); without `allowJs`
+        // the .js file is not part of the project, matching tsc's default.
+        std::fs::write(
+            root.join("tsconfig.json"),
+            "{\n  // a comment\n  \"compilerOptions\": { \"strict\": true, },\n}\n",
+        )
+        .unwrap();
+        let sources = read_typescript_sources(&root).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].0, "main.ts");
+
+        // `allowJs` opts JavaScript back in.
+        std::fs::write(
+            root.join("tsconfig.json"),
+            "{ \"compilerOptions\": { \"allowJs\": true } }\n",
+        )
+        .unwrap();
+        assert_eq!(read_typescript_sources(&root).unwrap().len(), 2);
+
+        // Path aliases would change which file an import means: refused.
+        std::fs::write(
+            root.join("tsconfig.json"),
+            "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/*\"] } } }\n",
+        )
+        .unwrap();
+        let error = read_typescript_sources(&root).unwrap_err();
+        assert!(error.to_string().contains("paths"), "{error}");
+
+        // An extended configuration is not resolved: refused, not ignored.
+        std::fs::write(
+            root.join("tsconfig.json"),
+            "{ \"extends\": \"./base.json\" }\n",
+        )
+        .unwrap();
+        let error = read_typescript_sources(&root).unwrap_err();
+        assert!(error.to_string().contains("extends"), "{error}");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_parse_reuse_never_changes_the_ir() {
+        let first = "export function f(n: number): number {\n  return n + 1;\n}\n";
+        let second = "export function f(n: number): number {\n  return n + 2;\n}\n\nexport function g(): number { return 1; }\n";
+        let parse = |source: &str| {
+            extract_typescript_semantic_ir(&sources(&[("m.ts", source)]))
+                .map(|ir| serde_json::to_string(&ir).unwrap())
+        };
+        crate::clear_cached_parse_trees();
+        parse(first).unwrap();
+        // Same path, changed text: this parse starts from the first tree.
+        let reused = parse(second).unwrap();
+        crate::clear_cached_parse_trees();
+        let cold = parse(second).unwrap();
+        assert_eq!(reused, cold, "incremental reuse changed the IR");
+        // Parsing again with the identical tree cached is also identical.
+        assert_eq!(parse(second).unwrap(), cold);
+    }
+
+    #[test]
+    fn changing_an_export_invalidates_dependent_modules() {
+        let project = |shape: &str| {
+            sources(&[
+                ("shape.ts", shape),
+                (
+                    "main.ts",
+                    "import { Shape } from \"./shape\";\nexport function f(s: Shape): number { return s.area(); }\n",
+                ),
+            ])
+        };
+        crate::clear_cached_parse_trees();
+        let ok = extract_typescript_semantic_ir(&project(
+            "export interface Shape { area(): number; }\n",
+        ))
+        .unwrap();
+        // main.ts is unchanged, but the export it imports no longer exists.
+        let error = extract_typescript_semantic_ir(&project(
+            "export interface Renamed { area(): number; }\n",
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("Shape"), "{error}");
+        // Restoring the export restores the identical IR.
+        let restored = extract_typescript_semantic_ir(&project(
+            "export interface Shape { area(): number; }\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            serde_json::to_string(&restored).unwrap()
+        );
     }
 
     #[test]

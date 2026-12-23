@@ -2,7 +2,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use universal_config::validate_and_parse;
@@ -23,10 +25,12 @@ use universal_project::{
     extract_typescript_semantic_ir, file_fingerprint, parse_typescript_syntax,
 };
 
+mod go_backend;
 mod module_conversion;
+mod move_check;
 pub use module_conversion::{
     is_module_spec, module_targets, ExternalBackend, ExternalFrontend, ModuleConversionResult,
-    ModulePluginSet, ModuleTarget,
+    ModulePluginSet, ModuleTarget, PluginBundleIdentity,
 };
 
 mod dependency_mapping;
@@ -62,10 +66,433 @@ const MAX_DTO_CACHE_ENTRIES: usize = 64;
 const MAX_DTO_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GENERATED_CACHE_ENTRIES: usize = 64;
 const MAX_GENERATED_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PLAN_CACHE_ENTRIES: usize = 256;
+const MAX_PLAN_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PLAN_CACHE_SCAN_ENTRIES: usize = 10_000;
+/// In-memory cache key layout. Bump when the material mixed into a key changes.
+const CACHE_KEY_SCHEMA_VERSION: u32 = 1;
+/// Persistent plan-cache layout stored next to the entries.
+const PLAN_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Default)]
+pub(crate) struct CacheCounters {
+    pub(crate) hits: AtomicU64,
+    pub(crate) misses: AtomicU64,
+    pub(crate) bypassed: AtomicU64,
+    pub(crate) evicted: AtomicU64,
+    pub(crate) corrupted: AtomicU64,
+}
+
+impl CacheCounters {
+    pub(crate) const fn new() -> Self {
+        Self {
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            bypassed: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            corrupted: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn record(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn value(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+}
+
+static DTO_EXTRACTION_COUNTERS: CacheCounters = CacheCounters::new();
+static DTO_GENERATION_COUNTERS: CacheCounters = CacheCounters::new();
+static PLAN_CACHE_COUNTERS: CacheCounters = CacheCounters::new();
+
+/// Versions and environment identity mixed into every cache key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CacheEnvironment {
+    pub key_schema_version: u32,
+    pub compiler_version: &'static str,
+    pub ir_schema_version: u32,
+    pub ir_version: &'static str,
+    pub plugin_api_version: u32,
+    pub host_os: &'static str,
+    pub host_arch: &'static str,
+    pub plan_cache_schema_version: u32,
+}
+
+pub fn cache_environment() -> CacheEnvironment {
+    CacheEnvironment {
+        key_schema_version: CACHE_KEY_SCHEMA_VERSION,
+        compiler_version: env!("CARGO_PKG_VERSION"),
+        ir_schema_version: SEMANTIC_IR_SCHEMA_VERSION,
+        ir_version: SEMANTIC_IR_VERSION,
+        plugin_api_version: PLUGIN_API_VERSION,
+        host_os: std::env::consts::OS,
+        host_arch: std::env::consts::ARCH,
+        plan_cache_schema_version: PLAN_CACHE_SCHEMA_VERSION,
+    }
+}
+
+/// One in-memory or persistent cache, as reported to users and tests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CacheSnapshot {
+    pub name: String,
+    pub persistent: bool,
+    pub entries: usize,
+    pub bytes: usize,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub bypassed: u64,
+    pub evicted: u64,
+    pub corrupted: u64,
+    pub schema_version: u32,
+}
+
+/// One entry of the persistent plan cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanCacheEntryInfo {
+    pub plan_id: String,
+    pub bytes: u64,
+    pub modified_unix_seconds: u64,
+}
+
+/// State of the persistent plan cache on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanCacheSnapshot {
+    pub root: String,
+    pub schema_version: u32,
+    pub schema_status: String,
+    pub entries: usize,
+    pub bytes: u64,
+    pub max_entries: usize,
+    pub max_bytes: u64,
+}
+
+/// Every cache in the process plus the persistent plan cache.
+pub fn cache_snapshots() -> Vec<CacheSnapshot> {
+    let mut snapshots = Vec::new();
+    if let Some(cache) = DTO_EXTRACTION_CACHE.get() {
+        let entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshots.push(CacheSnapshot {
+            name: "typescript-dto-extraction".to_string(),
+            persistent: false,
+            entries: entries.len(),
+            bytes: entries.iter().map(|entry| entry.serialized_size).sum(),
+            max_entries: MAX_DTO_CACHE_ENTRIES,
+            max_bytes: MAX_DTO_CACHE_BYTES,
+            hits: CacheCounters::value(&DTO_EXTRACTION_COUNTERS.hits),
+            misses: CacheCounters::value(&DTO_EXTRACTION_COUNTERS.misses),
+            bypassed: CacheCounters::value(&DTO_EXTRACTION_COUNTERS.bypassed),
+            evicted: CacheCounters::value(&DTO_EXTRACTION_COUNTERS.evicted),
+            corrupted: CacheCounters::value(&DTO_EXTRACTION_COUNTERS.corrupted),
+            schema_version: CACHE_KEY_SCHEMA_VERSION,
+        });
+    }
+    if let Some(cache) = DTO_GENERATION_CACHE.get() {
+        let entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        snapshots.push(CacheSnapshot {
+            name: "typescript-dto-generation".to_string(),
+            persistent: false,
+            entries: entries.len(),
+            bytes: entries.iter().map(|entry| entry.serialized_size).sum(),
+            max_entries: MAX_GENERATED_CACHE_ENTRIES,
+            max_bytes: MAX_GENERATED_CACHE_BYTES,
+            hits: CacheCounters::value(&DTO_GENERATION_COUNTERS.hits),
+            misses: CacheCounters::value(&DTO_GENERATION_COUNTERS.misses),
+            bypassed: CacheCounters::value(&DTO_GENERATION_COUNTERS.bypassed),
+            evicted: CacheCounters::value(&DTO_GENERATION_COUNTERS.evicted),
+            corrupted: CacheCounters::value(&DTO_GENERATION_COUNTERS.corrupted),
+            schema_version: CACHE_KEY_SCHEMA_VERSION,
+        });
+    }
+    snapshots.extend(crate::module_conversion::module_cache_snapshots());
+    let plan = plan_cache_snapshot();
+    snapshots.push(CacheSnapshot {
+        name: "plan".to_string(),
+        persistent: true,
+        entries: plan.entries,
+        bytes: plan.bytes.min(usize::MAX as u64) as usize,
+        max_entries: plan.max_entries,
+        max_bytes: plan.max_bytes as usize,
+        hits: CacheCounters::value(&PLAN_CACHE_COUNTERS.hits),
+        misses: CacheCounters::value(&PLAN_CACHE_COUNTERS.misses),
+        bypassed: CacheCounters::value(&PLAN_CACHE_COUNTERS.bypassed),
+        evicted: CacheCounters::value(&PLAN_CACHE_COUNTERS.evicted),
+        corrupted: CacheCounters::value(&PLAN_CACHE_COUNTERS.corrupted),
+        schema_version: plan.schema_version,
+    });
+    snapshots
+}
+
+/// Drops every in-memory cache entry. Returns the number of entries removed.
+/// The caches are performance-only: a cleared cache must change no output.
+pub fn clear_in_memory_caches() -> usize {
+    let mut removed = 0;
+    if let Some(cache) = DTO_EXTRACTION_CACHE.get() {
+        let mut entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        removed += entries.len();
+        entries.clear();
+    }
+    if let Some(cache) = DTO_GENERATION_CACHE.get() {
+        let mut entries = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        removed += entries.len();
+        entries.clear();
+    }
+    removed += crate::module_conversion::clear_module_caches();
+    removed
+}
+
+fn cache_key(domain: &str, parts: &[(&str, &str)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"universal-cache-key");
+    hasher.update(CACHE_KEY_SCHEMA_VERSION.to_be_bytes());
+    // Compiler version.
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    // IR schema and IR version.
+    hasher.update(SEMANTIC_IR_SCHEMA_VERSION.to_be_bytes());
+    hasher.update(SEMANTIC_IR_VERSION.as_bytes());
+    // Plugin API version.
+    hasher.update(PLUGIN_API_VERSION.to_be_bytes());
+    // Environment identity. Output is expected to be host-independent, but
+    // including it means a cache is never shared across platforms by accident.
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(domain.as_bytes());
+    for (name, value) in parts {
+        hasher.update([0]);
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(value.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn generated_files_digest(files: &[GeneratedFile]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.relative_path.as_bytes());
+        hasher.update([0]);
+        hasher.update((file.contents.len() as u64).to_le_bytes());
+        hasher.update(file.contents.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn plan_cache_root() -> PathBuf {
+    std::env::temp_dir().join(".universal-cache")
+}
+
+fn plan_cache_entries_root() -> PathBuf {
+    plan_cache_root().join("v1")
+}
+
+fn plan_cache_schema_path(root: &Path) -> PathBuf {
+    root.join("schema.json")
+}
+
+fn unix_modified_seconds(metadata: &fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Bounded scan of plan-cache entries: `(plan directory, plan.json bytes, modified seconds)`.
+fn scan_plan_cache_entries(entries_root: &Path) -> Vec<(PathBuf, u64, u64)> {
+    let mut entries = Vec::new();
+    let Ok(directory) = fs::read_dir(entries_root) else {
+        return entries;
+    };
+    for entry in directory.flatten().take(MAX_PLAN_CACHE_SCAN_ENTRIES) {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let plan_file = entry.path().join("plan.json");
+        let Ok(metadata) = fs::metadata(&plan_file) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        entries.push((
+            entry.path(),
+            metadata.len(),
+            unix_modified_seconds(&metadata),
+        ));
+    }
+    entries.sort_by(|left, right| {
+        left.2
+            .cmp(&right.2)
+            .then_with(|| left.0.file_name().cmp(&right.0.file_name()))
+    });
+    entries
+}
+
+fn plan_cache_schema_status(root: &Path) -> String {
+    let path = plan_cache_schema_path(root);
+    match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => match value
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64)
+            {
+                Some(version) if version == u64::from(PLAN_CACHE_SCHEMA_VERSION) => {
+                    "current".to_string()
+                }
+                Some(version) if version < u64::from(PLAN_CACHE_SCHEMA_VERSION) => {
+                    "stale".to_string()
+                }
+                Some(_) => "future".to_string(),
+                None => "unreadable".to_string(),
+            },
+            Err(_) => "unreadable".to_string(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
+        Err(_) => "unreadable".to_string(),
+    }
+}
+
+/// Reads the plan-cache schema marker. A missing marker keeps existing entries
+/// (each entry is validated against the current plan before reuse) and writes
+/// the current version. Older markers discard the entries; newer markers make
+/// the caller bypass the cache rather than guessing.
+fn migrate_plan_cache_schema(root: &Path) -> String {
+    let status = plan_cache_schema_status(root);
+    match status.as_str() {
+        "current" | "future" | "unreadable" => status,
+        "missing" => {
+            let _ = write_plan_cache_schema(root);
+            "initialized".to_string()
+        }
+        _ => {
+            let _ = fs::remove_dir_all(root.join("v1"));
+            let _ = write_plan_cache_schema(root);
+            "migrated".to_string()
+        }
+    }
+}
+
+fn write_plan_cache_schema(root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema_version": PLAN_CACHE_SCHEMA_VERSION,
+        "description": "UNIVERSAL persistent plan cache schema"
+    }))
+    .map_err(std::io::Error::other)?;
+    fs::write(plan_cache_schema_path(root), bytes)
+}
+
+fn write_plan_cache_entry(cache_root: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    fs::create_dir_all(cache_root)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = cache_root.join(format!("plan.json.tmp-{}-{nonce}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    let destination = cache_root.join("plan.json");
+    let result = match fs::rename(&temporary, &destination) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::remove_file(&destination)?;
+            fs::rename(&temporary, &destination)
+        }
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn enforce_plan_cache_bounds(entries_root: &Path, max_entries: usize, max_bytes: u64) -> usize {
+    let mut entries = scan_plan_cache_entries(entries_root);
+    let mut total_bytes = entries.iter().map(|entry| entry.1).sum::<u64>();
+    let mut removed = 0;
+    while entries.len() > max_entries || total_bytes > max_bytes {
+        let Some((path, bytes, _)) = entries.first().cloned() else {
+            break;
+        };
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+        entries.remove(0);
+    }
+    removed
+}
+
+/// Current state of the persistent plan cache.
+pub fn plan_cache_snapshot() -> PlanCacheSnapshot {
+    plan_cache_snapshot_at(&plan_cache_root())
+}
+
+fn plan_cache_snapshot_at(root: &Path) -> PlanCacheSnapshot {
+    let entries = scan_plan_cache_entries(&root.join("v1"));
+    PlanCacheSnapshot {
+        root: root.to_string_lossy().into_owned(),
+        schema_version: PLAN_CACHE_SCHEMA_VERSION,
+        schema_status: plan_cache_schema_status(root),
+        entries: entries.len(),
+        bytes: entries.iter().map(|entry| entry.1).sum(),
+        max_entries: MAX_PLAN_CACHE_ENTRIES,
+        max_bytes: MAX_PLAN_CACHE_BYTES,
+    }
+}
+
+/// Plan-cache entries in eviction order (oldest first), bounded by the scan limit.
+pub fn plan_cache_entries() -> Vec<PlanCacheEntryInfo> {
+    scan_plan_cache_entries(&plan_cache_entries_root())
+        .into_iter()
+        .map(|(path, bytes, modified_unix_seconds)| PlanCacheEntryInfo {
+            plan_id: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            bytes,
+            modified_unix_seconds,
+        })
+        .collect()
+}
+
+/// Removes the persistent plan cache. Returns the number of entries removed.
+pub fn clear_plan_cache() -> Result<usize, ApplicationError> {
+    clear_plan_cache_at(&plan_cache_root())
+}
+
+fn clear_plan_cache_at(root: &Path) -> Result<usize, ApplicationError> {
+    let removed = scan_plan_cache_entries(&root.join("v1")).len();
+    match fs::remove_dir_all(root) {
+        Ok(()) => Ok(removed),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(ApplicationError::Io(error)),
+    }
+}
 
 struct DtoExtractionCacheEntry {
     key: String,
     dtos: Vec<TypeScriptDto>,
+    digest: String,
     serialized_size: usize,
 }
 
@@ -74,10 +501,33 @@ static DTO_EXTRACTION_CACHE: OnceLock<Mutex<VecDeque<DtoExtractionCacheEntry>>> 
 struct DtoGenerationCacheEntry {
     key: String,
     files: Vec<GeneratedFile>,
+    digest: String,
     serialized_size: usize,
 }
 
 static DTO_GENERATION_CACHE: OnceLock<Mutex<VecDeque<DtoGenerationCacheEntry>>> = OnceLock::new();
+
+fn content_digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+fn tamper_dto_extraction_entry(key: &str) -> bool {
+    let Some(cache) = DTO_EXTRACTION_CACHE.get() else {
+        return false;
+    };
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) else {
+        return false;
+    };
+    let Some(dto) = entry.dtos.first_mut() else {
+        return false;
+    };
+    dto.name.push_str("-tampered");
+    true
+}
 
 fn extract_typescript_dtos_cached(
     source: &Path,
@@ -85,10 +535,12 @@ fn extract_typescript_dtos_cached(
 ) -> Result<(Vec<TypeScriptDto>, &'static str), ApplicationError> {
     let frontend_fingerprint =
         fingerprint_plugin_manifests(&[TypeScriptDtoFrontend::default().manifest])?;
-    let cache_key = deterministic_plan_id(
-        source_fingerprint,
-        "typescript-dto-extraction-v2",
-        &frontend_fingerprint,
+    let cache_key = cache_key(
+        "typescript-dto-extraction",
+        &[
+            ("source", source_fingerprint),
+            ("frontend", &frontend_fingerprint),
+        ],
     );
     let cache = DTO_EXTRACTION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
     {
@@ -99,9 +551,15 @@ fn extract_typescript_dtos_cached(
             let entry = entries.remove(position).ok_or_else(|| {
                 ApplicationError::UnsafeOutput("DTO cache entry disappeared".to_string())
             })?;
-            let dtos = entry.dtos.clone();
-            entries.push_back(entry);
-            return Ok((dtos, "hit"));
+            let serialized = serde_json::to_vec(&entry.dtos)
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+            if entry.digest == content_digest(&serialized) {
+                let dtos = entry.dtos.clone();
+                entries.push_back(entry);
+                CacheCounters::record(&DTO_EXTRACTION_COUNTERS.hits);
+                return Ok((dtos, "hit"));
+            }
+            CacheCounters::record(&DTO_EXTRACTION_COUNTERS.corrupted);
         }
     }
 
@@ -123,8 +581,9 @@ fn extract_typescript_dtos_cached(
                 + import.resolved_source_id.as_ref().map_or(0, String::len)
         })
         .sum::<usize>();
-    let serialized_size = serde_json::to_vec(&dtos)
-        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?
+    let serialized = serde_json::to_vec(&dtos)
+        .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+    let serialized_size = serialized
         .len()
         .saturating_add(
             dtos.iter()
@@ -140,8 +599,10 @@ fn extract_typescript_dtos_cached(
         )
         .saturating_add(imported_size);
     if serialized_size > MAX_DTO_CACHE_BYTES {
+        CacheCounters::record(&DTO_EXTRACTION_COUNTERS.bypassed);
         return Ok((dtos, "bypass-oversized"));
     }
+    let digest = content_digest(&serialized);
 
     let mut entries = cache.lock().map_err(|_| {
         ApplicationError::UnsafeOutput("DTO extraction cache lock was poisoned".to_string())
@@ -157,12 +618,15 @@ fn extract_typescript_dtos_cached(
             break;
         };
         total_size = total_size.saturating_sub(evicted.serialized_size);
+        CacheCounters::record(&DTO_EXTRACTION_COUNTERS.evicted);
     }
     entries.push_back(DtoExtractionCacheEntry {
         key: cache_key,
         dtos: dtos.clone(),
+        digest,
         serialized_size,
     });
+    CacheCounters::record(&DTO_EXTRACTION_COUNTERS.misses);
     Ok((dtos, "miss"))
 }
 
@@ -180,8 +644,14 @@ fn generate_dto_files_cached(
     let dto_bytes = serde_json::to_vec(dtos)
         .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
     let dto_fingerprint = hex::encode(Sha256::digest(dto_bytes));
-    let cache_key =
-        deterministic_plan_id(&dto_fingerprint, target.target_id(), &manifest_fingerprint);
+    let cache_key = cache_key(
+        "typescript-dto-generation",
+        &[
+            ("dtos", &dto_fingerprint),
+            ("target", target.target_id()),
+            ("backend", &manifest_fingerprint),
+        ],
+    );
     let cache = DTO_GENERATION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
     {
         let mut entries = cache.lock().map_err(|_| {
@@ -191,11 +661,15 @@ fn generate_dto_files_cached(
             let entry = entries.remove(position).ok_or_else(|| {
                 ApplicationError::UnsafeOutput("generated cache entry disappeared".to_string())
             })?;
-            validate_generated_files(&entry.files)
-                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
-            let files = entry.files.clone();
-            entries.push_back(entry);
-            return Ok((files, "hit"));
+            if entry.digest == generated_files_digest(&entry.files) {
+                validate_generated_files(&entry.files)
+                    .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+                let files = entry.files.clone();
+                entries.push_back(entry);
+                CacheCounters::record(&DTO_GENERATION_COUNTERS.hits);
+                return Ok((files, "hit"));
+            }
+            CacheCounters::record(&DTO_GENERATION_COUNTERS.corrupted);
         }
     }
 
@@ -209,8 +683,10 @@ fn generate_dto_files_cached(
         .map(|file| file.relative_path.len().saturating_add(file.contents.len()))
         .sum::<usize>();
     if serialized_size > MAX_GENERATED_CACHE_BYTES {
+        CacheCounters::record(&DTO_GENERATION_COUNTERS.bypassed);
         return Ok((files, "bypass-oversized"));
     }
+    let digest = generated_files_digest(&files);
 
     let mut entries = cache.lock().map_err(|_| {
         ApplicationError::UnsafeOutput("DTO generation cache lock was poisoned".to_string())
@@ -226,12 +702,15 @@ fn generate_dto_files_cached(
             break;
         };
         total_size = total_size.saturating_sub(evicted.serialized_size);
+        CacheCounters::record(&DTO_GENERATION_COUNTERS.evicted);
     }
     entries.push_back(DtoGenerationCacheEntry {
         key: cache_key,
         files: files.clone(),
+        digest,
         serialized_size,
     });
+    CacheCounters::record(&DTO_GENERATION_COUNTERS.misses);
     Ok((files, "miss"))
 }
 
@@ -389,13 +868,22 @@ fn fingerprint_plugin_manifests(
 
 fn deterministic_plan_id(source: &str, spec: &str, plugins: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"universal-plan-cache-v3");
+    hasher.update(b"universal-plan-cache-v4");
     hasher.update([0]);
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update([0]);
     hasher.update(SEMANTIC_IR_SCHEMA_VERSION.to_be_bytes());
     hasher.update([0]);
     hasher.update(SEMANTIC_IR_VERSION.as_bytes());
+    hasher.update([0]);
+    hasher.update(PLUGIN_API_VERSION.to_be_bytes());
+    hasher.update([0]);
+    hasher.update(CACHE_KEY_SCHEMA_VERSION.to_be_bytes());
+    hasher.update([0]);
+    // Environment identity: path handling and tool availability differ by host.
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update([0]);
+    hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update([0]);
     hasher.update(source.as_bytes());
     hasher.update([0]);
@@ -894,21 +1382,27 @@ impl Plugin for PydanticDtoBackend {
 impl TargetBackend<SemanticIr> for PydanticDtoBackend {
     fn generate(&self, ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
         let declarations = semantic_struct_declarations(ir)?;
-        let type_names = declarations
-            .iter()
-            .map(|declaration| (declaration.id.clone(), declaration.name.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let model_names = declarations
-            .iter()
-            .map(|declaration| declaration.name.clone())
-            .collect::<Vec<_>>();
-        let mut model_lines = vec![
-            "from __future__ import annotations".to_string(),
-            "from pydantic import BaseModel".to_string(),
-        ];
+        let mut type_names = BTreeMap::new();
+        let mut model_names = Vec::new();
+        for declaration in &declarations {
+            // TypeScript allows `class`/`from`/`None` as names; Python does not.
+            let safe = python_dto_identifier(&declaration.name);
+            if model_names.contains(&safe) {
+                return Err(PluginError::Unsupported(format!(
+                    "interface name `{}` collides with another interface after Python keyword renaming",
+                    declaration.name
+                )));
+            }
+            model_names.push(safe.clone());
+            type_names.insert(declaration.id.clone(), safe);
+        }
+        let mut needs_field_import = false;
+        let mut models = Vec::new();
         for declaration in declarations {
-            model_lines.push(String::new());
-            model_lines.push(format!("class {}(BaseModel):", declaration.name));
+            let class_name = type_names
+                .get(&declaration.id)
+                .cloned()
+                .expect("model name is registered");
             let fields = match &declaration.kind {
                 DeclarationKind::Type(TypeDeclaration {
                     definition: TypeDefinition::Struct { fields },
@@ -920,29 +1414,71 @@ impl TargetBackend<SemanticIr> for PydanticDtoBackend {
                     )));
                 }
             };
-            if fields.is_empty() {
-                model_lines.push("    pass".to_string());
-            } else {
-                for field in fields {
-                    let python_type = pydantic_type(&field.ty, field.optional, &type_names)
-                        .ok_or_else(|| {
-                            PluginError::Unsupported(format!(
-                                "no Pydantic type mapping for {}.{}",
-                                declaration.name, field.name
-                            ))
-                        })?;
-                    model_lines.push(
-                        format!("    {}: {} ", field.name, python_type)
-                            .trim_end()
-                            .to_string(),
-                    );
-                    let index = model_lines.len() - 1;
+            models.push(String::new());
+            models.push(format!("class {class_name}(BaseModel):"));
+            let mut field_names = BTreeSet::new();
+            let mut class_lines = Vec::new();
+            let mut class_needs_alias = false;
+            for field in fields {
+                if PYDANTIC_RESERVED_FIELDS.contains(&field.name.as_str()) {
+                    return Err(PluginError::Unsupported(format!(
+                        "property `{}` of interface `{}` shadows a Pydantic BaseModel attribute and cannot be emitted faithfully",
+                        field.name, declaration.name
+                    )));
+                }
+                let safe = python_dto_identifier(&field.name);
+                if !field_names.insert(safe.clone()) {
+                    return Err(PluginError::Unsupported(format!(
+                        "properties of interface `{}` collide as `{safe}` after Python keyword renaming",
+                        declaration.name
+                    )));
+                }
+                let python_type = pydantic_type(&field.ty, field.optional, &type_names)
+                    .ok_or_else(|| {
+                        PluginError::Unsupported(format!(
+                            "no Pydantic type mapping for {}.{}",
+                            declaration.name, field.name
+                        ))
+                    })?;
+                if safe == field.name {
+                    let mut line = format!("    {safe}: {python_type}");
                     if field.optional {
-                        model_lines[index].push_str(" = None");
+                        line.push_str(" = None");
+                    }
+                    class_lines.push(line);
+                } else {
+                    // Keep the source spelling as the wire name instead of
+                    // silently changing the model contract.
+                    class_needs_alias = true;
+                    let alias = format!("alias=\"{}\"", field.name);
+                    if field.optional {
+                        class_lines.push(format!(
+                            "    {safe}: {python_type} = Field({alias}, default=None)"
+                        ));
+                    } else {
+                        class_lines.push(format!("    {safe}: {python_type} = Field({alias})"));
                     }
                 }
             }
+            if class_needs_alias {
+                needs_field_import = true;
+                models.push("    model_config = ConfigDict(populate_by_name=True)".to_string());
+            }
+            if class_lines.is_empty() {
+                models.push("    pass".to_string());
+            } else {
+                models.extend(class_lines);
+            }
         }
+        let mut model_lines = vec![
+            "from __future__ import annotations".to_string(),
+            if needs_field_import {
+                "from pydantic import BaseModel, ConfigDict, Field".to_string()
+            } else {
+                "from pydantic import BaseModel".to_string()
+            },
+        ];
+        model_lines.extend(models);
         for name in model_names {
             model_lines.push(String::new());
             model_lines.push(format!("{name}.model_rebuild()"));
@@ -1272,6 +1808,41 @@ fn rust_identifier(identifier: &str) -> Result<String, PluginError> {
         Ok(format!("r#{identifier}"))
     } else {
         Ok(identifier.to_string())
+    }
+}
+
+/// Python keywords that cannot appear as identifiers. TypeScript interfaces may
+/// declare `class`, `from` or `None` as a name or property, so the DTO backend
+/// renames them and keeps the source spelling as a Pydantic alias.
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+/// Pydantic BaseModel attributes a field must not shadow; renaming would change
+/// the model contract, so these are refused instead.
+const PYDANTIC_RESERVED_FIELDS: &[&str] = &[
+    "model_config",
+    "model_fields",
+    "model_computed_fields",
+    "model_extra",
+    "model_fields_set",
+    "model_dump",
+    "model_dump_json",
+    "model_validate",
+    "model_validate_json",
+    "model_copy",
+    "model_json_schema",
+    "model_rebuild",
+];
+
+fn python_dto_identifier(identifier: &str) -> String {
+    if PYTHON_KEYWORDS.contains(&identifier) {
+        format!("{identifier}_")
+    } else {
+        identifier.to_string()
     }
 }
 
@@ -1814,6 +2385,7 @@ impl UniversalApplication {
             files,
             parse_cache_status: parse_cache_status.to_string(),
             generation_cache_status,
+            cache_environment: cache_environment(),
             build_status: "not-run".to_string(),
             test_status: "not-run".to_string(),
         };
@@ -2006,10 +2578,16 @@ impl UniversalApplication {
             if module_conversion {
                 match universal_project::read_module_sources(source) {
                     Ok((language, sources)) => {
-                        let extracted = if language == universal_project::SourceLanguage::Python {
-                            universal_project::extract_python_semantic_ir(&sources)
-                        } else {
-                            extract_typescript_semantic_ir(&sources)
+                        let extracted = match language {
+                            universal_project::SourceLanguage::Python => {
+                                universal_project::extract_python_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Go => {
+                                universal_project::extract_go_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::TypeScript => {
+                                extract_typescript_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),
@@ -2155,35 +2733,50 @@ impl UniversalApplication {
             cache_status: "miss".to_string(),
             dependency_mappings,
         };
-        let cache_root = std::env::temp_dir()
-            .join(".universal-cache")
-            .join("v1")
-            .join(&plan.plan_id);
+        let persistent_root = plan_cache_root();
+        let schema_status = migrate_plan_cache_schema(&persistent_root);
+        let cache_root = plan_cache_entries_root().join(&plan.plan_id);
         let cache_file = cache_root.join("plan.json");
         let mut plan = plan;
         let expected_cache_value = serde_json::to_value(&plan)
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
-        let (cached, invalid_cache) = match fs::read(&cache_file) {
-            Ok(bytes) => {
-                let cached = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-                let valid = cached.as_ref() == Some(&expected_cache_value);
-                (valid, !valid)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
-            Err(error) => {
-                plan.cache_status = "unavailable".to_string();
-                plan.diagnostics.push(Diagnostic {
-                    code: "cache-read-failed".to_string(),
-                    severity: Severity::Warning,
-                    stage: "planning".to_string(),
-                    message: format!("Plan cache could not be read: {error}"),
-                    remediation: Some("Check temporary-directory permissions.".to_string()),
-                });
-                (false, false)
+        let (cached, invalid_cache) = if schema_status == "future" {
+            plan.cache_status = "unavailable".to_string();
+            plan.diagnostics.push(Diagnostic {
+                code: "cache-schema-newer".to_string(),
+                severity: Severity::Warning,
+                stage: "planning".to_string(),
+                message: format!(
+                    "Plan cache schema is newer than this build ({schema_status}); the cache was bypassed."
+                ),
+                remediation: Some("Upgrade UNIVERSAL or clear the plan cache.".to_string()),
+            });
+            CacheCounters::record(&PLAN_CACHE_COUNTERS.bypassed);
+            (false, false)
+        } else {
+            match fs::read(&cache_file) {
+                Ok(bytes) => {
+                    let cached = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                    let valid = cached.as_ref() == Some(&expected_cache_value);
+                    (valid, !valid)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
+                Err(error) => {
+                    plan.cache_status = "unavailable".to_string();
+                    plan.diagnostics.push(Diagnostic {
+                        code: "cache-read-failed".to_string(),
+                        severity: Severity::Warning,
+                        stage: "planning".to_string(),
+                        message: format!("Plan cache could not be read: {error}"),
+                        remediation: Some("Check temporary-directory permissions.".to_string()),
+                    });
+                    (false, false)
+                }
             }
         };
         if cached {
             plan.cache_status = "hit".to_string();
+            CacheCounters::record(&PLAN_CACHE_COUNTERS.hits);
         } else if plan.cache_status != "unavailable" {
             if invalid_cache {
                 plan.diagnostics.push(Diagnostic {
@@ -2196,14 +2789,19 @@ impl UniversalApplication {
                     remediation: None,
                 });
             }
-            let cache_write = (|| -> Result<(), std::io::Error> {
-                fs::create_dir_all(&cache_root)?;
-                let bytes = serde_json::to_vec_pretty(&expected_cache_value)
-                    .map_err(std::io::Error::other)?;
-                fs::write(&cache_file, bytes)
-            })();
-            match cache_write {
-                Ok(()) => plan.cache_status = "miss".to_string(),
+            match write_plan_cache_entry(&cache_root, &expected_cache_value) {
+                Ok(()) => {
+                    plan.cache_status = "miss".to_string();
+                    CacheCounters::record(&PLAN_CACHE_COUNTERS.misses);
+                    let evicted = enforce_plan_cache_bounds(
+                        &plan_cache_entries_root(),
+                        MAX_PLAN_CACHE_ENTRIES,
+                        MAX_PLAN_CACHE_BYTES,
+                    );
+                    for _ in 0..evicted {
+                        CacheCounters::record(&PLAN_CACHE_COUNTERS.evicted);
+                    }
+                }
                 Err(error) => {
                     plan.cache_status = "unavailable".to_string();
                     plan.diagnostics.push(Diagnostic {
@@ -2852,6 +3450,7 @@ pub struct DtoConversionResult {
     pub files: Vec<String>,
     pub parse_cache_status: String,
     pub generation_cache_status: String,
+    pub cache_environment: CacheEnvironment,
     pub build_status: String,
     pub test_status: String,
 }
@@ -2862,7 +3461,7 @@ impl Serialize for DtoConversionResult {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("DtoConversionResult", 12)?;
+        let mut state = serializer.serialize_struct("DtoConversionResult", 13)?;
         state.serialize_field("schema_version", &self.schema_version)?;
         state.serialize_field("destination", &self.destination)?;
         state.serialize_field("source_fingerprint", &self.source_fingerprint)?;
@@ -2873,6 +3472,7 @@ impl Serialize for DtoConversionResult {
         state.serialize_field("files", &self.files)?;
         state.serialize_field("parse_cache_status", &self.parse_cache_status)?;
         state.serialize_field("generation_cache_status", &self.generation_cache_status)?;
+        state.serialize_field("cache_environment", &self.cache_environment)?;
         state.serialize_field("build_status", &self.build_status)?;
         state.serialize_field("test_status", &self.test_status)?;
         state.end()
@@ -3530,6 +4130,70 @@ mod tests {
     }
 
     #[test]
+    fn pydantic_dto_handles_python_keywords_without_changing_the_wire_contract() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Switch { class: string; from: number; lambda?: boolean; }",
+        )
+        .unwrap();
+        let output = root.join("python-output");
+        UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &output, DtoTarget::Pydantic)
+            .unwrap();
+        let generated = fs::read_to_string(output.join("backend/models.py")).unwrap();
+        assert!(
+            generated.contains("from pydantic import BaseModel, ConfigDict, Field"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("class Switch(BaseModel):"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("model_config = ConfigDict(populate_by_name=True)"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("class_: str = Field(alias=\"class\")"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("from_: float = Field(alias=\"from\")"),
+            "{generated}"
+        );
+        assert!(
+            generated.contains("lambda_: bool | None = Field(alias=\"lambda\", default=None)"),
+            "{generated}"
+        );
+        assert!(generated.contains("Switch.model_rebuild()"), "{generated}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pydantic_dto_refuses_fields_that_shadow_model_attributes() {
+        let root = temp_dir();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface Bad { model_config: string; }",
+        )
+        .unwrap();
+        let output = root.join("python-output");
+        let error = UniversalApplication
+            .convert_typescript_dtos(&source, "dto-app", &output, DtoTarget::Pydantic)
+            .unwrap_err();
+        assert!(error.to_string().contains("model_config"), "{error}");
+        assert!(!output.exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn converts_references_between_exported_dto_interfaces() {
         let root = temp_dir();
         let source = root.join("source");
@@ -4111,5 +4775,239 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_keys_separate_every_declared_dimension() {
+        let base = cache_key(
+            "dto-generation",
+            &[
+                ("source", "source-digest"),
+                ("dependency", "dependency-digest"),
+                ("target", "rust-struct"),
+                ("plugin", "plugin-digest"),
+                ("config", "release"),
+            ],
+        );
+        assert_eq!(
+            base,
+            cache_key(
+                "dto-generation",
+                &[
+                    ("source", "source-digest"),
+                    ("dependency", "dependency-digest"),
+                    ("target", "rust-struct"),
+                    ("plugin", "plugin-digest"),
+                    ("config", "release"),
+                ],
+            )
+        );
+        for (index, replacement) in [
+            ("source", "changed-source"),
+            ("dependency", "changed-dependency"),
+            ("target", "python-pydantic"),
+            ("plugin", "changed-plugin"),
+            ("config", "debug"),
+        ] {
+            let mut parts = vec![
+                ("source", "source-digest"),
+                ("dependency", "dependency-digest"),
+                ("target", "rust-struct"),
+                ("plugin", "plugin-digest"),
+                ("config", "release"),
+            ];
+            let position = parts.iter().position(|(name, _)| *name == index).unwrap();
+            parts[position].1 = replacement;
+            assert_ne!(base, cache_key("dto-generation", &parts), "{index}");
+        }
+        assert_ne!(base, cache_key("dto-extraction", &[]));
+    }
+
+    #[test]
+    fn cache_integrity_discards_tampered_entries() {
+        let root = temp_dir();
+        let source = root.join(format!("cache-integrity-{}", std::process::id()));
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join("models.ts"),
+            "export interface IntegrityModel { id: string; }",
+        )
+        .unwrap();
+        let app = UniversalApplication;
+        let first = app
+            .convert_typescript_dtos(
+                &source,
+                "cache-integrity",
+                &root.join("first"),
+                DtoTarget::Rust,
+            )
+            .unwrap();
+        assert_eq!(first.data.parse_cache_status, "miss");
+        let second = app
+            .convert_typescript_dtos(
+                &source,
+                "cache-integrity",
+                &root.join("second"),
+                DtoTarget::Rust,
+            )
+            .unwrap();
+        assert_eq!(second.data.parse_cache_status, "hit");
+
+        let source_fingerprint = file_fingerprint(&source).unwrap();
+        let frontend_fingerprint =
+            fingerprint_plugin_manifests(&[TypeScriptDtoFrontend::default().manifest]).unwrap();
+        let key = cache_key(
+            "typescript-dto-extraction",
+            &[
+                ("source", &source_fingerprint),
+                ("frontend", &frontend_fingerprint),
+            ],
+        );
+        assert!(tamper_dto_extraction_entry(&key));
+
+        let third = app
+            .convert_typescript_dtos(
+                &source,
+                "cache-integrity",
+                &root.join("third"),
+                DtoTarget::Rust,
+            )
+            .unwrap();
+        assert_eq!(third.data.parse_cache_status, "miss");
+        assert_eq!(
+            third.data.generation_cache_status,
+            second.data.generation_cache_status
+        );
+        assert_eq!(third.data.dtos, second.data.dtos);
+        assert_eq!(third.data.files, second.data.files);
+        let model = second
+            .data
+            .files
+            .iter()
+            .find(|file| file.ends_with("models.rs"))
+            .expect("a generated Rust model file");
+        assert_eq!(
+            fs::read(root.join("second").join(model)).unwrap(),
+            fs::read(root.join("third").join(model)).unwrap(),
+            "a cache miss must produce identical content"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_snapshots_report_bounds_and_counters() {
+        let _ = DTO_EXTRACTION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+        let _ = DTO_GENERATION_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+        let snapshots = cache_snapshots();
+        assert_eq!(snapshots.len(), 5);
+        let extraction = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "typescript-dto-extraction")
+            .unwrap();
+        assert_eq!(extraction.max_entries, MAX_DTO_CACHE_ENTRIES);
+        assert_eq!(extraction.max_bytes, MAX_DTO_CACHE_BYTES);
+        assert!(!extraction.persistent);
+        let module_ir = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "module-ir")
+            .unwrap();
+        assert_eq!(module_ir.max_entries, 32);
+        assert_eq!(module_ir.max_bytes, 32 * 1024 * 1024);
+        assert!(!module_ir.persistent);
+        let module_output = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "module-output")
+            .unwrap();
+        assert_eq!(module_output.max_entries, 16);
+        assert_eq!(module_output.max_bytes, 16 * 1024 * 1024);
+        assert!(!module_output.persistent);
+        let plan = snapshots
+            .iter()
+            .find(|snapshot| snapshot.name == "plan")
+            .unwrap();
+        assert!(plan.persistent);
+        assert_eq!(plan.max_entries, MAX_PLAN_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn plan_cache_bounds_evict_the_oldest_entries() {
+        let root = temp_dir();
+        let entries_root = root.join("v1");
+        for index in 0..5u64 {
+            let entry = entries_root.join(format!("plan-{index}"));
+            fs::create_dir_all(&entry).unwrap();
+            let plan_file = entry.join("plan.json");
+            fs::write(&plan_file, vec![b'x'; 100]).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&plan_file).unwrap();
+            file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000 + index))
+                .unwrap();
+        }
+
+        let removed = enforce_plan_cache_bounds(&entries_root, 3, u64::MAX);
+        assert_eq!(removed, 2);
+        let remaining = scan_plan_cache_entries(&entries_root)
+            .into_iter()
+            .map(|(path, _, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining, vec!["plan-2", "plan-3", "plan-4"]);
+
+        let removed = enforce_plan_cache_bounds(&entries_root, 10, 150);
+        assert!(removed >= 1);
+        assert!(
+            scan_plan_cache_entries(&entries_root)
+                .iter()
+                .map(|entry| entry.1)
+                .sum::<u64>()
+                <= 150
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plan_cache_schema_migrates_and_invalidates_older_entries() {
+        let root = temp_dir();
+        assert_eq!(migrate_plan_cache_schema(&root), "initialized");
+        assert_eq!(plan_cache_schema_status(&root), "current");
+
+        let entry = root.join("v1").join("plan-old");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("plan.json"), "{}").unwrap();
+        fs::write(
+            plan_cache_schema_path(&root),
+            serde_json::json!({"schema_version": 0}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(migrate_plan_cache_schema(&root), "migrated");
+        assert!(!entry.exists());
+        assert_eq!(plan_cache_schema_status(&root), "current");
+
+        fs::write(
+            plan_cache_schema_path(&root),
+            serde_json::json!({"schema_version": 99}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(migrate_plan_cache_schema(&root), "future");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plan_cache_inspection_and_clear_are_bounded() {
+        let root = temp_dir();
+        let entries_root = root.join("v1");
+        for index in 0..3u64 {
+            let entry = entries_root.join(format!("inspect-{index}"));
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join("plan.json"), "{}").unwrap();
+        }
+        let snapshot = plan_cache_snapshot_at(&root);
+        assert_eq!(snapshot.entries, 3);
+        assert_eq!(snapshot.bytes, 6);
+        assert_eq!(snapshot.max_entries, MAX_PLAN_CACHE_ENTRIES);
+        assert_eq!(snapshot.max_bytes, MAX_PLAN_CACHE_BYTES);
+
+        assert_eq!(clear_plan_cache_at(&root).unwrap(), 3);
+        assert_eq!(plan_cache_snapshot_at(&root).entries, 0);
+        assert_eq!(clear_plan_cache_at(&root).unwrap(), 0);
     }
 }

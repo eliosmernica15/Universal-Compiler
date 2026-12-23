@@ -16,10 +16,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use universal_application::UniversalApplication;
 use universal_config::{
     example_spec, example_spec_for_targets, read_spec, validate_and_parse, ScaffoldTargets,
@@ -36,6 +37,13 @@ const EXIT_VALIDATION_FAILURE: i32 = 6;
 const EXIT_OUTPUT_CONFLICT: i32 = 7;
 const EXIT_INTERNAL_ERROR: i32 = 10;
 const MAX_TOOLCHAIN_IDENTITY_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOOLCHAIN_PROBES_IN_FLIGHT: usize = 4;
+const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_TOOL_DIAGNOSTICS: usize = 256;
+const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const TOOL_EXECUTION_TIMEOUT: Duration = Duration::from_secs(300);
+const VALIDATE_CONFIRMATION: &str = "UNIVERSAL-VALIDATE-CONFIRMED";
+const CACHE_CLEAR_CONFIRMATION: &str = "UNIVERSAL-CACHE-CLEAR-CONFIRMED";
 const PYTHON_AST_VALIDATION: &str = r#"import ast, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 if root.is_symlink():
@@ -75,6 +83,13 @@ enum Commands {
         bool,
         Option<String>,
     ),
+    Preview(
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        bool,
+        Option<String>,
+    ),
     Convert(
         Option<PathBuf>,
         Option<PathBuf>,
@@ -93,13 +108,17 @@ enum Commands {
     Report(Option<PathBuf>, bool),
     JobsList(bool),
     JobsStatus(String, bool),
+    JobsResult(String, bool),
     JobsCancel(String, bool),
     Approve(String, Option<String>, bool),
     Restore(PathBuf, PathBuf, bool, Option<String>),
     Doctor(bool),
     ToolchainsList,
     ToolchainsDoctor,
-    ToolchainsInstall(String),
+    ToolchainsInstall(String, bool),
+    CacheStats(bool),
+    CacheInspect(bool),
+    CacheClear(bool, Option<String>),
     Mcp {
         stdio: bool,
         doctor: bool,
@@ -144,6 +163,7 @@ fn print_help() {
            compatibility <source> <target>\n\
            spec validate <file> [--json]\n\
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
+           preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
            convert [path] --spec <file> [--output <path>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            validate <output-path> [--json]\n\
@@ -153,14 +173,17 @@ fn print_help() {
            recover [directory] [--run --confirm UNIVERSAL-RECOVER-CONFIRMED] [--json]\n\
            history [directory]            List persisted UNIVERSAL reports under a directory\n\
            report [path] [--json]          Read one bounded output report bundle\n\
-           jobs list [--json]             List MCP jobs retained for this server process\n\
+           jobs list [--json]             List persisted MCP jobs for this workspace\n\
            jobs status <job-id> [--json]  Get MCP job status\n\
+           jobs result <job-id> [--json]  Read the persisted final result or terminal error\n\
            jobs cancel <job-id> [--json]  Request safe MCP job cancellation\n\
            approve <challenge-id> [--json]  Confirm a pending request in the local interactive terminal\n\
            restore <backup-path> --destination <path> --allow-destructive --confirm <text>\n\
            doctor [--json]\n\
            toolchains list | toolchains doctor\n\
-           toolchains install <toolchain-id>  Fail closed; installation requires a separate approved implementation\n\
+           toolchains install <toolchain-id> [--json]  Fail closed; no trusted installer source is configured\n\
+           cache stats | cache inspect [--json]\n\
+           cache clear --confirm UNIVERSAL-CACHE-CLEAR-CONFIRMED [--json]\n\
            mcp --stdio\n\
            mcp --stdio --allow-new-output  Enable explicitly requested safe new-directory conversion jobs\n\
            mcp --doctor [--json]\n\
@@ -332,6 +355,16 @@ fn parse_cli() -> Result<Option<Commands>, String> {
                 options.get("--dependency-plugin").cloned(),
             )
         }
+        "preview" => {
+            let path = one_or_zero_positionals(&positionals, "preview")?;
+            Commands::Preview(
+                path,
+                option_path("--spec"),
+                option_path("--output"),
+                json,
+                options.get("--dependency-plugin").cloned(),
+            )
+        }
         "convert" => {
             let path = one_or_zero_positionals(&positionals, "convert")?;
             Commands::Convert(
@@ -380,6 +413,9 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         "jobs" if positionals.len() == 2 && positionals[0] == "status" => {
             Commands::JobsStatus(positionals[1].clone(), json)
         }
+        "jobs" if positionals.len() == 2 && positionals[0] == "result" => {
+            Commands::JobsResult(positionals[1].clone(), json)
+        }
         "jobs" if positionals.len() == 2 && positionals[0] == "cancel" => {
             Commands::JobsCancel(positionals[1].clone(), json)
         }
@@ -396,7 +432,12 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         "toolchains" if positionals.as_slice() == ["list"] => Commands::ToolchainsList,
         "toolchains" if positionals.as_slice() == ["doctor"] => Commands::ToolchainsDoctor,
         "toolchains" if positionals.len() == 2 && positionals[0] == "install" => {
-            Commands::ToolchainsInstall(positionals[1].clone())
+            Commands::ToolchainsInstall(positionals[1].clone(), json)
+        }
+        "cache" if positionals.as_slice() == ["stats"] => Commands::CacheStats(json),
+        "cache" if positionals.as_slice() == ["inspect"] => Commands::CacheInspect(json),
+        "cache" if positionals.as_slice() == ["clear"] => {
+            Commands::CacheClear(json, confirmation.clone())
         }
         "mcp" if positionals.is_empty() => Commands::Mcp {
             stdio,
@@ -424,11 +465,71 @@ fn parse_cli() -> Result<Option<Commands>, String> {
     if command_name_requires_json_only(&command) && !options.is_empty() {
         return Err("options --spec and --output are not valid for this command".to_string());
     }
+    if matches!(command, Commands::CacheClear(..)) {
+        if let Some(option) = options.keys().find(|key| key.as_str() != "--confirm") {
+            return Err(format!("{option} is not valid for `cache clear`"));
+        }
+    }
+    if confirmation.is_some()
+        && !matches!(
+            command,
+            Commands::Approve(..)
+                | Commands::Validate(..)
+                | Commands::Recover(..)
+                | Commands::Replace(..)
+                | Commands::Restore(..)
+                | Commands::CacheClear(..)
+                | Commands::PluginInstall(..)
+                | Commands::PluginRemove(..)
+        )
+    {
+        return Err("--confirm is not valid for this command".to_string());
+    }
     if !matches!(command, Commands::Mcp { .. }) && stdio {
         return Err("--stdio is valid only for `mcp`".to_string());
     }
     if once && !matches!(command, Commands::Watch(..)) {
         return Err("--once is valid only for `watch`".to_string());
+    }
+    if editor && !matches!(command, Commands::Init(..)) {
+        return Err("--editor is valid only for `init`".to_string());
+    }
+    if !matches!(command, Commands::Convert(..)) {
+        if let Some(option) = ["--frontend-plugin", "--validator-plugin"]
+            .iter()
+            .find(|option| options.contains_key(**option))
+        {
+            return Err(format!("{option} is valid only for `convert`"));
+        }
+    }
+    if !matches!(
+        command,
+        Commands::Plan(..) | Commands::Preview(..) | Commands::Convert(..)
+    ) && options.contains_key("--dependency-plugin")
+    {
+        return Err(
+            "--dependency-plugin is valid only for `plan`, `preview` and `convert`".to_string(),
+        );
+    }
+    if !matches!(command, Commands::Restore(..)) && options.contains_key("--destination") {
+        return Err("--destination is valid only for `restore`".to_string());
+    }
+    if allow_destructive
+        && !matches!(
+            command,
+            Commands::PluginInstall(..)
+                | Commands::PluginRemove(..)
+                | Commands::Replace(..)
+                | Commands::Restore(..)
+        )
+    {
+        return Err("--allow-destructive is not valid for this command".to_string());
+    }
+    if allow_execution && !matches!(command, Commands::Validate(..)) {
+        return Err("--allow-execution is valid only for `validate`".to_string());
+    }
+    if run_validation && !matches!(command, Commands::Validate(..) | Commands::Recover(..)) {
+        return Err("--run is valid only for `validate` and `recover`".to_string());
     }
     if !matches!(command, Commands::Mcp { .. }) && mcp_doctor {
         return Err("--doctor is valid only for `mcp`".to_string());
@@ -464,6 +565,8 @@ fn command_name_requires_json_only(command: &Commands) -> bool {
             | Commands::ToolchainsList
             | Commands::ToolchainsDoctor
             | Commands::ToolchainsInstall(..)
+            | Commands::CacheStats(..)
+            | Commands::CacheInspect(..)
             | Commands::JobsList(..)
             | Commands::JobsStatus(..)
             | Commands::JobsCancel(..)
@@ -505,6 +608,12 @@ fn compatibility_report(source: &str, target: &str) -> (&'static str, &'static s
             "Typed Python modules within the documented semantic subset convert to a Rust module; inheritance, exceptions, async and dynamic constructs are refused.",
         );
     }
+    if source.eq_ignore_ascii_case("python") && target.eq_ignore_ascii_case("go-module") {
+        return (
+            "partial",
+            "Typed Python modules within the documented semantic subset convert to a Go package; unsupported constructs are refused with diagnostics.",
+        );
+    }
     if source.eq_ignore_ascii_case("typescript") {
         if target.eq_ignore_ascii_case("python-pydantic") {
             return (
@@ -530,11 +639,83 @@ fn compatibility_report(source: &str, target: &str) -> (&'static str, &'static s
                 "Exported interfaces, type aliases, enums, and typed functions within the documented semantic subset convert to a Rust module; unsupported constructs block conversion.",
             );
         }
+        if target.eq_ignore_ascii_case("go-module") {
+            return (
+                "partial",
+                "Exported interfaces, type aliases, enums, and typed functions within the documented semantic subset convert to a Go package; unsupported constructs block conversion.",
+            );
+        }
+    }
+    if matches!(
+        source.to_ascii_lowercase().as_str(),
+        "javascript" | "js" | "go"
+    ) && matches!(
+        target.to_ascii_lowercase().as_str(),
+        "python-dataclasses" | "rust-module" | "go-module"
+    ) {
+        return (
+            "partial",
+            "Typed modules within the documented semantic subset convert to the requested module target; untyped or unsupported constructs block conversion.",
+        );
     }
     (
         "unsupported",
         "No semantics-preserving source-to-target plugin is implemented for this pair.",
     )
+}
+
+/// The one advertised list of partial structural conversion pairs, shared by
+/// the CLI and every MCP catalog so the two interfaces cannot drift apart.
+fn partial_conversion_pairs() -> serde_json::Value {
+    serde_json::json!([
+        {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
+        {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
+        {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"typescript-modules","target":"rust-module","status":"partial"},
+        {"source":"typescript-modules","target":"go-module","status":"partial"},
+        {"source":"python-modules","target":"rust-module","status":"partial"},
+        {"source":"python-modules","target":"go-module","status":"partial"},
+        {"source":"javascript-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"javascript-modules","target":"rust-module","status":"partial"},
+        {"source":"javascript-modules","target":"go-module","status":"partial"},
+        {"source":"go-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"go-modules","target":"rust-module","status":"partial"},
+        {"source":"go-modules","target":"go-module","status":"partial"}
+    ])
+}
+
+fn partial_conversion_pair_ids() -> Vec<String> {
+    partial_conversion_pairs()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            Some(format!(
+                "{}->{}",
+                pair["source"].as_str()?,
+                pair["target"].as_str()?
+            ))
+        })
+        .collect()
+}
+
+/// Semantic frontends and their honest support level.
+fn implemented_frontends() -> serde_json::Value {
+    serde_json::json!([
+        {"id":"typescript","status":"partial","notes":"Exported interfaces, type aliases, enums and typed functions with scope resolution; unsupported constructs block conversion."},
+        {"id":"python","status":"partial","notes":"Typed modules, classes, dataclasses, enums and control flow; dynamic constructs are refused with location diagnostics."},
+        {"id":"javascript","status":"partial","notes":"JSDoc-typed .js/.mjs through the TypeScript lowering; untyped JavaScript is refused."},
+        {"id":"go","status":"partial","notes":"Typed Go subset with pointer receivers; unsupported constructs block conversion."}
+    ])
+}
+
+/// The module conversion targets implemented by the pipeline.
+fn module_conversion_targets() -> serde_json::Value {
+    serde_json::json!([
+        {"id":"python-dataclasses","language":"python","status":"partial"},
+        {"id":"rust-module","language":"rust","status":"partial"},
+        {"id":"go-module","language":"go","status":"partial"}
+    ])
 }
 
 #[derive(Debug)]
@@ -837,9 +1018,8 @@ async fn run() -> Result<(), (i32, String)> {
         }
         Some(Commands::Languages) => {
             print_json(&serde_json::json!({
-                "implemented_frontends": [
-                    {"id":"typescript","status":"partial","notes":"Exported interfaces, type aliases, enums and typed functions with scope resolution; unsupported constructs block conversion."}
-                ],
+                "schema_version": 1,
+                "implemented_frontends": implemented_frontends(),
                 "recognizable_extensions": ["c", "cpp", "csharp", "go", "java", "javascript", "kotlin", "python", "rust", "swift", "typescript"],
                 "warning": "Extension-based identification is not semantic parsing or conversion support."
             }));
@@ -847,17 +1027,13 @@ async fn run() -> Result<(), (i32, String)> {
         }
         Some(Commands::Targets) => {
             print_json(&serde_json::json!({
+                "schema_version": 1,
                 "targets": [
                     {"id":"react-typescript-scaffold","kind":"scaffold","language":"typescript","framework":"react","status":"implemented"},
                     {"id":"python-fastapi-scaffold","kind":"scaffold","language":"python","framework":"fastapi","status":"implemented"}
                 ],
-                "partial_structural_conversion_pairs": [
-                    {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
-                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
-                    {"source":"python-modules","target":"rust-module","status":"partial"}
-                ]
+                "module_conversion_targets": module_conversion_targets(),
+                "partial_structural_conversion_pairs": partial_conversion_pairs()
             }));
             Ok(())
         }
@@ -1103,6 +1279,9 @@ async fn run() -> Result<(), (i32, String)> {
         Some(Commands::Plan(path, spec, output, json, dependency_plugin)) => {
             run_plan(&app, path, spec, output, json, dependency_plugin.as_deref())
         }
+        Some(Commands::Preview(path, spec, output, json, dependency_plugin)) => {
+            run_preview(&app, path, spec, output, json, dependency_plugin.as_deref())
+        }
         Some(Commands::Convert(
             path,
             spec,
@@ -1217,12 +1396,18 @@ async fn run() -> Result<(), (i32, String)> {
                 ));
             }
             let mut artifacts = serde_json::Map::new();
-            for name in [
+            let mut names = vec![
                 "universal.manifest.json",
                 "diagnostics.json",
                 "provenance.json",
                 "universal-report.md",
-            ] {
+            ];
+            // Module conversion also writes a project inventory. It is optional
+            // because older outputs predate it, and it is read only when present.
+            if canonical.join("project-inventory.json").exists() {
+                names.push("project-inventory.json");
+            }
+            for name in names {
                 let file = canonical.join(name).canonicalize().map_err(|error| {
                     (
                         EXIT_FAILED_PREFLIGHT,
@@ -1339,22 +1524,8 @@ async fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         Some(Commands::JobsStatus(job_id, json)) => {
-            if !valid_persisted_job_id(&job_id) {
-                return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
-            }
-            let workspace = std::env::current_dir()
-                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
-            let path = workspace_storage_root("jobs-v1", &workspace)
-                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?
-                .join(format!("{job_id}.json"));
-            let bytes = std::fs::read(&path)
-                .map_err(|error| (EXIT_FAILED_PREFLIGHT, format!("job unavailable: {error}")))?;
-            let output: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
-                (
-                    EXIT_FAILED_PREFLIGHT,
-                    format!("job record malformed: {error}"),
-                )
-            })?;
+            let workspace = current_workspace()?;
+            let output = read_workspace_job(&workspace, &job_id)?;
             if json {
                 print_json(&output);
             } else {
@@ -1365,25 +1536,40 @@ async fn run() -> Result<(), (i32, String)> {
             }
             Ok(())
         }
-        Some(Commands::JobsCancel(job_id, json)) => {
-            if !valid_persisted_job_id(&job_id) {
-                return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
+        Some(Commands::JobsResult(job_id, json)) => {
+            let workspace = current_workspace()?;
+            let job = read_workspace_job(&workspace, &job_id)?;
+            let output = job_result_value(&job_id, &job)?;
+            if json {
+                print_json(&output);
+            } else if output["ok"].as_bool() == Some(true) {
+                println!("Job {job_id} succeeded.");
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&output["result"])
+                        .unwrap_or_else(|_| output["result"].to_string())
+                );
+            } else {
+                println!(
+                    "Job {job_id} {}: {}",
+                    output["status"].as_str().unwrap_or("unknown"),
+                    output["error"]
+                );
             }
-            let workspace = std::env::current_dir()
-                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
-            let path = workspace_storage_root("jobs-v1", &workspace)
-                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?
-                .join(format!("{job_id}.json"));
-            let mut job: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).map_err(|error| {
-                    (EXIT_FAILED_PREFLIGHT, format!("job unavailable: {error}"))
-                })?)
-                .map_err(|error| {
-                    (
-                        EXIT_FAILED_PREFLIGHT,
-                        format!("job record malformed: {error}"),
-                    )
-                })?;
+            if output["ok"].as_bool() != Some(true) {
+                return Err((
+                    EXIT_VALIDATION_FAILURE,
+                    format!(
+                        "job {job_id} did not succeed: {}",
+                        output["status"].as_str().unwrap_or("unknown")
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Some(Commands::JobsCancel(job_id, json)) => {
+            let workspace = current_workspace()?;
+            let mut job = read_workspace_job(&workspace, &job_id)?;
             if matches!(
                 job["status"].as_str(),
                 Some("succeeded" | "failed" | "cancelled" | "recovered")
@@ -1396,6 +1582,9 @@ async fn run() -> Result<(), (i32, String)> {
             job["cancellation_requested"] = serde_json::json!(true);
             let bytes = serde_json::to_vec_pretty(&job)
                 .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+            let path = workspace_storage_root("jobs-v1", &workspace)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?
+                .join(format!("{job_id}.json"));
             write_private_file(&path, &bytes).map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
             if json {
                 print_json(&job);
@@ -1433,12 +1622,29 @@ async fn run() -> Result<(), (i32, String)> {
         }
         Some(Commands::Doctor(json)) => run_doctor(json),
         Some(Commands::ToolchainsList | Commands::ToolchainsDoctor) => run_doctor(false),
-        Some(Commands::ToolchainsInstall(toolchain_id)) => Err((
-            EXIT_UNSUPPORTED,
-            format!(
-                "toolchain installation is not implemented for {toolchain_id}; no installer was run"
-            ),
-        )),
+        Some(Commands::ToolchainsInstall(toolchain_id, json)) => {
+            let installation = toolchain_installation_status();
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": false,
+                    "schema_version": 1,
+                    "toolchain_id": toolchain_id,
+                    "installation": installation
+                }));
+            }
+            Err((
+                EXIT_UNSUPPORTED,
+                format!(
+                    "toolchain installation is unavailable for {toolchain_id}; no installer was run: {}",
+                    installation["reason"].as_str().unwrap_or("no trusted installer source")
+                ),
+            ))
+        }
+        Some(Commands::CacheStats(json)) => run_cache_stats(json),
+        Some(Commands::CacheInspect(json)) => run_cache_inspect(json),
+        Some(Commands::CacheClear(json, confirmation)) => {
+            run_cache_clear(json, confirmation.as_deref())
+        }
         Some(Commands::Mcp {
             stdio,
             doctor,
@@ -1484,15 +1690,42 @@ fn print_human_analysis(analysis: &universal_core::ProjectAnalysis) {
     println!("Languages:");
     for item in &analysis.languages {
         println!("  - {} ({})", item.name, item.category);
+        for evidence in &item.evidence {
+            println!(
+                "      evidence: {} {} in {} (confidence {})",
+                evidence.kind, evidence.value, evidence.path, evidence.confidence
+            );
+        }
     }
     println!("Frameworks:");
     for item in &analysis.frameworks {
         println!("  - {}", item.name);
+        for evidence in &item.evidence {
+            println!(
+                "      evidence: {} {} in {} (confidence {})",
+                evidence.kind, evidence.value, evidence.path, evidence.confidence
+            );
+        }
     }
     println!("Build tools:");
     for item in &analysis.build_tools {
         println!("  - {}", item.name);
     }
+    if !analysis.dependencies.is_empty() {
+        println!("Dependencies:");
+        for dependency in &analysis.dependencies {
+            println!("  - {dependency}");
+        }
+    }
+    let frontends = implemented_frontends();
+    let semantic = frontends
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|frontend| frontend["id"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("Semantic frontends (partial): {semantic}");
     if !analysis.workspace_manifests.is_empty() {
         println!("Workspace manifests:");
         for manifest in &analysis.workspace_manifests {
@@ -1594,14 +1827,23 @@ fn run_init(
     Ok(())
 }
 
-fn run_plan(
+struct PreparedPlan {
+    analysis: universal_core::ProjectAnalysis,
+    spec: universal_core::ArchitectureSpec,
+    destination: PathBuf,
+    plan: universal_core::Envelope<universal_core::CompilerPlan>,
+}
+
+/// Resolves and plans one CLI request. `require_new_destination` is true for
+/// commands that would publish output and false for a read-only preview.
+fn prepare_plan(
     app: &UniversalApplication,
     path: Option<PathBuf>,
     spec_path: Option<PathBuf>,
     output: Option<PathBuf>,
-    json: bool,
     dependency_plugin: Option<&str>,
-) -> Result<(), (i32, String)> {
+    require_new_destination: bool,
+) -> Result<PreparedPlan, (i32, String)> {
     let path = resolve_path(path);
     let spec_path = spec_path.ok_or((
         EXIT_INVALID_ARGUMENT,
@@ -1620,7 +1862,7 @@ fn run_plan(
         }
         None => default_scaffold_output(&path),
     };
-    if destination.exists() {
+    if require_new_destination && destination.exists() {
         return Err((
             EXIT_OUTPUT_CONFLICT,
             format!(
@@ -1654,21 +1896,38 @@ fn run_plan(
         None => app.create_plan(&path, &spec),
     }
     .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    Ok(PreparedPlan {
+        analysis: analysis.data,
+        spec,
+        destination,
+        plan,
+    })
+}
+
+fn run_plan(
+    app: &UniversalApplication,
+    path: Option<PathBuf>,
+    spec_path: Option<PathBuf>,
+    output: Option<PathBuf>,
+    json: bool,
+    dependency_plugin: Option<&str>,
+) -> Result<(), (i32, String)> {
+    let prepared = prepare_plan(app, path, spec_path, output, dependency_plugin, true)?;
     let data = serde_json::json!({
-        "ok": plan.ok,
-        "status": plan.status,
-        "schema_version": plan.data.schema_version,
-        "source": analysis.data,
-        "spec": spec,
-        "output": destination,
-        "plan": plan.data
+        "ok": prepared.plan.ok,
+        "status": prepared.plan.status,
+        "schema_version": prepared.plan.data.schema_version,
+        "source": prepared.analysis,
+        "spec": prepared.spec,
+        "output": prepared.destination,
+        "plan": prepared.plan.data
     });
     if json {
         print_json(&data);
     } else {
         println!("Plan status: {}", data["plan"]["status"]);
         println!("Plan ID: {}", data["plan"]["plan_id"]);
-        println!("Output: {}", destination.display());
+        println!("Output: {}", prepared.destination.display());
         println!("Compatibility: {}", data["plan"]["compatibility"]);
         if let Some(mappings) = data["plan"]["dependency_mappings"].as_array() {
             for mapping in mappings {
@@ -1682,13 +1941,113 @@ fn run_plan(
                 );
             }
         }
-        if spec.mode == "convert" {
+        if prepared.spec.mode == "convert" {
             println!("Warning: Only the supported TypeScript DTO subset is lowered.");
         } else {
             println!("Warning: Existing source logic is not translated by scaffold mode.");
         }
     }
     Ok(())
+}
+
+fn run_preview(
+    app: &UniversalApplication,
+    path: Option<PathBuf>,
+    spec_path: Option<PathBuf>,
+    output: Option<PathBuf>,
+    json: bool,
+    dependency_plugin: Option<&str>,
+) -> Result<(), (i32, String)> {
+    let prepared = prepare_plan(app, path, spec_path, output, dependency_plugin, false)?;
+    let destination_exists = prepared.destination.exists();
+    let value = preview_value(&prepared, destination_exists);
+    if json {
+        print_json(&value);
+        return Ok(());
+    }
+    println!("Conversion preview (read-only; no files are written)");
+    println!("Plan ID: {}", value["plan_id"].as_str().unwrap_or("-"));
+    println!(
+        "Compatibility: {}",
+        value["compatibility"].as_str().unwrap_or("-")
+    );
+    println!(
+        "Output: {} ({})",
+        prepared.destination.display(),
+        if destination_exists {
+            "already exists; conversion would refuse"
+        } else {
+            "new directory"
+        }
+    );
+    println!("IR nodes: {}", value["ir_node_count"]);
+    println!("Operations:");
+    for operation in value["operations"].as_array().into_iter().flatten() {
+        println!(
+            "  - {} {} [{}]",
+            operation["kind"].as_str().unwrap_or("-"),
+            operation["scope"].as_str().unwrap_or("-"),
+            operation["approval"].as_str().unwrap_or("-")
+        );
+    }
+    let diagnostics = value["diagnostics"].as_array().cloned().unwrap_or_default();
+    if diagnostics.is_empty() {
+        println!("Diagnostics: none");
+    } else {
+        println!("Diagnostics:");
+        for diagnostic in diagnostics {
+            println!(
+                "  - {}: {}",
+                diagnostic["code"].as_str().unwrap_or("-"),
+                diagnostic["message"].as_str().unwrap_or("-")
+            );
+        }
+    }
+    let mappings = value["dependency_mappings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !mappings.is_empty() {
+        println!("Dependency mappings:");
+        for mapping in mappings {
+            println!(
+                "  - {} ({} -> {}): {} [{}]",
+                mapping["source"].as_str().unwrap_or("-"),
+                mapping["source_ecosystem"].as_str().unwrap_or("-"),
+                mapping["target_ecosystem"].as_str().unwrap_or("-"),
+                mapping["target"].as_str().unwrap_or("-"),
+                mapping["status"].as_str().unwrap_or("-")
+            );
+        }
+    }
+    for feature in value["unsupported_features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!("Unsupported: {}", feature.as_str().unwrap_or("-"));
+    }
+    Ok(())
+}
+
+fn preview_value(prepared: &PreparedPlan, destination_exists: bool) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "status": "previewed",
+        "schema_version": 1,
+        "source_root": prepared.analysis.root,
+        "spec": prepared.spec,
+        "output": prepared.destination,
+        "output_exists": destination_exists,
+        "plan_id": prepared.plan.data.plan_id,
+        "compatibility": prepared.plan.data.compatibility,
+        "operations": prepared.plan.data.operations,
+        "diagnostics": prepared.plan.data.diagnostics,
+        "dependency_mappings": prepared.plan.data.dependency_mappings,
+        "unsupported_features": prepared.plan.data.ir.unsupported_features,
+        "ir_node_count": prepared.plan.data.ir.nodes.len(),
+        "cache_status": prepared.plan.data.cache_status
+    })
 }
 
 struct ConvertPlugins<'a> {
@@ -1779,6 +2138,14 @@ fn run_convert(
                     validator: validator.as_ref().map(|validator| {
                         validator as &dyn universal_application::ExternalValidator
                     }),
+                    bundle_identity: universal_application::PluginBundleIdentity {
+                        dependency_resolver: resolver
+                            .as_ref()
+                            .map(|resolver| resolver.bundle_digest.as_str()),
+                        validator: validator
+                            .as_ref()
+                            .map(|validator| validator.bundle_digest.as_str()),
+                    },
                 };
                 app.convert_typescript_module_for_spec_with_plugins(
                     &base,
@@ -1797,6 +2164,10 @@ fn run_convert(
                 println!(
                     "TypeScript module conversion to {} generated: {}",
                     result.data.target, result.data.destination
+                );
+                println!(
+                    "  IR cache: {} | Output cache: {}",
+                    result.data.ir_cache_status, result.data.output_cache_status
                 );
                 for file in &result.data.files {
                     println!("  - {file}");
@@ -1904,6 +2275,592 @@ fn run_watch(
     }
 }
 
+struct ToolCommandSpec<'a> {
+    program: &'a str,
+    arguments: Vec<String>,
+    working_directory: &'a Path,
+    timeout: Duration,
+    max_output_bytes: usize,
+}
+
+struct ToolCommandOutcome {
+    executable: PathBuf,
+    exit_code: Option<i32>,
+    success: bool,
+    timed_out: bool,
+    duration: Duration,
+    stdout: String,
+    stderr: String,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+#[derive(Debug)]
+enum ToolCommandError {
+    Missing,
+    Failed(String),
+}
+
+fn unique_nonce() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                if kept.len() < limit {
+                    let take = count.min(limit - kept.len());
+                    kept.extend_from_slice(&buffer[..take]);
+                    if take < count {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (kept, truncated)
+}
+
+fn apply_execution_environment(
+    command: &mut std::process::Command,
+    executable: &Path,
+    temporary: &Path,
+    program: &str,
+) {
+    command.env_clear();
+    let mut environment = BTreeMap::<String, std::ffi::OsString>::new();
+    // Toolchain-relevant variables are passed through explicitly. Everything
+    // else (NODE_OPTIONS, PYTHONPATH, RUSTFLAGS, RUSTC_WRAPPER, ...) is dropped.
+    for key in [
+        "SYSTEMROOT",
+        "WINDIR",
+        "SystemDrive",
+        "HOME",
+        "USERPROFILE",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "JAVA_HOME",
+        "GOROOT",
+        "DOTNET_ROOT",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "FLUTTER_ROOT",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            environment.insert(key.to_string(), value);
+        }
+    }
+    environment.insert("TEMP".to_string(), temporary.as_os_str().to_os_string());
+    environment.insert("TMP".to_string(), temporary.as_os_str().to_os_string());
+    let mut path_entries = vec![executable
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()];
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+        let system_root = PathBuf::from(system_root);
+        path_entries.push(system_root.join("System32"));
+        path_entries.push(system_root);
+    }
+    #[cfg(not(windows))]
+    {
+        path_entries.push(PathBuf::from("/usr/bin"));
+        path_entries.push(PathBuf::from("/bin"));
+    }
+    environment.insert(
+        "PATH".to_string(),
+        std::env::join_paths(path_entries).unwrap_or_default(),
+    );
+    environment.insert("LANG".to_string(), "C.UTF-8".into());
+    environment.insert("LC_ALL".to_string(), "C.UTF-8".into());
+    match program {
+        "python" => {
+            environment.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".into());
+            environment.insert("PYTHONHASHSEED".to_string(), "0".into());
+        }
+        "go" => {
+            // Never let the Go toolchain fetch a toolchain or modules.
+            environment.insert("GOTOOLCHAIN".to_string(), "local".into());
+            environment.insert("GOPROXY".to_string(), "off".into());
+            environment.insert("GOFLAGS".to_string(), "".into());
+            environment.insert(
+                "GOCACHE".to_string(),
+                temporary.join("go-cache").into_os_string(),
+            );
+            environment.insert(
+                "GOPATH".to_string(),
+                temporary.join("go-path").into_os_string(),
+            );
+        }
+        _ => {}
+    }
+    command.envs(environment);
+}
+
+fn run_tool_command(spec: &ToolCommandSpec<'_>) -> Result<ToolCommandOutcome, ToolCommandError> {
+    let executable = resolve_executable(spec.program).ok_or(ToolCommandError::Missing)?;
+    let started = Instant::now();
+    let temporary = std::env::temp_dir().join(format!(
+        ".universal-tool-{}-{}",
+        std::process::id(),
+        unique_nonce()
+    ));
+    std::fs::create_dir_all(&temporary).map_err(|error| {
+        ToolCommandError::Failed(format!(
+            "could not create the temporary execution directory: {error}"
+        ))
+    })?;
+    let mut command = std::process::Command::new(&executable);
+    command
+        .args(&spec.arguments)
+        .current_dir(spec.working_directory)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    apply_execution_environment(&mut command, &executable, &temporary, spec.program);
+    let isolate_group = should_isolate_process_group();
+    #[cfg(unix)]
+    if isolate_group {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(ToolCommandError::Failed(error.to_string()));
+        }
+    };
+    let captured = match capture_process(
+        child,
+        spec.timeout,
+        spec.max_output_bytes,
+        started,
+        isolate_group,
+    ) {
+        Ok(captured) => captured,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(ToolCommandError::Failed(error.to_string()));
+        }
+    };
+    let _ = std::fs::remove_dir_all(&temporary);
+    let exit_code = captured.status.as_ref().and_then(|status| status.code());
+    let success = captured
+        .status
+        .as_ref()
+        .is_some_and(|status| status.success());
+    Ok(ToolCommandOutcome {
+        executable,
+        exit_code,
+        success,
+        timed_out: captured.timed_out,
+        duration: started.elapsed(),
+        stdout: String::from_utf8_lossy(&captured.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&captured.stderr).trim().to_string(),
+        stdout_truncated: captured.stdout_truncated,
+        stderr_truncated: captured.stderr_truncated,
+    })
+}
+
+struct CapturedProcess {
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stdout_truncated: bool,
+    stderr: Vec<u8>,
+    stderr_truncated: bool,
+}
+
+/// On Unix, isolate the child into its own process group only for
+/// non-interactive runs. Interactive runs stay in the terminal's foreground
+/// group so Ctrl-C reaches the child; isolated runs can be killed as a group on
+/// timeout. Windows always uses `taskkill /T` for tree termination.
+#[cfg(unix)]
+fn should_isolate_process_group() -> bool {
+    !std::io::stdin().is_terminal()
+}
+
+#[cfg(windows)]
+fn should_isolate_process_group() -> bool {
+    false
+}
+
+fn capture_process(
+    mut child: std::process::Child,
+    timeout: Duration,
+    max_output_bytes: usize,
+    started: Instant,
+    isolate_group: bool,
+) -> io::Result<CapturedProcess> {
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|stdout| std::thread::spawn(move || read_capped(stdout, max_output_bytes)));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|stderr| std::thread::spawn(move || read_capped(stderr, max_output_bytes)));
+    let deadline = started + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            terminate_process_tree(&mut child, isolate_group);
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let (stdout, stdout_truncated) = stdout_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(CapturedProcess {
+        status,
+        timed_out,
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+    })
+}
+
+fn run_captured_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> io::Result<CapturedProcess> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let isolate_group = should_isolate_process_group();
+    #[cfg(unix)]
+    if isolate_group {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let started = Instant::now();
+    let child = command.spawn()?;
+    capture_process(child, timeout, max_output_bytes, started, isolate_group)
+}
+
+fn terminate_process_tree(child: &mut std::process::Child, isolate_group: bool) {
+    let process_id = child.id();
+    #[cfg(not(unix))]
+    let _ = isolate_group;
+    #[cfg(windows)]
+    {
+        // taskkill is a fixed Windows system utility invoked with a structured
+        // argument vector; no shell is involved. It is only used on timeout.
+        if let Some(system_root) = std::env::var_os("SYSTEMROOT") {
+            let taskkill = PathBuf::from(system_root)
+                .join("System32")
+                .join("taskkill.exe");
+            if taskkill.is_file() {
+                let _ = std::process::Command::new(taskkill)
+                    .args(["/PID", &process_id.to_string(), "/T", "/F"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+    #[cfg(unix)]
+    if isolate_group {
+        terminate_process_group(process_id);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+// Audited FFI: the child is spawned as its own process group (see
+// `CommandExt::process_group`), so a negative PID targets only that group.
+#[allow(unsafe_code)]
+#[cfg(unix)]
+fn terminate_process_group(process_id: u32) {
+    if process_id == 0 || process_id > i32::MAX as u32 {
+        return;
+    }
+    unsafe extern "C" {
+        fn kill(process_id: i32, signal: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    unsafe {
+        kill(-(process_id as i32), SIGKILL);
+    }
+}
+
+fn parse_rustc_json_diagnostics(stderr: &str) -> Vec<serde_json::Value> {
+    let mut diagnostics = Vec::new();
+    for line in stderr.lines() {
+        if diagnostics.len() >= MAX_TOOL_DIAGNOSTICS {
+            break;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let message = if value.get("reason").is_some() {
+            // cargo --message-format=json wraps rustc diagnostics.
+            if value["reason"] != "compiler-message" {
+                continue;
+            }
+            &value["message"]
+        } else {
+            &value
+        };
+        if message.get("level").is_none() {
+            continue;
+        }
+        let spans = message
+            .get("spans")
+            .and_then(serde_json::Value::as_array)
+            .map(|spans| {
+                spans
+                    .iter()
+                    .take(8)
+                    .map(|span| {
+                        serde_json::json!({
+                            "file_name":span["file_name"],
+                            "line_start":span["line_start"],
+                            "column_start":span["column_start"],
+                            "line_end":span["line_end"],
+                            "column_end":span["column_end"],
+                            "is_primary":span["is_primary"]
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        diagnostics.push(serde_json::json!({
+            "level": message["level"],
+            "code": message.get("code").and_then(|code| code.get("code")).cloned().unwrap_or(serde_json::Value::Null),
+            "message": message["message"].as_str().unwrap_or("").chars().take(512).collect::<String>(),
+            "spans": spans
+        }));
+    }
+    diagnostics
+}
+
+fn parse_tsc_diagnostics(stderr: &str) -> Vec<serde_json::Value> {
+    let mut diagnostics = Vec::new();
+    for line in stderr.lines() {
+        if diagnostics.len() >= MAX_TOOL_DIAGNOSTICS {
+            break;
+        }
+        let Some((location, rest)) = line.split_once("): ") else {
+            continue;
+        };
+        let Some((file_name, coordinates)) = location.rsplit_once('(') else {
+            continue;
+        };
+        let Some((line_start, column_start)) = coordinates.split_once(',') else {
+            continue;
+        };
+        let Some((severity, message)) = rest.split_once(": ") else {
+            continue;
+        };
+        diagnostics.push(serde_json::json!({
+            "file_name": file_name,
+            "line_start": line_start.parse::<u64>().ok(),
+            "column_start": column_start.parse::<u64>().ok(),
+            "severity": severity,
+            "message": message.chars().take(512).collect::<String>()
+        }));
+    }
+    diagnostics
+}
+
+fn parse_python_ast_diagnostics(stderr: &str) -> Vec<serde_json::Value> {
+    let mut diagnostics = Vec::new();
+    let mut location: Option<(String, Option<u64>)> = None;
+    for line in stderr.lines() {
+        if diagnostics.len() >= MAX_TOOL_DIAGNOSTICS {
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("File \"") {
+            if let Some((file_name, tail)) = rest.split_once('"') {
+                let line_start = tail
+                    .split_once("line ")
+                    .and_then(|(_, number)| number.split(',').next())
+                    .and_then(|number| number.trim().parse::<u64>().ok());
+                location = Some((file_name.to_string(), line_start));
+            }
+        } else if let Some((kind, message)) = trimmed.split_once(": ") {
+            if matches!(kind, "SyntaxError" | "IndentationError" | "TabError") {
+                diagnostics.push(serde_json::json!({
+                    "file_name": location.as_ref().map(|(file_name, _)| file_name.clone()),
+                    "line_start": location.as_ref().and_then(|(_, line_start)| *line_start),
+                    "severity": "error",
+                    "code": kind,
+                    "message": message.chars().take(512).collect::<String>()
+                }));
+            }
+        }
+    }
+    diagnostics
+}
+
+fn parse_go_diagnostics(stderr: &str) -> Vec<serde_json::Value> {
+    let mut diagnostics = Vec::new();
+    for line in stderr.lines() {
+        if diagnostics.len() >= MAX_TOOL_DIAGNOSTICS {
+            break;
+        }
+        let trimmed = line.trim();
+        let (drive_prefix, rest) = if trimmed.len() > 2 && trimmed.as_bytes()[1] == b':' {
+            trimmed.split_at(2)
+        } else {
+            ("", trimmed)
+        };
+        let mut parts = rest.splitn(4, ':');
+        let (Some(file), Some(line_start), Some(column_start), Some(message)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(line_start), Ok(column_start)) =
+            (line_start.parse::<u64>(), column_start.parse::<u64>())
+        else {
+            continue;
+        };
+        if file.is_empty() || message.trim().is_empty() {
+            continue;
+        }
+        diagnostics.push(serde_json::json!({
+            "file_name": format!("{drive_prefix}{file}"),
+            "line_start": line_start,
+            "column_start": column_start,
+            "severity": "error",
+            "message": message.trim().chars().take(512).collect::<String>()
+        }));
+    }
+    diagnostics
+}
+
+fn tool_diagnostics(name: &str, stderr: &str) -> serde_json::Value {
+    let (format, items) = match name {
+        "rustc" => ("rustc-json", parse_rustc_json_diagnostics(stderr)),
+        "tsc" => ("tsc-text", parse_tsc_diagnostics(stderr)),
+        "python" => ("python-ast", parse_python_ast_diagnostics(stderr)),
+        "go" => ("go-text", parse_go_diagnostics(stderr)),
+        _ => ("none", Vec::new()),
+    };
+    serde_json::json!({"format":format,"items":items})
+}
+
+fn tool_command_record(
+    name: &str,
+    arguments: &[String],
+    working_directory: &Path,
+    outcome: &ToolCommandOutcome,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name":name,
+        "args":arguments,
+        "executable":outcome.executable.to_string_lossy(),
+        "working_directory":working_directory.to_string_lossy(),
+        "exit_code":outcome.exit_code,
+        "success":outcome.success,
+        "timed_out":outcome.timed_out,
+        "duration_ms":outcome.duration.as_millis() as u64,
+        "stdout":outcome.stdout,
+        "stderr":outcome.stderr,
+        "stdout_truncated":outcome.stdout_truncated,
+        "stderr_truncated":outcome.stderr_truncated,
+        "diagnostics":tool_diagnostics(name, &outcome.stderr)
+    })
+}
+
+fn missing_tool_record(
+    name: &str,
+    arguments: &[String],
+    working_directory: &Path,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name":name,
+        "args":arguments,
+        "executable":null,
+        "working_directory":working_directory.to_string_lossy(),
+        "exit_code":null,
+        "success":false,
+        "timed_out":false,
+        "error":"executable was not found on PATH",
+        "diagnostics":{"format":"none","items":[]}
+    })
+}
+
+fn failed_tool_record(
+    name: &str,
+    arguments: &[String],
+    working_directory: &Path,
+    error: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name":name,
+        "args":arguments,
+        "executable":null,
+        "working_directory":working_directory.to_string_lossy(),
+        "exit_code":null,
+        "success":false,
+        "timed_out":false,
+        "error":error,
+        "diagnostics":{"format":"none","items":[]}
+    })
+}
+
+fn execution_policy_value(
+    run: bool,
+    allow_execution: bool,
+    confirmation: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "policy":"fixed-command",
+        "consent":{
+            "run":run,
+            "allow_execution":allow_execution,
+            "confirmation":confirmation
+        },
+        "exact_executable_path":true,
+        "argument_vector":"structured; no shell",
+        "working_directory":"the generated target directory",
+        "environment":"allowlisted: toolchain variables plus per-invocation TEMP/TMP and a minimal PATH",
+        "timeout_ms":TOOL_EXECUTION_TIMEOUT.as_millis() as u64,
+        "output_limit_bytes":MAX_TOOL_OUTPUT_BYTES,
+        "process_tree_termination":if cfg!(windows) {
+            "taskkill /T on timeout, then child kill"
+        } else {
+            "process group SIGKILL on timeout for non-interactive runs; child kill otherwise"
+        },
+        "resource_limits":"wall-clock timeout and output size only; CPU and memory quotas are not enforced",
+        "diagnostics":"rustc JSON diagnostics are parsed; tsc, Python and Go text diagnostics are parsed where structured"
+    })
+}
+
 fn run_validate(
     path: &Path,
     json: bool,
@@ -1934,7 +2891,8 @@ fn run_validate(
     let frontend_present = frontend.join("package.json").is_file();
     let python_backend_present = targets.python_backend_present;
     let rust_backend_present = !targets.rust_models.is_empty();
-    let backend_present = python_backend_present || rust_backend_present;
+    let go_backend_present = targets.go_backend_present;
+    let backend_present = python_backend_present || rust_backend_present || go_backend_present;
     let node = if frontend_present {
         version_of("node", "--version")
     } else {
@@ -1954,45 +2912,40 @@ fn run_validate(
     let test_status = "not-run".to_string();
     let mut commands = Vec::<serde_json::Value>::new();
     if run {
-        if confirmation != Some("UNIVERSAL-VALIDATE-CONFIRMED") {
+        if confirmation != Some(VALIDATE_CONFIRMATION) {
             return Err((
                 EXIT_INVALID_ARGUMENT,
-                "--confirm UNIVERSAL-VALIDATE-CONFIRMED is required for validation execution"
-                    .to_string(),
+                format!("--confirm {VALIDATE_CONFIRMATION} is required for validation execution"),
             ));
         }
         if frontend_present {
-            let output = std::process::Command::new("tsc")
-                .arg("--noEmit")
-                .arg("-p")
-                .arg("tsconfig.json")
-                .current_dir(&frontend)
-                .output();
-            match output {
-                Ok(output) => {
+            let arguments = vec![
+                "--noEmit".to_string(),
+                "-p".to_string(),
+                "tsconfig.json".to_string(),
+            ];
+            let outcome = run_tool_command(&ToolCommandSpec {
+                program: "tsc",
+                arguments: arguments.clone(),
+                working_directory: &frontend,
+                timeout: TOOL_EXECUTION_TIMEOUT,
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            });
+            match outcome {
+                Ok(outcome) => {
                     build_status = merge_build_status(
                         &build_status,
-                        if output.status.success() {
-                            "passed".to_string()
-                        } else {
-                            "failed".to_string()
-                        },
+                        if outcome.success { "passed" } else { "failed" },
                     );
-                    commands.push(serde_json::json!({
-                        "name":"tsc",
-                        "args":["--noEmit","-p","tsconfig.json"],
-                        "exit_code":output.status.code(),
-                        "stdout":String::from_utf8_lossy(&output.stdout).trim(),
-                        "stderr":String::from_utf8_lossy(&output.stderr).trim()
-                    }));
+                    commands.push(tool_command_record("tsc", &arguments, &frontend, &outcome));
                 }
-                Err(error) => {
+                Err(ToolCommandError::Missing) => {
                     build_status = merge_build_status(&build_status, "toolchain-missing");
-                    commands.push(serde_json::json!({
-                        "name":"tsc",
-                        "args":["--noEmit","-p","tsconfig.json"],
-                        "error":error.to_string()
-                    }));
+                    commands.push(missing_tool_record("tsc", &arguments, &frontend));
+                }
+                Err(ToolCommandError::Failed(error)) => {
+                    build_status = merge_build_status(&build_status, "failed");
+                    commands.push(failed_tool_record("tsc", &arguments, &frontend, &error));
                 }
             }
         }
@@ -2031,18 +2984,23 @@ fn run_validate(
             ));
             std::fs::create_dir(&temporary_output)
                 .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
-            let output = std::process::Command::new("rustc")
-                .args([
-                    "--edition=2021",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "--crate-name=universal_validation",
-                    "--out-dir",
-                ])
-                .arg(&temporary_output)
-                .arg(rust_model_name)
-                .current_dir(rust_model_directory)
-                .output();
+            let arguments = vec![
+                "--edition=2021".to_string(),
+                "--crate-type=lib".to_string(),
+                "--emit=metadata".to_string(),
+                "--crate-name=universal_validation".to_string(),
+                "--error-format=json".to_string(),
+                "--out-dir".to_string(),
+                temporary_output.to_string_lossy().into_owned(),
+                rust_model_name_display.clone(),
+            ];
+            let outcome = run_tool_command(&ToolCommandSpec {
+                program: "rustc",
+                arguments,
+                working_directory: rust_model_directory,
+                timeout: TOOL_EXECUTION_TIMEOUT,
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            });
             let cleanup = std::fs::remove_dir_all(&temporary_output);
             if let Err(error) = cleanup {
                 return Err((
@@ -2053,66 +3011,135 @@ fn run_validate(
                     ),
                 ));
             }
-            match output {
-                Ok(output) => {
+            let recorded_arguments = vec![
+                "--edition=2021".to_string(),
+                "--crate-type=lib".to_string(),
+                "--emit=metadata".to_string(),
+                "--crate-name=universal_validation".to_string(),
+                "--error-format=json".to_string(),
+                "--out-dir".to_string(),
+                "<temporary-directory>".to_string(),
+                rust_model_name_display.clone(),
+            ];
+            match outcome {
+                Ok(outcome) => {
                     build_status = merge_build_status(
                         &build_status,
-                        if output.status.success() {
-                            "passed"
-                        } else {
-                            "failed"
-                        },
+                        if outcome.success { "passed" } else { "failed" },
                     );
-                    commands.push(serde_json::json!({
-                        "name":"rustc",
-                        "target":rust_model_target,
-                        "args":["--edition=2021","--crate-type=lib","--emit=metadata","--crate-name=universal_validation","--out-dir","<temporary-directory>",rust_model_name_display],
-                        "exit_code":output.status.code(),
-                        "stdout":String::from_utf8_lossy(&output.stdout).trim(),
-                        "stderr":String::from_utf8_lossy(&output.stderr).trim()
-                    }));
+                    let mut record = tool_command_record(
+                        "rustc",
+                        &recorded_arguments,
+                        rust_model_directory,
+                        &outcome,
+                    );
+                    record["target"] = serde_json::json!(rust_model_target);
+                    commands.push(record);
                 }
-                Err(error) => {
+                Err(ToolCommandError::Missing) => {
                     build_status = merge_build_status(&build_status, "toolchain-missing");
-                    commands.push(serde_json::json!({
-                        "name":"rustc",
-                        "target":rust_model_target,
-                        "args":["--edition=2021","--crate-type=lib","--emit=metadata","--crate-name=universal_validation","--out-dir","<temporary-directory>",rust_model_name_display],
-                        "error":error.to_string()
-                    }));
+                    let mut record =
+                        missing_tool_record("rustc", &recorded_arguments, rust_model_directory);
+                    record["target"] = serde_json::json!(rust_model_target);
+                    commands.push(record);
+                }
+                Err(ToolCommandError::Failed(error)) => {
+                    build_status = merge_build_status(&build_status, "failed");
+                    let mut record = failed_tool_record(
+                        "rustc",
+                        &recorded_arguments,
+                        rust_model_directory,
+                        &error,
+                    );
+                    record["target"] = serde_json::json!(rust_model_target);
+                    commands.push(record);
                 }
             }
         }
         if python_backend_present {
-            let output = std::process::Command::new("python")
-                .args(["-I", "-B", "-c", PYTHON_AST_VALIDATION, "backend"])
-                .current_dir(path)
-                .output();
-            match output {
-                Ok(output) => {
+            let arguments = vec![
+                "-I".to_string(),
+                "-B".to_string(),
+                "-c".to_string(),
+                PYTHON_AST_VALIDATION.to_string(),
+                "backend".to_string(),
+            ];
+            let outcome = run_tool_command(&ToolCommandSpec {
+                program: "python",
+                arguments: arguments.clone(),
+                working_directory: path,
+                timeout: TOOL_EXECUTION_TIMEOUT,
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            });
+            let recorded_arguments = vec![
+                "-I".to_string(),
+                "-B".to_string(),
+                "-c".to_string(),
+                "<fixed-ast-syntax-check>".to_string(),
+                "backend".to_string(),
+            ];
+            match outcome {
+                Ok(outcome) => {
                     build_status = merge_build_status(
                         &build_status,
-                        if output.status.success() {
-                            "passed".to_string()
-                        } else {
-                            "failed".to_string()
-                        },
+                        if outcome.success { "passed" } else { "failed" },
                     );
-                    commands.push(serde_json::json!({
-                        "name":"python",
-                        "args":["-I","-B","-c","<fixed-ast-syntax-check>","backend"],
-                        "exit_code":output.status.code(),
-                        "stdout":String::from_utf8_lossy(&output.stdout).trim(),
-                        "stderr":String::from_utf8_lossy(&output.stderr).trim()
-                    }));
+                    commands.push(tool_command_record(
+                        "python",
+                        &recorded_arguments,
+                        path,
+                        &outcome,
+                    ));
                 }
-                Err(error) => {
+                Err(ToolCommandError::Missing) => {
                     build_status = merge_build_status(&build_status, "toolchain-missing");
-                    commands.push(serde_json::json!({
-                        "name":"python",
-                        "args":["-I","-B","-c","<fixed-ast-syntax-check>","backend"],
-                        "error":error.to_string()
-                    }));
+                    commands.push(missing_tool_record("python", &recorded_arguments, path));
+                }
+                Err(ToolCommandError::Failed(error)) => {
+                    build_status = merge_build_status(&build_status, "failed");
+                    commands.push(failed_tool_record(
+                        "python",
+                        &recorded_arguments,
+                        path,
+                        &error,
+                    ));
+                }
+            }
+        }
+        if go_backend_present {
+            let arguments = vec!["build".to_string(), "./...".to_string()];
+            let outcome = run_tool_command(&ToolCommandSpec {
+                program: "go",
+                arguments: arguments.clone(),
+                working_directory: &path.join("backend"),
+                timeout: TOOL_EXECUTION_TIMEOUT,
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            });
+            match outcome {
+                Ok(outcome) => {
+                    build_status = merge_build_status(
+                        &build_status,
+                        if outcome.success { "passed" } else { "failed" },
+                    );
+                    commands.push(tool_command_record(
+                        "go",
+                        &arguments,
+                        &path.join("backend"),
+                        &outcome,
+                    ));
+                }
+                Err(ToolCommandError::Missing) => {
+                    build_status = merge_build_status(&build_status, "toolchain-missing");
+                    commands.push(missing_tool_record("go", &arguments, &path.join("backend")));
+                }
+                Err(ToolCommandError::Failed(error)) => {
+                    build_status = merge_build_status(&build_status, "failed");
+                    commands.push(failed_tool_record(
+                        "go",
+                        &arguments,
+                        &path.join("backend"),
+                        &error,
+                    ));
                 }
             }
         }
@@ -2145,6 +3172,7 @@ fn run_validate(
         "backend_present": backend_present,
         "rust_backend_present": rust_backend_present,
         "python_backend_present": python_backend_present,
+        "go_backend_present": go_backend_present,
         "toolchains": {
             "rust": if rust_backend_present {
                 version_of("rustc", "--version")
@@ -2153,9 +3181,15 @@ fn run_validate(
             },
             "node":node,
             "npm":npm,
-            "python":python
+            "python":python,
+            "go": if go_backend_present {
+                version_of("go", "version")
+            } else {
+                Some("not-required".to_string())
+            }
         },
         "commands": commands,
+        "execution": execution_policy_value(run, allow_execution, confirmation),
         "message": if run && checks_found {
             "Fixed compile checks were run after explicit confirmation; application tests were not run."
         } else if run {
@@ -2182,6 +3216,7 @@ fn run_validate(
 struct OutputValidationTargets {
     python_backend_present: bool,
     rust_models: Vec<std::path::PathBuf>,
+    go_backend_present: bool,
 }
 
 fn output_validation_targets(path: &Path) -> OutputValidationTargets {
@@ -2195,9 +3230,11 @@ fn output_validation_targets(path: &Path) -> OutputValidationTargets {
     .into_iter()
     .filter(|model| model.is_file())
     .collect();
+    let go_backend_present = backend.join("go.mod").is_file();
     OutputValidationTargets {
         python_backend_present,
         rust_models,
+        go_backend_present,
     }
 }
 
@@ -2280,6 +3317,73 @@ fn format_toolchain_report(value: &serde_json::Value) -> Result<String, (i32, St
                     lines.push(format!("    identity: unavailable - {diagnostic}"));
                 }
             }
+            if let Some(classification) = command
+                .get("classification")
+                .and_then(serde_json::Value::as_str)
+            {
+                lines.push(format!("    classification: {classification}"));
+            }
+            if command
+                .get("binary")
+                .and_then(|binary| binary.get("status"))
+                .and_then(serde_json::Value::as_str)
+                == Some("inspected")
+            {
+                if let Some(binary) = command.get("binary") {
+                    let format = binary
+                        .get("format")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let architecture = binary
+                        .get("architecture")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let compatibility = binary
+                        .get("platform")
+                        .and_then(|platform| platform.get("status"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    lines.push(format!(
+                        "    binary: {format}/{architecture} ({compatibility})"
+                    ));
+                }
+            }
+            if command
+                .get("provenance")
+                .and_then(|provenance| provenance.get("confidence"))
+                .and_then(serde_json::Value::as_str)
+                != Some("not-determined")
+            {
+                if let Some(kind) = command
+                    .get("provenance")
+                    .and_then(|provenance| provenance.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    lines.push(format!("    provenance: {kind} (inferred from path)"));
+                }
+            }
+            if command_status == "detected" {
+                if let Some(runtime) = command.get("runtime_sdk") {
+                    if let (Some(kind), Some(path)) = (
+                        runtime.get("kind").and_then(serde_json::Value::as_str),
+                        runtime.get("path").and_then(serde_json::Value::as_str),
+                    ) {
+                        lines.push(format!("    runtime/SDK: {kind} at {path}"));
+                    }
+                }
+                if let Some(capabilities) = command
+                    .get("capabilities")
+                    .and_then(serde_json::Value::as_array)
+                    .filter(|capabilities| !capabilities.is_empty())
+                {
+                    let capabilities = capabilities
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!("    capabilities: {capabilities}"));
+                }
+            }
             if let Some(reason) = command.get("reason").and_then(serde_json::Value::as_str) {
                 lines.push(format!("    note: {reason}"));
             }
@@ -2304,6 +3408,13 @@ fn format_toolchain_report(value: &serde_json::Value) -> Result<String, (i32, St
             }
         }
     }
+    lines.push(
+        "Identity policy: SHA-256 fingerprints identify file contents; publisher signatures are not verified."
+            .to_string(),
+    );
+    lines.push(
+        "Installation: unavailable; no trustworthy installer source is configured.".to_string(),
+    );
     Ok(lines.join("\n"))
 }
 
@@ -2311,39 +3422,95 @@ fn toolchains_value() -> serde_json::Value {
     let toolchains = toolchain_report();
     serde_json::json!({
         "schema_version": 1,
+        "platform": {
+            "os": std::env::consts::OS,
+            "architecture": std::env::consts::ARCH,
+            "family": std::env::consts::FAMILY,
+            "executable_suffix": std::env::consts::EXE_SUFFIX
+        },
+        "fingerprint_policy": {
+            "algorithm": "sha256",
+            "subject": "executable file contents",
+            "publisher_signature": "not-verified",
+            "max_bytes": MAX_TOOLCHAIN_IDENTITY_BYTES,
+            "note": "A content fingerprint identifies a file; it does not establish who published it."
+        },
+        "capability_policy": "Capabilities describe what each tool can do. UNIVERSAL invokes only the fixed validation commands documented in docs/TOOLCHAINS.md.",
+        "installation": toolchain_installation_status(),
         "rust": toolchains["rust"]["commands"]["rustc"]["version"],
         "node": toolchains["javascript_typescript"]["commands"]["node"]["version"],
         "npm": toolchains["javascript_typescript"]["commands"]["npm"]["version"],
         "python": toolchains["python"]["commands"]["python"]["version"],
+        "go": toolchains["go"]["commands"]["go"]["version"],
         "toolchains": toolchains
     })
 }
 
+fn toolchain_installation_status() -> serde_json::Value {
+    serde_json::json!({
+        "status":"unavailable",
+        "reason":"No trustworthy installer can be built in this environment: there is no network or package-registry access, and no pinned official release metadata with checksums or signatures is configured or verified.",
+        "required_controls":[
+            "official source metadata with pinned versions",
+            "download checksum and publisher signature verification",
+            "archive path-traversal defense and safe extraction",
+            "atomic install with rollback and version coexistence",
+            "explicit per-toolchain confirmation",
+            "user-local install by default, PATH changes only with consent",
+            "no arbitrary shell script execution",
+            "audit log with provenance"
+        ],
+        "owner_action":"Provide pinned official release metadata plus checksums/signatures for each toolchain (or approve a trusted package-manager integration), then approve the installer design before implementation."
+    })
+}
+
 fn probe_toolchain(commands: &[(&str, &str)]) -> serde_json::Value {
-    let commands = commands
-        .iter()
-        .map(|(name, argument)| {
-            let result = if *name == "npm" {
-                probe_npm_version(argument)
-            } else if *name == "xcodebuild" {
-                probe_xcodebuild(argument)
-            } else {
-                probe_version(name, argument)
-            };
-            ((*name).to_string(), result)
-        })
-        .collect::<BTreeMap<_, _>>();
-    let status = if commands
+    // Bounded concurrency: at most four probes run at once, and results are
+    // collected into a BTreeMap so the report order never depends on timing.
+    let parallelism = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, MAX_TOOLCHAIN_PROBES_IN_FLIGHT);
+    let mut probed = BTreeMap::new();
+    for chunk in commands.chunks(parallelism) {
+        let results = std::thread::scope(|scope| {
+            let handles = chunk
+                .iter()
+                .map(|(name, argument)| {
+                    scope.spawn(move || {
+                        let name = *name;
+                        let report = std::panic::catch_unwind(|| probe_command(name, argument))
+                            .unwrap_or_else(|_| {
+                                serde_json::json!({
+                                    "status":"probe-failed",
+                                    "version":null,
+                                    "diagnostic":"toolchain probe panicked"
+                                })
+                            });
+                        (name.to_string(), report)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        });
+        for (name, mut report) in results {
+            enrich_toolchain_command(&name, &mut report);
+            probed.insert(name, report);
+        }
+    }
+    let status = if probed
         .values()
         .any(|command| command["status"] == "detected")
     {
         "detected"
-    } else if commands
+    } else if probed
         .values()
         .any(|command| command["status"] == "probe-failed")
     {
         "probe-failed"
-    } else if commands
+    } else if probed
         .values()
         .any(|command| command["status"] == "version-unavailable")
     {
@@ -2351,7 +3518,533 @@ fn probe_toolchain(commands: &[(&str, &str)]) -> serde_json::Value {
     } else {
         "not-detected"
     };
-    serde_json::json!({"status":status,"commands":commands})
+    serde_json::json!({"status":status,"commands":probed})
+}
+
+fn probe_command(name: &str, argument: &str) -> serde_json::Value {
+    if name == "npm" {
+        probe_npm_version(argument)
+    } else if name == "xcodebuild" {
+        probe_xcodebuild(argument)
+    } else {
+        probe_version(name, argument)
+    }
+}
+
+fn classify_probe_status(status: &str) -> &'static str {
+    match status {
+        "detected" => "installed",
+        "not-detected" => "not-installed",
+        "probe-failed" => "probe-error",
+        "version-unavailable" => "installed-version-unknown",
+        "platform-unavailable" => "platform-unavailable",
+        "not-probed" => "not-probed",
+        _ => "unknown",
+    }
+}
+
+fn enrich_toolchain_command(name: &str, report: &mut serde_json::Value) {
+    let Some(object) = report.as_object_mut() else {
+        return;
+    };
+    let status = object
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    object.insert(
+        "classification".to_string(),
+        serde_json::json!(classify_probe_status(&status)),
+    );
+    let executable = object
+        .get("executable_identity")
+        .and_then(|identity| identity.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from);
+    object.insert(
+        "binary".to_string(),
+        executable_binary_details(executable.as_deref()),
+    );
+    if let Some(entry_point) = object
+        .get("tool_entry_point")
+        .and_then(|identity| identity.get("path"))
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
+    {
+        object.insert(
+            "tool_entry_point_binary".to_string(),
+            executable_binary_details(Some(&entry_point)),
+        );
+    }
+    object.insert(
+        "provenance".to_string(),
+        executable_provenance(executable.as_deref()),
+    );
+    object.insert(
+        "runtime_sdk".to_string(),
+        runtime_sdk(name, executable.as_deref()),
+    );
+    object.insert(
+        "capabilities".to_string(),
+        serde_json::json!(toolchain_capabilities(name)),
+    );
+    object.insert(
+        "publisher_signature".to_string(),
+        serde_json::json!({
+            "status":"not-verified",
+            "note":"The SHA-256 fingerprint identifies file contents; it is not a publisher signature."
+        }),
+    );
+}
+
+fn executable_binary_details(executable: Option<&Path>) -> serde_json::Value {
+    let Some(executable) = executable else {
+        return serde_json::json!({
+            "status":"unavailable",
+            "format":null,
+            "architecture":null,
+            "platform":platform_compatibility("unknown", "unknown"),
+            "detail":"no executable path was resolved"
+        });
+    };
+    match inspect_executable_format(executable) {
+        Ok((format, architecture, detail)) => serde_json::json!({
+            "status":"inspected",
+            "format":format,
+            "architecture":architecture,
+            "platform":platform_compatibility(format, architecture),
+            "detail":detail
+        }),
+        Err(error) => serde_json::json!({
+            "status":"unavailable",
+            "format":null,
+            "architecture":null,
+            "platform":platform_compatibility("unknown", "unknown"),
+            "detail":error.to_string()
+        }),
+    }
+}
+
+fn inspect_executable_format(path: &Path) -> io::Result<(&'static str, &'static str, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 64];
+    let read = file.read(&mut header)?;
+    let header = &header[..read];
+    if header.starts_with(b"MZ") {
+        if header.len() < 0x40 {
+            return Ok(("pe", "unknown", "truncated DOS header".to_string()));
+        }
+        let offset =
+            u32::from_le_bytes([header[0x3c], header[0x3d], header[0x3e], header[0x3f]]) as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut pe = [0u8; 6];
+        file.read_exact(&mut pe)?;
+        if &pe[..4] != b"PE\0\0" {
+            return Ok((
+                "unknown",
+                "unknown",
+                "MZ header without a PE signature".to_string(),
+            ));
+        }
+        let machine = u16::from_le_bytes([pe[4], pe[5]]);
+        let architecture = match machine {
+            0x8664 => "x86_64",
+            0x014c => "x86",
+            0xaa64 => "aarch64",
+            0x01c4 => "arm",
+            0x0200 => "ia64",
+            _ => "unknown",
+        };
+        return Ok(("pe", architecture, format!("PE machine 0x{machine:04x}")));
+    }
+    if header.starts_with(b"\x7fELF") {
+        if header.len() < 20 {
+            return Ok(("elf", "unknown", "truncated ELF header".to_string()));
+        }
+        let class = match header[4] {
+            1 => "ELF32",
+            2 => "ELF64",
+            _ => "ELF?",
+        };
+        let little_endian = header[5] == 1;
+        let machine = if little_endian {
+            u16::from_le_bytes([header[18], header[19]])
+        } else {
+            u16::from_be_bytes([header[18], header[19]])
+        };
+        let architecture = match machine {
+            0x3e => "x86_64",
+            0x03 => "x86",
+            0xb7 => "aarch64",
+            0x28 => "arm",
+            _ => "unknown",
+        };
+        let endianness = if little_endian {
+            "little-endian"
+        } else {
+            "big-endian"
+        };
+        return Ok((
+            "elf",
+            architecture,
+            format!("{class} {endianness} machine 0x{machine:04x}"),
+        ));
+    }
+    if header.len() >= 8
+        && matches!(
+            header[..4],
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+        )
+    {
+        let little_endian = matches!(
+            header[..4],
+            [0xce, 0xfa, 0xed, 0xfe] | [0xcf, 0xfa, 0xed, 0xfe]
+        );
+        let cpu = if little_endian {
+            u32::from_le_bytes([header[4], header[5], header[6], header[7]])
+        } else {
+            u32::from_be_bytes([header[4], header[5], header[6], header[7]])
+        };
+        let architecture = match cpu {
+            7 => "x86",
+            0x0100_0007 => "x86_64",
+            12 => "arm",
+            0x0100_000c => "aarch64",
+            _ => "unknown",
+        };
+        return Ok(("macho", architecture, format!("Mach-O cputype 0x{cpu:08x}")));
+    }
+    if header.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
+        return Ok((
+            "macho",
+            "universal",
+            "0xcafebabe container (Mach-O universal binary or Java class)".to_string(),
+        ));
+    }
+    if header.starts_with(b"#!") {
+        let interpreter = String::from_utf8_lossy(header)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(160)
+            .collect::<String>();
+        return Ok(("script", "interpreter", format!("shebang {interpreter}")));
+    }
+    let leading = header
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((
+        "unknown",
+        "unknown",
+        format!("unrecognized header {leading}"),
+    ))
+}
+
+fn platform_compatibility(format: &str, architecture: &str) -> serde_json::Value {
+    let host_os = std::env::consts::OS;
+    let host_arch = std::env::consts::ARCH;
+    let os_compatible = match format {
+        "pe" => Some(host_os == "windows"),
+        "elf" => Some(matches!(host_os, "linux" | "android" | "freebsd")),
+        "macho" => Some(matches!(host_os, "macos" | "ios")),
+        _ => None,
+    };
+    let architecture_compatible = architecture == host_arch || architecture == "universal";
+    let status = match format {
+        "script" => "interpreter",
+        "unknown" => "unknown",
+        _ => match os_compatible {
+            Some(false) => "incompatible",
+            _ if architecture == "unknown" => "unknown",
+            _ if architecture_compatible => "native",
+            _ => "emulated-or-incompatible",
+        },
+    };
+    serde_json::json!({
+        "host_os":host_os,
+        "host_arch":host_arch,
+        "status":status
+    })
+}
+
+fn executable_provenance(executable: Option<&Path>) -> serde_json::Value {
+    let Some(executable) = executable else {
+        return serde_json::json!({
+            "kind":"unknown",
+            "confidence":"not-determined",
+            "evidence":null,
+            "note":"No executable path was resolved. Publisher identity is not verified."
+        });
+    };
+    let path = executable
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let (kind, evidence) = if path.contains("/.rustup/toolchains/") {
+        ("rustup", ".rustup/toolchains")
+    } else if path.contains("/.cargo/bin/") {
+        ("cargo-bin", ".cargo/bin")
+    } else if path.contains("/nvm/") {
+        ("nvm", "nvm")
+    } else if path.contains("/fnm/") {
+        ("fnm", "fnm")
+    } else if path.contains("/volta/") {
+        ("volta", "volta")
+    } else if path.contains("/scoop/") {
+        ("scoop", "scoop")
+    } else if path.contains("/chocolatey/") {
+        ("chocolatey", "chocolatey")
+    } else if path.contains("/winget/") || path.contains("/windowsapps/") {
+        ("winget-or-store", "winget/WindowsApps")
+    } else if path.contains("/.pyenv/") {
+        ("pyenv", ".pyenv")
+    } else if path.contains("/anaconda")
+        || path.contains("/miniconda")
+        || path.contains("/miniforge")
+    {
+        ("conda", "conda installation")
+    } else if path.contains("/opt/homebrew/")
+        || path.contains("/usr/local/cellar/")
+        || path.contains("/home/linuxbrew/")
+    {
+        ("homebrew", "Homebrew prefix")
+    } else if path.contains("/program files/nodejs/") {
+        ("node-official-installer", "Program Files/nodejs")
+    } else if path.contains("/.dotnet/") || path.contains("/program files/dotnet/") {
+        ("dotnet-install", ".dotnet or Program Files/dotnet")
+    } else if path.contains("/go/bin/") || path.contains("/go1.") {
+        ("go-distribution", "Go installation directory")
+    } else if path.contains("/jdk") || path.contains("/jvm/") || path.contains("/java/") {
+        ("jdk-distribution", "JDK installation directory")
+    } else if path.contains("/xcode") || path.contains("/developer/") {
+        ("apple-xcode", "Xcode/Developer directory")
+    } else if path.contains("/python3") || path.contains("/python/") {
+        ("python-installation", "Python installation directory")
+    } else {
+        ("unknown", "no recognized installation-manager marker")
+    };
+    serde_json::json!({
+        "kind":kind,
+        "confidence":"inferred-from-executable-path",
+        "evidence":evidence,
+        "note":"Path-based inference only. Publisher identity and signatures are not verified."
+    })
+}
+
+fn runtime_sdk(name: &str, executable: Option<&Path>) -> serde_json::Value {
+    let environment = |key: &str| {
+        std::env::var_os(key).map(|value| PathBuf::from(value).to_string_lossy().into_owned())
+    };
+    let executable_path = executable.map(|path| path.to_string_lossy().into_owned());
+    let entry = |kind: &str, path: Option<String>, source: &str| match path {
+        Some(path) => serde_json::json!({"kind":kind,"path":path,"source":source}),
+        None => serde_json::Value::Null,
+    };
+    match name {
+        "npm" => entry(
+            "node-runtime",
+            executable_path,
+            "executable of the npm entry point",
+        ),
+        "node" => entry("node-runtime", executable_path, "self"),
+        "python" | "python3" => entry("python-interpreter", executable_path, "self"),
+        "go" => {
+            let inferred = executable
+                .and_then(|path| path.parent())
+                .and_then(|bin| bin.parent())
+                .map(|root| root.to_string_lossy().into_owned());
+            entry(
+                "go-sdk",
+                environment("GOROOT").or(inferred),
+                "GOROOT or inferred from the go executable",
+            )
+        }
+        "java" | "javac" | "gradle" | "kotlinc" => entry(
+            "jvm-sdk",
+            environment("JAVA_HOME")
+                .or_else(|| environment("GRADLE_HOME"))
+                .or_else(|| environment("KOTLIN_HOME")),
+            "JAVA_HOME/GRADLE_HOME/KOTLIN_HOME",
+        ),
+        "dotnet" => entry("dotnet-sdk", environment("DOTNET_ROOT"), "DOTNET_ROOT"),
+        "swift" | "swiftc" | "xcodebuild" => entry(
+            "apple-sdk",
+            environment("DEVELOPER_DIR").or_else(|| environment("SDKROOT")),
+            "DEVELOPER_DIR/SDKROOT",
+        ),
+        "dart" => entry(
+            "dart-sdk",
+            environment("FLUTTER_ROOT").or_else(|| {
+                executable
+                    .and_then(|path| path.parent())
+                    .and_then(|bin| bin.parent())
+                    .map(|root| root.to_string_lossy().into_owned())
+            }),
+            "FLUTTER_ROOT or inferred from the dart executable",
+        ),
+        "rustc" | "cargo" | "rustup" => entry(
+            "rust-toolchain",
+            environment("RUSTUP_HOME").or_else(|| environment("CARGO_HOME")),
+            "RUSTUP_HOME/CARGO_HOME",
+        ),
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn toolchain_capabilities(name: &str) -> Vec<&'static str> {
+    match name {
+        "rustc" => vec!["compile-rust", "validate-generated-rust"],
+        "cargo" => vec!["build-rust-workspace"],
+        "rustup" => vec!["manage-rust-toolchains"],
+        "node" => vec!["run-javascript-test-oracle"],
+        "npm" => vec!["manage-javascript-packages"],
+        "tsc" => vec!["typecheck-typescript-frontend"],
+        "python" | "python3" => vec!["ast-syntax-check-python", "run-python-test-oracle"],
+        "go" => vec!["build-go-backend", "run-go-test-oracle"],
+        "java" | "javac" => vec!["compile-java"],
+        "gradle" => vec!["build-java-kotlin-projects"],
+        "kotlinc" => vec!["compile-kotlin"],
+        "dotnet" => vec!["build-dotnet-projects"],
+        "swift" | "swiftc" => vec!["compile-swift"],
+        "xcodebuild" => vec!["build-apple-platform-projects"],
+        "dart" => vec!["run-dart-tools"],
+        "clang" | "clang++" | "gcc" | "g++" => vec!["compile-c-cpp"],
+        "cmake" => vec!["configure-c-cpp-builds"],
+        "ninja" => vec!["build-c-cpp-projects"],
+        _ => Vec::new(),
+    }
+}
+
+fn run_cache_stats(json: bool) -> Result<(), (i32, String)> {
+    let report = cache_report_value();
+    if json {
+        print_json(&report);
+        return Ok(());
+    }
+    println!("Cache statistics");
+    let plan_cache = &report["plan_cache"];
+    println!(
+        "  plan cache (persistent): {} entries, {} bytes (limits: {} entries / {} bytes)",
+        plan_cache["entries"],
+        plan_cache["bytes"],
+        plan_cache["max_entries"],
+        plan_cache["max_bytes"]
+    );
+    println!(
+        "  plan cache schema: v{} ({})",
+        plan_cache["schema_version"], plan_cache["schema_status"]
+    );
+    println!(
+        "  plan cache root: {}",
+        plan_cache["root"].as_str().unwrap_or("unavailable")
+    );
+    for snapshot in report["in_process"].as_array().into_iter().flatten() {
+        println!(
+            "  {}: {} entries, {} bytes, hits={}, misses={}, bypassed={}, evicted={}, corrupted={}",
+            snapshot["name"].as_str().unwrap_or("cache"),
+            snapshot["entries"],
+            snapshot["bytes"],
+            snapshot["hits"],
+            snapshot["misses"],
+            snapshot["bypassed"],
+            snapshot["evicted"],
+            snapshot["corrupted"]
+        );
+    }
+    println!(
+        "  note: in-memory counters belong to this process and start at zero for a CLI invocation."
+    );
+    Ok(())
+}
+
+fn cache_report_value() -> serde_json::Value {
+    let mut in_process = universal_application::cache_snapshots();
+    in_process.retain(|snapshot| !snapshot.persistent);
+    serde_json::json!({
+        "schema_version": 1,
+        "policy": {
+            "key_material": [
+                "file content digest",
+                "transitive dependency digests (whole-project fingerprint)",
+                "compiler version",
+                "IR schema version and IR version",
+                "frontend/backend plugin identity, version and bundle SHA-256 digest",
+                "target configuration",
+                "plugin API version",
+                "host OS and architecture",
+                "project name and output strategy (module output cache)"
+            ],
+            "integrity": "entries are digest-checked before reuse; corrupt entries are discarded",
+            "bounds": "entry and byte caps per cache with oldest-first eviction",
+            "schema": "cache keys and the persistent plan cache carry explicit schema versions"
+        },
+        "environment": universal_application::cache_environment(),
+        "in_process": in_process,
+        "in_process_note": "In-memory caches belong to the running process; a CLI invocation starts empty.",
+        "plan_cache": universal_application::plan_cache_snapshot()
+    })
+}
+
+fn run_cache_inspect(json: bool) -> Result<(), (i32, String)> {
+    let entries = universal_application::plan_cache_entries();
+    let snapshot = universal_application::plan_cache_snapshot();
+    let report = serde_json::json!({
+        "schema_version": 1,
+        "plan_cache": snapshot,
+        "entries": entries,
+    });
+    if json {
+        print_json(&report);
+        return Ok(());
+    }
+    println!(
+        "Plan cache: {} entries, {} bytes at {}",
+        snapshot.entries, snapshot.bytes, snapshot.root
+    );
+    for entry in entries.iter().take(50) {
+        println!(
+            "  {} ({} bytes, modified {})",
+            entry.plan_id, entry.bytes, entry.modified_unix_seconds
+        );
+    }
+    if entries.len() > 50 {
+        println!("  ... {} more entries", entries.len() - 50);
+    }
+    Ok(())
+}
+
+fn run_cache_clear(json: bool, confirmation: Option<&str>) -> Result<(), (i32, String)> {
+    if confirmation != Some(CACHE_CLEAR_CONFIRMATION) {
+        return Err((
+            EXIT_INVALID_ARGUMENT,
+            format!("--confirm {CACHE_CLEAR_CONFIRMATION} is required to clear caches"),
+        ));
+    }
+    let removed = universal_application::clear_plan_cache()
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    let report = serde_json::json!({
+        "ok": true,
+        "schema_version": 1,
+        "cleared_plan_cache_entries": removed,
+        "in_memory": "not-applicable: process-local caches are empty until work runs"
+    });
+    if json {
+        print_json(&report);
+    } else {
+        println!(
+            "Cleared {removed} persistent plan-cache entr{}.",
+            if removed == 1 { "y" } else { "ies" }
+        );
+    }
+    Ok(())
 }
 
 fn toolchain_report() -> serde_json::Value {
@@ -2362,6 +4055,7 @@ fn toolchain_report() -> serde_json::Value {
             "dart": dart["commands"]["dart"],
             "flutter": {
                 "status": "not-probed",
+                "classification": "not-probed",
                 "version": null,
                 "reason": "Version probing is skipped because first invocation may bootstrap SDK files."
             }
@@ -2394,14 +4088,20 @@ fn toolchain_report() -> serde_json::Value {
             ("node", "--version"),
             ("npm", "--version")
         ]),
+        "go": probe_toolchain(&[("go", "version")]),
         "dart_flutter": dart_flutter
     })
 }
 
 fn probe_version(program: &str, argument: &str) -> serde_json::Value {
     let executable = resolve_executable(program);
-    let output = match std::process::Command::new(program).arg(argument).output() {
-        Ok(output) => output,
+    let mut command = match &executable {
+        Some(executable) => std::process::Command::new(executable),
+        None => std::process::Command::new(program),
+    };
+    command.arg(argument);
+    let captured = match run_captured_command(command, TOOL_PROBE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES) {
+        Ok(captured) => captured,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return serde_json::json!({
                 "status":"not-detected",
@@ -2418,25 +4118,37 @@ fn probe_version(program: &str, argument: &str) -> serde_json::Value {
             })
         }
     };
-    if !output.status.success() {
-        let detail = if output.stderr.is_empty() {
-            String::from_utf8_lossy(&output.stdout)
+    if captured.timed_out {
+        return serde_json::json!({
+            "status":"probe-failed",
+            "version":null,
+            "diagnostic":"probe exceeded its time limit",
+            "executable_identity":executable_identity(executable.as_deref())
+        });
+    }
+    if !captured
+        .status
+        .as_ref()
+        .is_some_and(|status| status.success())
+    {
+        let detail = if captured.stderr.is_empty() {
+            String::from_utf8_lossy(&captured.stdout)
         } else {
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&captured.stderr)
         };
         let diagnostic = detail.trim().chars().take(256).collect::<String>();
         return serde_json::json!({
             "status":"probe-failed",
             "version":null,
-            "exit_code":output.status.code(),
+            "exit_code":captured.status.as_ref().and_then(|status| status.code()),
             "diagnostic":diagnostic,
             "executable_identity":executable_identity(executable.as_deref())
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&captured.stdout);
     let version = if stdout.trim().is_empty() {
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&captured.stderr)
     } else {
         stdout
     }
@@ -2505,12 +4217,10 @@ fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json
         });
     };
 
-    let output = match std::process::Command::new(&node_executable)
-        .arg(&npm_cli)
-        .arg(argument)
-        .output()
-    {
-        Ok(output) => output,
+    let mut command = std::process::Command::new(&node_executable);
+    command.arg(&npm_cli).arg(argument);
+    let captured = match run_captured_command(command, TOOL_PROBE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES) {
+        Ok(captured) => captured,
         Err(error) => {
             return serde_json::json!({
                 "status":"probe-failed",
@@ -2523,25 +4233,38 @@ fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json
     };
     let runtime_identity = executable_identity(Some(&node_executable));
     let entry_point_identity = executable_identity(Some(&npm_cli));
-    if !output.status.success() {
-        let detail = if output.stderr.is_empty() {
-            String::from_utf8_lossy(&output.stdout)
+    if captured.timed_out {
+        return serde_json::json!({
+            "status":"probe-failed",
+            "version":null,
+            "diagnostic":"probe exceeded its time limit",
+            "executable_identity":runtime_identity,
+            "tool_entry_point":entry_point_identity
+        });
+    }
+    if !captured
+        .status
+        .as_ref()
+        .is_some_and(|status| status.success())
+    {
+        let detail = if captured.stderr.is_empty() {
+            String::from_utf8_lossy(&captured.stdout)
         } else {
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&captured.stderr)
         };
         return serde_json::json!({
             "status":"probe-failed",
             "version":null,
-            "exit_code":output.status.code(),
+            "exit_code":captured.status.as_ref().and_then(|status| status.code()),
             "diagnostic":detail.trim().chars().take(256).collect::<String>(),
             "executable_identity":runtime_identity,
             "tool_entry_point":entry_point_identity
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&captured.stdout);
     let version = if stdout.trim().is_empty() {
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&captured.stderr)
     } else {
         stdout
     }
@@ -2562,6 +4285,7 @@ fn probe_npm_via_node(argument: &str, fallback: serde_json::Value) -> serde_json
     })
 }
 
+#[cfg(windows)]
 fn npm_cli_script(node_executable: &Path) -> Option<PathBuf> {
     let path = node_executable
         .parent()?
@@ -2635,6 +4359,17 @@ fn executable_candidates(
 }
 
 fn executable_identity(executable: Option<&Path>) -> serde_json::Value {
+    let mut identity = executable_identity_inner(executable);
+    if let Some(object) = identity.as_object_mut() {
+        object.insert(
+            "publisher_signature".to_string(),
+            serde_json::json!("not-verified"),
+        );
+    }
+    identity
+}
+
+fn executable_identity_inner(executable: Option<&Path>) -> serde_json::Value {
     let Some(executable) = executable else {
         return serde_json::json!({
             "status":"unavailable",
@@ -2731,19 +4466,24 @@ fn executable_identity(executable: Option<&Path>) -> serde_json::Value {
 }
 
 fn version_of(program: &str, argument: &str) -> Option<String> {
-    std::process::Command::new(program)
-        .arg(argument)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.trim().is_empty() {
-                String::from_utf8_lossy(&output.stderr).trim().to_string()
-            } else {
-                stdout.trim().to_string()
-            }
-        })
+    let executable = resolve_executable(program)?;
+    let mut command = std::process::Command::new(executable);
+    command.arg(argument);
+    let captured = run_captured_command(command, TOOL_PROBE_TIMEOUT, MAX_TOOL_OUTPUT_BYTES).ok()?;
+    if captured.timed_out
+        || !captured
+            .status
+            .as_ref()
+            .is_some_and(|status| status.success())
+    {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&captured.stdout);
+    Some(if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&captured.stderr).trim().to_string()
+    } else {
+        stdout.trim().to_string()
+    })
 }
 
 fn candidate_project_roots(
@@ -2845,6 +4585,9 @@ fn run_wizard(app: &UniversalApplication) -> Result<(), (i32, String)> {
     println!("  2. Convert the project");
     println!("  3. Create a project from a structured scaffold spec");
     println!("  4. Choose a different project");
+    println!("  5. Preview a plan from a spec file (read-only)");
+    println!("  6. Show project history, plugins and toolchains");
+    println!("  7. Validate an existing output directory");
     let action =
         prompt_line("Selection [1]: ", Some("1")).map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
     match action.as_str() {
@@ -2908,7 +4651,68 @@ fn run_wizard(app: &UniversalApplication) -> Result<(), (i32, String)> {
             }
             Ok(())
         }
-        _ => Err((EXIT_INVALID_ARGUMENT, "select 1, 2, 3, or 4".to_string())),
+        "5" => {
+            let spec = prompt_line("Spec file path: ", None)
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+            let output = prompt_line("Output directory (optional): ", Some(""))
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+            let output = if output.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(output))
+            };
+            run_plan(
+                app,
+                Some(project_root),
+                Some(PathBuf::from(spec)),
+                output,
+                false,
+                None,
+            )
+        }
+        "6" => {
+            let history = app
+                .list_history(&project_root)
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            println!("History ({} record(s)):", history.len());
+            for entry in history.iter().take(10) {
+                println!(
+                    "  - {} {} [{}] ({} modified)",
+                    entry.operation,
+                    entry.destination.display(),
+                    entry.build_status.as_deref().unwrap_or("not-run"),
+                    entry.modified_at_unix_seconds
+                );
+            }
+            println!("Plugins:");
+            for plugin in app.list_plugins() {
+                println!("  - {} ({}, {})", plugin.id, plugin.kind, plugin.status);
+            }
+            println!("Toolchains:");
+            let report = toolchain_report();
+            println!("{}", format_toolchain_report(&report)?);
+            Ok(())
+        }
+        "7" => {
+            let path = prompt_line("Output directory: ", None)
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+            let run = prompt_line("Run fixed compile checks? [y/N]: ", Some("n"))
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+            if matches!(run.to_ascii_lowercase().as_str(), "y" | "yes") {
+                let confirmation = prompt_line(
+                    "Type UNIVERSAL-VALIDATE-CONFIRMED to execute the fixed checks: ",
+                    None,
+                )
+                .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+                run_validate(Path::new(&path), false, true, true, Some(&confirmation))
+            } else {
+                run_validate(Path::new(&path), false, false, false, None)
+            }
+        }
+        _ => Err((
+            EXIT_INVALID_ARGUMENT,
+            "select 1, 2, 3, 4, 5, 6, or 7".to_string(),
+        )),
     }
 }
 
@@ -2970,6 +4774,9 @@ fn conversion_spec_for_selection(
                 target("rust", Some("module"), "library"),
             );
         }
+        [5] => {
+            targets.insert("backend".to_string(), target("go", Some("module"), "library"));
+        }
         [3, 4] => {
             targets.insert(
                 "backend".to_string(),
@@ -2980,9 +4787,23 @@ fn conversion_spec_for_selection(
                 target("rust", Some("module"), "library"),
             );
         }
+        [3, 5] => {
+            targets.insert(
+                "backend".to_string(),
+                target("python", Some("dataclasses"), "server"),
+            );
+            targets.insert("shared".to_string(), target("go", Some("module"), "library"));
+        }
+        [4, 5] => {
+            targets.insert(
+                "backend".to_string(),
+                target("rust", Some("module"), "library"),
+            );
+            targets.insert("shared".to_string(), target("go", Some("module"), "library"));
+        }
         _ => {
             return Err(
-                "targets must be one of {1}, {2}, {1,2}, {3}, {4}, or {3,4}; DTO and module targets cannot be mixed"
+                "targets must be one or two of {1}, {2} (DTO) or {3}, {4}, {5} (module); DTO and module targets cannot be mixed"
                     .to_string(),
             )
         }
@@ -3016,6 +4837,12 @@ fn inferred_source_ecosystem(analysis: &universal_core::ProjectAnalysis) -> &'st
         .any(|language| language.name == "Python")
     {
         "pip"
+    } else if analysis
+        .languages
+        .iter()
+        .any(|language| language.name == "Go")
+    {
+        "go"
     } else {
         "npm"
     }
@@ -3044,6 +4871,12 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         .to_string();
 
     println!("Detected source components:");
+    let has_semantic_frontend = |name: &str| {
+        matches!(
+            name,
+            "TypeScript" | "Python" | "JavaScript" | "Go" | "JavaScript/TypeScript"
+        )
+    };
     let components = if analysis.data.languages.is_empty() {
         vec![("TypeScript".to_string(), true)]
     } else {
@@ -3051,7 +4884,7 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
             .data
             .languages
             .iter()
-            .map(|language| (language.name.clone(), language.name == "TypeScript"))
+            .map(|language| (language.name.clone(), has_semantic_frontend(&language.name)))
             .collect()
     };
     for (index, (name, supported)) in components.iter().enumerate() {
@@ -3060,9 +4893,9 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
             index + 1,
             name,
             if *supported {
-                "convertible"
+                "semantic frontend available"
             } else {
-                "no backend"
+                "identified only; no semantic frontend"
             }
         );
     }
@@ -3073,6 +4906,9 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
     let source_selection = parse_multi_selection(&source_selection, components.len())
         .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+    println!(
+        "Note: conversion processes the whole project root; this selection only controls compatibility warnings."
+    );
     let convertible_selected = source_selection
         .iter()
         .any(|index| components[*index - 1].1);
@@ -3081,7 +4917,7 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         .any(|index| !components[*index - 1].1)
     {
         println!(
-            "Compatibility warning: conversion backends currently exist only for TypeScript source components."
+            "Compatibility warning: semantic frontends currently exist only for TypeScript, Python, JavaScript (JSDoc) and Go source components."
         );
         let keep = prompt_line(
             "Continue with the selected convertible components only? [y/N]: ",
@@ -3098,10 +4934,16 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     }
 
     println!("Compatible target languages (all partial):");
-    println!("  1. Python + Pydantic DTOs");
-    println!("  2. Rust struct DTOs");
+    println!("  1. Python + Pydantic DTOs (TypeScript interfaces only)");
+    println!("  2. Rust struct DTOs (TypeScript interfaces only)");
     println!("  3. Python + dataclasses module");
     println!("  4. Rust module");
+    println!("  5. Go module");
+    let has_typescript = analysis
+        .data
+        .languages
+        .iter()
+        .any(|language| language.name == "TypeScript");
     let spec = loop {
         let selection = prompt_line(
             "Select one or more targets (comma separated) [1]: ",
@@ -3109,8 +4951,13 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         )
         .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
         let selection =
-            parse_multi_selection(&selection, 4).map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+            parse_multi_selection(&selection, 5).map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
         match conversion_spec_for_selection(&project_name, &selection) {
+            Ok(spec) if !has_typescript && !universal_application::is_module_spec(&spec) => {
+                println!(
+                    "Compatibility warning: the DTO targets require TypeScript interface sources; select a module target (3-5) for this project."
+                );
+            }
             Ok(spec) => break spec,
             Err(message) => println!("Compatibility warning: {message}"),
         }
@@ -3224,7 +5071,7 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         return Ok(());
     }
 
-    let target = if universal_application::is_module_spec(&spec) {
+    let (target, diagnostics, next_actions) = if universal_application::is_module_spec(&spec) {
         let result = if resolver.is_some() || validator.is_some() {
             app.convert_typescript_module_for_spec_with_plugins(
                 root,
@@ -3239,23 +5086,38 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
                     validator: validator.as_ref().map(|validator| {
                         validator as &dyn universal_application::ExternalValidator
                     }),
+                    bundle_identity: universal_application::PluginBundleIdentity {
+                        dependency_resolver: resolver
+                            .as_ref()
+                            .map(|resolver| resolver.bundle_digest.as_str()),
+                        validator: validator
+                            .as_ref()
+                            .map(|validator| validator.bundle_digest.as_str()),
+                    },
                 },
             )
         } else {
             app.convert_typescript_module_for_spec(root, &spec, &destination)
         }
         .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
-        result.data.target
+        (result.data.target, result.diagnostics, result.next_actions)
     } else {
-        app.convert_typescript_dtos_for_spec(root, &spec, &destination)
-            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?
-            .data
-            .target
+        let result = app
+            .convert_typescript_dtos_for_spec(root, &spec, &destination)
+            .map_err(|error| (EXIT_INTERNAL_ERROR, error.to_string()))?;
+        (result.data.target, result.diagnostics, result.next_actions)
     };
     println!(
         "Conversion completed for {target}: {}",
         destination.display()
     );
+    for diagnostic in diagnostics {
+        println!("  {}: {}", diagnostic.code, diagnostic.message);
+    }
+    for action in next_actions {
+        println!("  next: {action}");
+    }
+    println!("Known semantic differences: docs/SEMANTIC-COMPATIBILITY.md");
 
     let validation_targets = output_validation_targets(&destination);
     println!("Output inspection:");
@@ -3266,6 +5128,10 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
     println!(
         "  python backend present: {}",
         validation_targets.python_backend_present
+    );
+    println!(
+        "  go backend present: {}",
+        validation_targets.go_backend_present
     );
     println!("  rust models: {}", validation_targets.rust_models.len());
     println!(
@@ -3561,6 +5427,8 @@ fn mcp_job_cache_cancelled(workspace: &Path, id: &str) -> bool {
     }
 }
 
+// Audited FFI: see docs/implementation/BUILD_PLAN.md (unsafe audit).
+#[allow(unsafe_code)]
 #[cfg(unix)]
 fn process_is_alive(process_id: u32) -> bool {
     if process_id == 0 || process_id > i32::MAX as u32 {
@@ -3573,6 +5441,8 @@ fn process_is_alive(process_id: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
+// Audited FFI: see docs/implementation/BUILD_PLAN.md (unsafe audit).
+#[allow(unsafe_code)]
 #[cfg(windows)]
 fn process_is_alive(process_id: u32) -> bool {
     use std::ffi::c_void;
@@ -4456,6 +6326,14 @@ impl McpServer {
         if let Err(error) = UniversalApplication.validate_conversion_spec(&spec) {
             return error_value("unsupported_job", &error.to_string());
         }
+        if universal_application::is_module_spec(&spec)
+            && external_module_plugin_id(&spec).is_some()
+        {
+            return error_value(
+                "plugin_dispatch_unavailable",
+                "MCP conversion jobs cannot dispatch dynamic backend plugins; use `universal convert` with the plugin in the local CLI",
+            );
+        }
         let source = match self
             .resolve_allowed_path(arguments.get("source").and_then(|value| value.as_str()))
         {
@@ -4879,9 +6757,15 @@ impl McpServer {
         if !output.is_dir() {
             return Err("report path must be an existing directory".to_string());
         }
+        let mut names = REPORT_FILES.to_vec();
+        // Written by module conversion; optional for older output directories.
+        if output.join("project-inventory.json").is_file() {
+            names.push("project-inventory.json");
+        }
+        let max_total_bytes = names.len() as u64 * MAX_REPORT_FILE_BYTES;
         let mut total_bytes = 0u64;
         let mut artifacts = serde_json::Map::new();
-        for name in REPORT_FILES {
+        for name in names {
             let candidate = output.join(name);
             let canonical = candidate.canonicalize().map_err(|error| {
                 format!("required report artifact {name} is unavailable: {error}")
@@ -4908,8 +6792,8 @@ impl McpServer {
                 return Err(format!("report artifact {name} exceeds the 1 MiB limit"));
             }
             total_bytes += bytes.len() as u64;
-            if total_bytes > REPORT_FILES.len() as u64 * MAX_REPORT_FILE_BYTES {
-                return Err("report artifacts exceed the 4 MiB total limit".to_string());
+            if total_bytes > max_total_bytes {
+                return Err("report artifacts exceed their total size limit".to_string());
             }
             let value = if name.ends_with(".json") {
                 serde_json::from_slice(&bytes)
@@ -4940,15 +6824,36 @@ impl McpServer {
                 "plan_id must be 64 lowercase hexadecimal characters",
             );
         }
-        match read_cached_plan(plan_id) {
-            Ok(plan) => serde_json::json!({
-                "ok": true,
-                "status": "retrieved",
-                "schema_version": 1,
-                "data": plan
-            }),
-            Err(error) => error_value("plan_unavailable", &error),
+        let plan = match read_cached_plan(plan_id) {
+            Ok(plan) => plan,
+            Err(error) => return error_value("plan_unavailable", &error),
+        };
+        // The plan cache is shared by every workspace of this user. When the
+        // caller supplies a source path, bind the retrieval to that tree so a
+        // plan ID cannot be used to read another workspace's plan.
+        if let Some(requested_path) = arguments.get("path").and_then(|value| value.as_str()) {
+            let path = match self.resolve_allowed_path(Some(requested_path)) {
+                Ok(path) => path,
+                Err(error) => return error_value("path_denied", &error),
+            };
+            match file_fingerprint(&path) {
+                Ok(fingerprint)
+                    if Some(fingerprint.as_str()) == plan["source_fingerprint"].as_str() => {}
+                Ok(_) => {
+                    return error_value(
+                        "plan_source_mismatch",
+                        "the cached plan does not belong to the requested source path",
+                    )
+                }
+                Err(error) => return error_value("source_fingerprint_failed", &error.to_string()),
+            }
         }
+        serde_json::json!({
+            "ok": true,
+            "status": "retrieved",
+            "schema_version": 1,
+            "data": plan
+        })
     }
 
     fn call_tool(&self, name: &str, arguments: &serde_json::Value) -> serde_json::Value {
@@ -4966,8 +6871,12 @@ impl McpServer {
                         "status": "previewed",
                         "schema_version": 1,
                         "plan_id": plan["data"]["plan_id"],
+                        "compatibility": plan["data"]["compatibility"],
                         "operations": plan["data"]["operations"],
-                        "diagnostics": plan["data"]["diagnostics"]
+                        "diagnostics": plan["data"]["diagnostics"],
+                        "dependency_mappings": plan["data"]["dependency_mappings"],
+                        "unsupported_features": plan["data"]["ir"]["unsupported_features"],
+                        "ir_node_count": plan["data"]["ir"]["nodes"].as_array().map(Vec::len).unwrap_or_default()
                     })
                 } else {
                     plan
@@ -5092,7 +7001,9 @@ impl McpServer {
                         "status": "listed",
                         "schema_version": 1,
                         "dependency_actions": [],
-                        "message": "No dependency installation action is implemented."
+                        "dependency_mappings": plan["data"]["dependency_mappings"],
+                        "diagnostics": plan["data"]["diagnostics"],
+                        "message": "No dependency installation action is implemented; mappings are informational only."
                     })
                 } else {
                     plan
@@ -5100,45 +7011,37 @@ impl McpServer {
             }
             "universal_install_toolchain" => error_value(
                 "approval_required",
-                "toolchain installation is not implemented and requires separate approval",
+                "toolchain installation is unavailable: no trusted installer source is configured",
             ),
-            "universal_get_capabilities" => serde_json::json!({
-                "schema_version": 1,
-                "compiler": env!("CARGO_PKG_VERSION"),
-                "interfaces": ["cli", "mcp-stdio"],
-                "project_analysis": true,
-                "structured_spec_validation": true,
-                "locked_dependency_sbom": true,
-                "scaffold_targets": ["react-typescript", "python-fastapi"],
-                "semantic_source_conversion": true,
-                "semantic_source_conversion_status": "partial",
-                "mcp_features": ["bounded-jobs", "job-polling", "safe-boundary-cancellation", "tasks-extension", "progress-notifications", "elicitation"],
-                "mcp_elicitation_requires_protocol": "2026-07-28",
-                "partial_structural_conversion_pairs": [
-                    "typescript->python-pydantic",
-                    "typescript->rust-struct",
-                    "typescript->python-dataclasses",
-                    "typescript->rust-module",
-                    "python->rust-module"
-                ],
-                "mcp_write_operations": self.allow_new_output,
-                "mcp_authorization_source": self.authorization_source,
-                "mcp_authorized_output_roots": self.authorized_output_roots,
-                "mcp_authorization_error": self.authorization_error
-            }),
+            "universal_get_capabilities" => {
+                let pair_ids = partial_conversion_pair_ids();
+                serde_json::json!({
+                    "schema_version": 1,
+                    "compiler": env!("CARGO_PKG_VERSION"),
+                    "interfaces": ["cli", "mcp-stdio"],
+                    "project_analysis": true,
+                    "structured_spec_validation": true,
+                    "locked_dependency_sbom": true,
+                    "scaffold_targets": ["react-typescript", "python-fastapi"],
+                    "semantic_source_conversion": true,
+                    "semantic_source_conversion_status": "partial",
+                    "mcp_features": ["bounded-jobs", "job-polling", "safe-boundary-cancellation", "tasks-extension", "progress-notifications", "elicitation"],
+                    "mcp_elicitation_requires_protocol": "2026-07-28",
+                    "partial_structural_conversion_pairs": pair_ids,
+                    "mcp_write_operations": self.allow_new_output,
+                    "mcp_authorization_source": self.authorization_source,
+                    "mcp_authorized_output_roots": self.authorized_output_roots,
+                    "mcp_authorization_error": self.authorization_error
+                })
+            }
             "universal_list_targets" => serde_json::json!({
                 "schema_version": 1,
                 "targets": [
                     {"id":"react-typescript-scaffold","kind":"scaffold","status":"implemented"},
                     {"id":"python-fastapi-scaffold","kind":"scaffold","status":"implemented"}
                 ],
-                "partial_structural_conversion_pairs": [
-                    {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
-                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
-                    {"source":"python-modules","target":"rust-module","status":"partial"}
-                ]
+                "module_conversion_targets": module_conversion_targets(),
+                "partial_structural_conversion_pairs": partial_conversion_pairs()
             }),
             "universal_list_plugins" => match dynamic_plugins_value() {
                 Ok(dynamic) => serde_json::json!({
@@ -5238,7 +7141,8 @@ impl McpServer {
                     "frontend_present": frontend_present,
                     "python_backend_present": targets.python_backend_present,
                     "rust_backend_present": rust_backend_present,
-                    "backend_present": targets.python_backend_present || rust_backend_present,
+                    "go_backend_present": targets.go_backend_present,
+                    "backend_present": targets.python_backend_present || rust_backend_present || targets.go_backend_present,
                     "toolchains": {
                         "rust": if rust_backend_present {
                             version_of("rustc", "--version")
@@ -5257,6 +7161,11 @@ impl McpServer {
                         },
                         "python": if targets.python_backend_present {
                             version_of("python", "--version")
+                        } else {
+                            Some("not-required".to_string())
+                        },
+                        "go": if targets.go_backend_present {
+                            version_of("go", "version")
                         } else {
                             Some("not-required".to_string())
                         }
@@ -5285,6 +7194,39 @@ impl McpServer {
                         "diagnostics": report["artifacts"]["diagnostics.json"]
                     }),
                     Err(error) => error_value("diagnostics_unavailable", &error),
+                }
+            }
+            "universal_get_validation_results" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                match self.read_report(requested_path) {
+                    Ok(report) => {
+                        let manifest = &report["artifacts"]["universal.manifest.json"];
+                        serde_json::json!({
+                            "ok": true,
+                            "status": "retrieved",
+                            "schema_version": 1,
+                            "operation": manifest["operation"],
+                            "target": manifest["target"],
+                            "conversion_status": manifest["status"],
+                            "build_status": manifest["build_status"],
+                            "test_status": manifest["test_status"],
+                            "validation": manifest["validation"],
+                            "diagnostics": report["artifacts"]["diagnostics.json"]
+                        })
+                    }
+                    Err(error) => error_value("validation_results_unavailable", &error),
+                }
+            }
+            "universal_get_provenance" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                match self.read_report(requested_path) {
+                    Ok(report) => serde_json::json!({
+                        "ok": true,
+                        "status": "retrieved",
+                        "schema_version": 1,
+                        "provenance": report["artifacts"]["provenance.json"]
+                    }),
+                    Err(error) => error_value("provenance_unavailable", &error),
                 }
             }
             "universal_toolchains" => toolchains_value(),
@@ -5456,7 +7398,8 @@ impl McpServer {
                         _ => serde_json::json!({
                             "ok": true,
                             "status": "detected",
-                            "languages": analysis.data.languages
+                            "languages": analysis.data.languages,
+                            "frameworks": analysis.data.frameworks
                         }),
                     },
                     Err(error) => error_value("analysis_failed", &error.to_string()),
@@ -5542,12 +7485,22 @@ fn plugin_store() -> Result<universal_plugin_runtime::PluginStore, String> {
 /// backend. The plugin runs as a subprocess; no plugin code enters this process.
 struct PluginBackend {
     plugin_id: String,
+    version: String,
+    bundle_digest: String,
     process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
 }
 
 impl universal_application::ExternalBackend for PluginBackend {
     fn id(&self) -> &str {
         &self.plugin_id
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(&self.version)
+    }
+
+    fn bundle_digest(&self) -> Option<&str> {
+        Some(&self.bundle_digest)
     }
 
     fn generate(
@@ -5614,6 +7567,8 @@ fn dynamic_backend(plugin_id: &str) -> Result<PluginBackend, String> {
     .map_err(|error| error.to_string())?;
     Ok(PluginBackend {
         plugin_id: plugin_id.to_string(),
+        version: plugin.manifest.version.clone(),
+        bundle_digest: plugin.fingerprint().map_err(|error| error.to_string())?,
         process: std::cell::RefCell::new(process),
     })
 }
@@ -5622,12 +7577,22 @@ fn dynamic_backend(plugin_id: &str) -> Result<PluginBackend, String> {
 /// frontend. Its IR is validated by the host before any backend sees it.
 struct PluginFrontend {
     plugin_id: String,
+    version: String,
+    bundle_digest: String,
     process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
 }
 
 impl universal_application::ExternalFrontend for PluginFrontend {
     fn id(&self) -> &str {
         &self.plugin_id
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(&self.version)
+    }
+
+    fn bundle_digest(&self) -> Option<&str> {
+        Some(&self.bundle_digest)
     }
 
     fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<universal_core::SemanticIr, String> {
@@ -5666,6 +7631,8 @@ fn dynamic_frontend(plugin_id: &str) -> Result<PluginFrontend, String> {
     .map_err(|error| error.to_string())?;
     Ok(PluginFrontend {
         plugin_id: plugin_id.to_string(),
+        version: plugin.manifest.version.clone(),
+        bundle_digest: plugin.fingerprint().map_err(|error| error.to_string())?,
         process: std::cell::RefCell::new(process),
     })
 }
@@ -5675,6 +7642,7 @@ fn dynamic_frontend(plugin_id: &str) -> Result<PluginFrontend, String> {
 struct PluginDependencyResolver {
     plugin_id: String,
     version: String,
+    bundle_digest: String,
     process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
 }
 
@@ -5717,7 +7685,8 @@ fn dynamic_dependency_resolver(plugin_id: &str) -> Result<PluginDependencyResolv
     .map_err(|error| error.to_string())?;
     Ok(PluginDependencyResolver {
         plugin_id: plugin_id.to_string(),
-        version: plugin.manifest.version,
+        version: plugin.manifest.version.clone(),
+        bundle_digest: plugin.fingerprint().map_err(|error| error.to_string())?,
         process: std::cell::RefCell::new(process),
     })
 }
@@ -5727,6 +7696,7 @@ fn dynamic_dependency_resolver(plugin_id: &str) -> Result<PluginDependencyResolv
 struct PluginValidator {
     plugin_id: String,
     version: String,
+    bundle_digest: String,
     process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
 }
 
@@ -5769,7 +7739,8 @@ fn dynamic_validator(plugin_id: &str) -> Result<PluginValidator, String> {
     .map_err(|error| error.to_string())?;
     Ok(PluginValidator {
         plugin_id: plugin_id.to_string(),
-        version: plugin.manifest.version,
+        version: plugin.manifest.version.clone(),
+        bundle_digest: plugin.fingerprint().map_err(|error| error.to_string())?,
         process: std::cell::RefCell::new(process),
     })
 }
@@ -5778,22 +7749,23 @@ fn dynamic_plugins_value() -> Result<Vec<serde_json::Value>, String> {
     let plugins = plugin_store()?
         .discover()
         .map_err(|error| error.to_string())?;
-    Ok(plugins
+    plugins
         .into_iter()
         .map(|plugin| {
-            serde_json::json!({
+            Ok(serde_json::json!({
                 "id": plugin.manifest.id,
                 "kind": plugin.manifest.kind,
                 "version": plugin.manifest.version,
                 "source": plugin.manifest.source,
                 "target": plugin.manifest.target,
                 "license": plugin.manifest.license,
+                "bundle_sha256": plugin.fingerprint().map_err(|error| error.to_string())?,
                 "status": "installed-dynamic",
                 "conformance_status": "run `universal plugins conformance <id>`",
                 "directory": plugin.directory
-            })
+            }))
         })
-        .collect())
+        .collect()
 }
 
 fn valid_persisted_job_id(job_id: &str) -> bool {
@@ -5801,6 +7773,52 @@ fn valid_persisted_job_id(job_id: &str) -> bool {
         && job_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn current_workspace() -> Result<PathBuf, (i32, String)> {
+    std::env::current_dir().map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))
+}
+
+/// Reads one persisted MCP job record for the current canonical workspace.
+fn read_workspace_job(workspace: &Path, job_id: &str) -> Result<serde_json::Value, (i32, String)> {
+    if !valid_persisted_job_id(job_id) {
+        return Err((EXIT_INVALID_ARGUMENT, "invalid job ID".to_string()));
+    }
+    let path = workspace_storage_root("jobs-v1", workspace)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error))?
+        .join(format!("{job_id}.json"));
+    let bytes = std::fs::read(&path)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, format!("job unavailable: {error}")))?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        (
+            EXIT_FAILED_PREFLIGHT,
+            format!("job record malformed: {error}"),
+        )
+    })
+}
+
+/// Renders the persisted final result or terminal error of one job.
+fn job_result_value(
+    job_id: &str,
+    job: &serde_json::Value,
+) -> Result<serde_json::Value, (i32, String)> {
+    match job["status"].as_str().unwrap_or("unknown") {
+        "succeeded" => Ok(serde_json::json!({
+            "ok": true,
+            "status": "succeeded",
+            "schema_version": 1,
+            "job_id": job_id,
+            "result": job["result"]
+        })),
+        status @ ("failed" | "cancelled" | "recovered") => Ok(serde_json::json!({
+            "ok": false,
+            "status": status,
+            "schema_version": 1,
+            "job_id": job_id,
+            "error": job["error"]
+        })),
+        _ => Err((EXIT_UNSUPPORTED, "job has no final result yet".to_string())),
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -6072,6 +8090,8 @@ fn replace_private_file(source: &Path, destination: &Path) -> std::io::Result<()
     std::fs::rename(source, destination)
 }
 
+// Audited FFI: see docs/implementation/BUILD_PLAN.md (unsafe audit).
+#[allow(unsafe_code)]
 #[cfg(windows)]
 fn replace_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -6175,7 +8195,7 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_detect_languages",
-            "description":"Return language hints and evidence under the MCP startup directory.",
+            "description":"Return detected languages and frameworks with evidence under the MCP startup directory.",
             "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
         },
         {
@@ -6205,8 +8225,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_get_plan",
-            "description":"Retrieve a bounded cached plan by its deterministic plan ID.",
-            "inputSchema":{"type":"object","properties":{"plan_id":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"required":["plan_id"],"additionalProperties":false}
+            "description":"Retrieve a bounded cached plan by its deterministic plan ID. Pass `path` to bind retrieval to a source tree and reject a plan from another workspace.",
+            "inputSchema":{"type":"object","properties":{"plan_id":{"type":"string","pattern":"^[a-f0-9]{64}$"},"path":{"type":"string"}},"required":["plan_id"],"additionalProperties":false}
         },
         {
             "name":"universal_get_ir_summary",
@@ -6265,7 +8285,7 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_install_toolchain",
-            "description":"Fail closed; toolchain installation is not implemented.",
+            "description":"Fail closed; no trusted toolchain installer source is configured.",
             "inputSchema":{"type":"object","properties":{"toolchain_id":{"type":"string"}},"required":["toolchain_id"],"additionalProperties":false}
         },
         {
@@ -6286,6 +8306,16 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_get_diagnostics",
             "description":"Return the structured diagnostics artifact from a bounded output report under the startup root.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_get_validation_results",
+            "description":"Return the recorded build/test validation statuses and diagnostics from an output manifest under the startup root. Read-only; it never runs a build or test command.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_get_provenance",
+            "description":"Return the bounded provenance artifact of one generated output directory under the startup root.",
             "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
         },
         {
@@ -6513,49 +8543,47 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
             })
             .to_string(),
         )),
-        "universal://capabilities" => Some((
-            "application/json",
-            serde_json::json!({
-                "schema_version": 1,
-                "project_analysis": true,
-                "structured_spec_validation": true,
-                "semantic_source_conversion": true,
-                "semantic_source_conversion_status": "partial",
-                "locked_dependency_sbom": true,
-                "scaffold_targets": ["react-typescript","python-fastapi"],
-                "partial_structural_conversion_pairs": [
-                    "typescript-interfaces->python-pydantic",
-                    "typescript-interfaces->rust-struct",
-                    "typescript-modules->python-dataclasses",
-                    "typescript-modules->rust-module",
-                    "python-modules->rust-module"
-                ],
-                "mcp_write_operations": server.allow_new_output,
-                "mcp_authorization_source": server.authorization_source,
-                "mcp_authorized_output_roots": server.authorized_output_roots,
-                "mcp_authorization_error": server.authorization_error,
-                "mcp_jobs": true,
-                "mcp_tasks": true,
-                "mcp_job_progress_notifications": true,
-                "mcp_elicitation": true,
-                "mcp_elicitation_requires_protocol": "2026-07-28",
-                "mcp_external_approval": false
-            })
-            .to_string(),
-        )),
+        "universal://capabilities" => {
+            let pair_ids = partial_conversion_pair_ids();
+            Some((
+                "application/json",
+                serde_json::json!({
+                    "schema_version": 1,
+                    "project_analysis": true,
+                    "structured_spec_validation": true,
+                    "semantic_source_conversion": true,
+                    "semantic_source_conversion_status": "partial",
+                    "locked_dependency_sbom": true,
+                    "scaffold_targets": ["react-typescript","python-fastapi"],
+                    "partial_structural_conversion_pairs": pair_ids,
+                    "mcp_write_operations": server.allow_new_output,
+                    "mcp_authorization_source": server.authorization_source,
+                    "mcp_authorized_output_roots": server.authorized_output_roots,
+                    "mcp_authorization_error": server.authorization_error,
+                    "mcp_jobs": true,
+                    "mcp_tasks": true,
+                    "mcp_job_progress_notifications": true,
+                    "mcp_elicitation": true,
+                    "mcp_elicitation_requires_protocol": "2026-07-28",
+                    "mcp_external_approval": false
+                })
+                .to_string(),
+            ))
+        }
         "universal://languages" => Some((
             "application/json",
             serde_json::json!({
                 "schema_version": 1,
+                "implemented_frontends": implemented_frontends(),
                 "languages": [
                     {"id":"typescript","extensions":[".ts",".tsx"],"syntax_parser":true,"semantic_frontend":"partial"},
-                    {"id":"javascript","extensions":[".js",".jsx",".mjs",".cjs"],"syntax_parser":false,"semantic_frontend":false},
+                    {"id":"javascript","extensions":[".js",".mjs"],"syntax_parser":true,"semantic_frontend":"partial (JSDoc-typed)"},
+                    {"id":"python","extensions":[".py"],"syntax_parser":true,"semantic_frontend":"partial"},
+                    {"id":"go","extensions":[".go"],"syntax_parser":true,"semantic_frontend":"partial"},
                     {"id":"rust","extensions":[".rs"],"syntax_parser":false,"semantic_frontend":false},
-                    {"id":"python","extensions":[".py"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"swift","extensions":[".swift"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"java-kotlin","extensions":[".java",".kt"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"csharp","extensions":[".cs"],"syntax_parser":false,"semantic_frontend":false},
-                    {"id":"go","extensions":[".go"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"c","extensions":[".c",".h"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"cpp","extensions":[".cpp",".cc",".cxx",".hpp"],"syntax_parser":false,"semantic_frontend":false}
                 ]
@@ -6583,13 +8611,8 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     {"id":"react-typescript-scaffold","status":"implemented"},
                     {"id":"python-fastapi-scaffold","status":"implemented"}
                 ],
-                "partial_structural_conversion_pairs": [
-                    {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
-                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
-                    {"source":"python-modules","target":"rust-module","status":"partial"}
-                ]
+                "module_conversion_targets": module_conversion_targets(),
+                "partial_structural_conversion_pairs": partial_conversion_pairs()
             })
             .to_string(),
         )),
@@ -6597,13 +8620,7 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
             "application/json",
             serde_json::json!({
                 "schema_version": 1,
-                "pairs": [
-                    {"source":"typescript-interfaces","target":"python-pydantic","status":"partial"},
-                    {"source":"typescript-interfaces","target":"rust-struct","status":"partial"},
-                    {"source":"typescript-modules","target":"python-dataclasses","status":"partial"},
-                    {"source":"typescript-modules","target":"rust-module","status":"partial"},
-                    {"source":"python-modules","target":"rust-module","status":"partial"}
-                ],
+                "pairs": partial_conversion_pairs(),
                 "all_other_pairs": "unsupported"
             })
             .to_string(),
@@ -7247,6 +9264,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn npm_cli_entry_point_is_resolved_relative_to_node() {
         let root = temporary_root();
@@ -7267,6 +9285,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
     #[cfg(windows)]
     #[test]
     fn npm_is_probed_through_node_without_a_shell() {
@@ -7362,7 +9381,7 @@ mod tests {
         if let Some(plan_id) = plan["data"]["plan_id"].as_str() {
             let retrieved = server.call_tool(
                 "universal_get_plan",
-                &serde_json::json!({"plan_id":plan_id}),
+                &serde_json::json!({"plan_id":plan_id,"path":"."}),
             );
             assert_eq!(retrieved["ok"], true);
             assert_eq!(retrieved["data"], plan["data"]);
@@ -7416,6 +9435,30 @@ mod tests {
         assert!(server
             .read_report(Some("output"))
             .is_err_and(|error| error.contains("1 MiB limit")));
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_report_reader_includes_the_optional_project_inventory() {
+        let root = temporary_root();
+        let output = root.join("output");
+        std::fs::create_dir(&output).unwrap();
+        for (name, contents) in [
+            ("universal.manifest.json", "{}"),
+            ("diagnostics.json", "[]"),
+            ("provenance.json", "{}"),
+            ("universal-report.md", "# Report"),
+            ("project-inventory.json", "{\"schema_version\":1}"),
+        ] {
+            std::fs::write(output.join(name), contents).unwrap();
+        }
+        let server = McpServer::new(root.clone(), false);
+        let report = server.read_report(Some("output")).unwrap();
+        assert_eq!(
+            report["artifacts"]["project-inventory.json"]["schema_version"],
+            1
+        );
         cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -7527,8 +9570,21 @@ mod tests {
             }
         }
         let job_state = workspace_storage_root("jobs-v1", &root).unwrap();
-        std::fs::remove_dir_all(job_state).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        remove_dir_all_retrying(&job_state);
+        remove_dir_all_retrying(&root);
+    }
+
+    /// A finished job's background threads may still be persisting a record while a test
+    /// tears down; retry instead of failing on a transient `DirectoryNotEmpty`.
+    fn remove_dir_all_retrying(path: &std::path::Path) {
+        for attempt in 0..50 {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if attempt == 49 => panic!("could not remove {path:?}: {error}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
     }
 
     #[test]
@@ -7966,5 +10022,430 @@ mod tests {
 
         cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_renders_plan_operations_without_writing_output() {
+        let root = temporary_root();
+        std::fs::write(
+            root.join("models.ts"),
+            "export interface Preview { id: string; }",
+        )
+        .unwrap();
+        let spec_path = root.join("spec.toml");
+        std::fs::write(
+            &spec_path,
+            "schema_version = 1\n[project]\nname = \"preview\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"rust\"\nplatform = \"library\"\n[output]\nstrategy = \"new-directory\"\n",
+        )
+        .unwrap();
+        let destination = root.join("generated");
+
+        let prepared = prepare_plan(
+            &UniversalApplication,
+            Some(root.clone()),
+            Some(spec_path.clone()),
+            Some(destination.clone()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!destination.exists(), "preview must not create output");
+        let preview = preview_value(&prepared, destination.exists());
+        assert_eq!(preview["status"], "previewed");
+        assert_eq!(preview["compatibility"], "partial");
+        assert_eq!(preview["output_exists"], false);
+        assert!(!preview["operations"].as_array().unwrap().is_empty());
+        assert!(preview["ir_node_count"].as_u64().unwrap() >= 1);
+        let plan_id = prepared.plan.data.plan_id.clone();
+        let cache = std::env::temp_dir()
+            .join(".universal-cache")
+            .join("v1")
+            .join(plan_id);
+        if cache.exists() {
+            std::fs::remove_dir_all(cache).unwrap();
+        }
+
+        // An existing destination is reported instead of being treated as a
+        // preview failure; conversion itself still refuses to overwrite it.
+        std::fs::create_dir(&destination).unwrap();
+        let prepared = prepare_plan(
+            &UniversalApplication,
+            Some(root.clone()),
+            Some(spec_path),
+            Some(destination.clone()),
+            None,
+            false,
+        )
+        .unwrap();
+        let preview = preview_value(&prepared, destination.exists());
+        assert_eq!(preview["output_exists"], true);
+        let plan_id = prepared.plan.data.plan_id.clone();
+        let cache = std::env::temp_dir()
+            .join(".universal-cache")
+            .join("v1")
+            .join(plan_id);
+        if cache.exists() {
+            std::fs::remove_dir_all(cache).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn jobs_result_reports_terminal_state_and_rejects_incomplete_jobs() {
+        let succeeded = serde_json::json!({
+            "job_id":"job-1","status":"succeeded","result":{"target":"rust-struct"}
+        });
+        let value = job_result_value("job-1", &succeeded).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["result"]["target"], "rust-struct");
+
+        let failed = serde_json::json!({
+            "job_id":"job-2","status":"failed","error":{"code":"conversion_failed"}
+        });
+        let value = job_result_value("job-2", &failed).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"]["code"], "conversion_failed");
+
+        let running = serde_json::json!({"job_id":"job-3","status":"running"});
+        assert_eq!(
+            job_result_value("job-3", &running).unwrap_err().0,
+            EXIT_UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn mcp_jobs_reject_dynamic_plugin_targets_they_cannot_dispatch() {
+        let root = temporary_root();
+        let source = root.join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("models.ts"),
+            "export interface P { id: string; }",
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), true);
+        let rejected = server.call_tool(
+            "universal_start_conversion",
+            &serde_json::json!({
+                "source":"source",
+                "output":"generated",
+                "toml":"schema_version = 1\n[project]\nname = \"plugin-job\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"rust\"\nframework = \"plugin:fixture-plugin\"\nplatform = \"library\"\n[output]\nstrategy = \"new-directory\"\n"
+            }),
+        );
+        assert_eq!(rejected["code"], "plugin_dispatch_unavailable");
+        assert!(!root.join("generated").exists());
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_validation_provenance_and_dependency_tools_read_the_report_bundle() {
+        let root = temporary_root();
+        let output = root.join("output");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(
+            output.join("universal.manifest.json"),
+            r#"{"schema_version":1,"status":"converted","operation":"typescript-interface-to-rust-struct","target":"rust-struct","build_status":"passed","test_status":"not-run"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            output.join("diagnostics.json"),
+            r#"[{"code":"partial-dto-conversion","severity":"warning"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            output.join("provenance.json"),
+            r#"{"schema_version":1,"operation":"typescript-interface-to-rust-struct"}"#,
+        )
+        .unwrap();
+        std::fs::write(output.join("universal-report.md"), "# Report").unwrap();
+        std::fs::write(
+            root.join("models.ts"),
+            "export interface Reported { id: string; }",
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), false);
+
+        let validation = server.call_tool(
+            "universal_get_validation_results",
+            &serde_json::json!({"path":"output"}),
+        );
+        assert_eq!(validation["ok"], true);
+        assert_eq!(validation["build_status"], "passed");
+        assert_eq!(validation["test_status"], "not-run");
+        assert_eq!(validation["target"], "rust-struct");
+        assert_eq!(
+            validation["diagnostics"][0]["code"],
+            "partial-dto-conversion"
+        );
+
+        let provenance = server.call_tool(
+            "universal_get_provenance",
+            &serde_json::json!({"path":"output"}),
+        );
+        assert_eq!(provenance["ok"], true);
+        assert_eq!(
+            provenance["provenance"]["operation"],
+            "typescript-interface-to-rust-struct"
+        );
+
+        let dependencies = server.call_tool(
+            "universal_list_dependency_actions",
+            &serde_json::json!({
+                "toml": "schema_version = 1\n[project]\nname = \"deps\"\nmode = \"convert\"\n[targets.backend]\nlanguage = \"rust\"\nplatform = \"library\"\n[output]\nstrategy = \"new-directory\"\n"
+            }),
+        );
+        assert_eq!(dependencies["ok"], true);
+        assert_eq!(dependencies["dependency_actions"], serde_json::json!([]));
+        assert!(dependencies["dependency_mappings"].is_array());
+
+        let denied = server.call_tool(
+            "universal_get_provenance",
+            &serde_json::json!({"path":".."}),
+        );
+        assert_eq!(denied["code"], "provenance_unavailable");
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn executable_format_inspection_reads_real_headers() {
+        let root = temporary_root();
+        let cases: Vec<(&str, Vec<u8>, &str, &str)> = vec![
+            (
+                "tool.exe",
+                {
+                    let mut bytes = vec![0u8; 70];
+                    bytes[..2].copy_from_slice(b"MZ");
+                    bytes[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+                    bytes[64..68].copy_from_slice(b"PE\0\0");
+                    bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+                    bytes
+                },
+                "pe",
+                "x86_64",
+            ),
+            (
+                "tool-elf",
+                {
+                    let mut bytes = vec![0u8; 20];
+                    bytes[..4].copy_from_slice(b"\x7fELF");
+                    bytes[4] = 2;
+                    bytes[5] = 1;
+                    bytes[18..20].copy_from_slice(&0x3eu16.to_le_bytes());
+                    bytes
+                },
+                "elf",
+                "x86_64",
+            ),
+            (
+                "tool-macho",
+                {
+                    let mut bytes = vec![0u8; 8];
+                    bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+                    bytes[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+                    bytes
+                },
+                "macho",
+                "aarch64",
+            ),
+            (
+                "tool-script",
+                b"#!/usr/bin/env node\n".to_vec(),
+                "script",
+                "interpreter",
+            ),
+            (
+                "tool-unknown",
+                vec![0x00, 0x01, 0x02, 0x03],
+                "unknown",
+                "unknown",
+            ),
+        ];
+        for (name, bytes, expected_format, expected_architecture) in cases {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let (format, architecture, _) = inspect_executable_format(&path).unwrap();
+            assert_eq!(format, expected_format, "{name}");
+            assert_eq!(architecture, expected_architecture, "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn probe_status_classification_distinguishes_missing_from_error() {
+        assert_eq!(classify_probe_status("not-detected"), "not-installed");
+        assert_eq!(classify_probe_status("probe-failed"), "probe-error");
+        assert_eq!(classify_probe_status("detected"), "installed");
+        assert_eq!(
+            classify_probe_status("version-unavailable"),
+            "installed-version-unknown"
+        );
+        assert_eq!(
+            classify_probe_status("platform-unavailable"),
+            "platform-unavailable"
+        );
+    }
+
+    #[test]
+    fn executable_provenance_is_labeled_as_inference() {
+        let rustup = executable_provenance(Some(Path::new(
+            "C:/Users/example/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rustc.exe",
+        )));
+        assert_eq!(rustup["kind"], "rustup");
+        assert_eq!(rustup["confidence"], "inferred-from-executable-path");
+        let unknown = executable_provenance(Some(Path::new("C:/tools/compiler.exe")));
+        assert_eq!(unknown["kind"], "unknown");
+        let missing = executable_provenance(None);
+        assert_eq!(missing["confidence"], "not-determined");
+    }
+
+    #[test]
+    fn rustc_json_diagnostics_are_parsed_for_raw_and_cargo_messages() {
+        let stderr = [
+            r#"{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"models.rs","line_start":2,"column_start":5,"line_end":2,"column_end":9,"is_primary":true}]}"#,
+            r#"{"reason":"compiler-message","message":{"message":"unused variable","code":null,"level":"warning","spans":[]}}"#,
+            r#"{"reason":"compiler-artifact"}"#,
+            "not json",
+        ]
+        .join("\n");
+        let diagnostics = parse_rustc_json_diagnostics(&stderr);
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0]["code"], "E0308");
+        assert_eq!(diagnostics[0]["spans"][0]["file_name"], "models.rs");
+        assert_eq!(diagnostics[1]["level"], "warning");
+    }
+
+    #[test]
+    fn text_diagnostics_are_parsed_for_each_backend() {
+        let tsc = parse_tsc_diagnostics(
+            "src/app.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+        );
+        assert_eq!(tsc.len(), 1);
+        assert_eq!(tsc[0]["file_name"], "src/app.ts");
+        assert_eq!(tsc[0]["line_start"], 3);
+        assert_eq!(tsc[0]["column_start"], 7);
+
+        let python = parse_python_ast_diagnostics(
+            "Traceback (most recent call last):\n  File \"backend/models.py\", line 3\n    class Model\nSyntaxError: expected ':'",
+        );
+        assert_eq!(python.len(), 1);
+        assert_eq!(python[0]["file_name"], "backend/models.py");
+        assert_eq!(python[0]["line_start"], 3);
+        assert_eq!(python[0]["code"], "SyntaxError");
+
+        let go = parse_go_diagnostics("./main.go:10:2: undefined: x");
+        assert_eq!(go.len(), 1);
+        assert_eq!(go[0]["file_name"], "./main.go");
+        assert_eq!(go[0]["line_start"], 10);
+        let go_windows = parse_go_diagnostics("C:\\work\\main.go:4:1: syntax error");
+        assert_eq!(go_windows[0]["file_name"], "C:\\work\\main.go");
+        assert_eq!(go_windows[0]["column_start"], 1);
+    }
+
+    #[test]
+    fn execution_environment_is_allowlisted() {
+        fn environment_of(command: &std::process::Command) -> BTreeMap<String, Option<String>> {
+            command
+                .get_envs()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.map(|value| value.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        }
+
+        let temporary = std::env::temp_dir().join("universal-environment-test");
+        let executable = temporary.join("tool.exe");
+        let mut command = std::process::Command::new("tool");
+        apply_execution_environment(&mut command, &executable, &temporary, "python");
+        let environment = environment_of(&command);
+        let temporary_text = temporary.to_string_lossy().into_owned();
+        assert_eq!(
+            environment.get("TEMP").and_then(|value| value.as_deref()),
+            Some(temporary_text.as_str())
+        );
+        assert_eq!(
+            environment
+                .get("PYTHONDONTWRITEBYTECODE")
+                .and_then(|value| value.as_deref()),
+            Some("1")
+        );
+        assert!(!environment.contains_key("NODE_OPTIONS"));
+        assert!(!environment.contains_key("RUSTC_WRAPPER"));
+        assert!(environment
+            .get("PATH")
+            .and_then(|value| value.as_deref())
+            .is_some_and(|path| path.contains("universal-environment-test")));
+
+        let mut go_command = std::process::Command::new("go");
+        apply_execution_environment(&mut go_command, &executable, &temporary, "go");
+        let go_environment = environment_of(&go_command);
+        assert_eq!(
+            go_environment
+                .get("GOTOOLCHAIN")
+                .and_then(|value| value.as_deref()),
+            Some("local")
+        );
+        assert_eq!(
+            go_environment
+                .get("GOPROXY")
+                .and_then(|value| value.as_deref()),
+            Some("off")
+        );
+        assert!(go_environment.contains_key("GOCACHE"));
+        assert!(go_environment.contains_key("GOPATH"));
+    }
+
+    #[test]
+    fn go_execution_is_offline_and_environment_isolated() {
+        if resolve_executable("go").is_none() {
+            return;
+        }
+        let root = temporary_root();
+        std::fs::write(
+            root.join("go.mod"),
+            "module universal.test/fixture\n\ngo 1.21\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        let outcome = run_tool_command(&ToolCommandSpec {
+            program: "go",
+            arguments: vec!["build".to_string(), "./...".to_string()],
+            working_directory: &root,
+            timeout: Duration::from_secs(120),
+            max_output_bytes: 64 * 1024,
+        })
+        .unwrap();
+        assert!(outcome.success, "go build failed: {}", outcome.stderr);
+        assert!(!outcome.timed_out);
+        assert!(outcome.executable.is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn captured_command_enforces_output_limit() {
+        let executable = std::env::current_exe().unwrap();
+        let mut command = std::process::Command::new(executable);
+        command.arg("--list");
+        let captured = run_captured_command(command, Duration::from_secs(30), 16).unwrap();
+        assert!(captured.stdout_truncated);
+        assert!(captured.stdout.len() <= 16);
+        assert!(!captured.timed_out);
+    }
+
+    #[test]
+    fn captured_command_times_out_and_terminates() {
+        if resolve_executable("python").is_none() {
+            return;
+        }
+        let mut command = std::process::Command::new("python");
+        command.args(["-c", "import time; time.sleep(30)"]);
+        let started = Instant::now();
+        let captured = run_captured_command(command, Duration::from_millis(150), 1024).unwrap();
+        assert!(captured.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

@@ -27,3 +27,10 @@ The official SDK now owns stdio framing, JSON-RPC dispatch, and protocol negotia
 handler-side guard retaining the initialized-notification boundary. The exact Unicode pins must
 remain until their license metadata is compatible with the workspace allowlist. Recheck the
 resolved graph and `cargo-deny` when updating rmcp or either pin.
+
+## Amendment (2026-12-23)
+
+SEP-2663 tasks, progress notifications and MRTR form elicitation are now implemented for
+conversion jobs (see `docs/MCP.md` and `docs/implementation/BUILD_PLAN.md`). The original
+statement that task/elicitation support was not claimed described the integration at the time.
+The license-pin decision and its consequences are unchanged.

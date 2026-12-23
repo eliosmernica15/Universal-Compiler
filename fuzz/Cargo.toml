@@ -1,0 +1,47 @@
+[package]
+name = "universal-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+universal-core = { path = "../crates/universal-core" }
+universal-config = { path = "../crates/universal-config" }
+universal-project = { path = "../crates/universal-project" }
+serde_json = "1"
+
+[workspace]
+
+[[bin]]
+name = "typescript_frontend"
+path = "fuzz_targets/typescript_frontend.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "python_frontend"
+path = "fuzz_targets/python_frontend.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "go_frontend"
+path = "fuzz_targets/go_frontend.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ir_deserializer"
+path = "fuzz_targets/ir_deserializer.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "spec_toml"
+path = "fuzz_targets/spec_toml.rs"
+test = false
+doc = false

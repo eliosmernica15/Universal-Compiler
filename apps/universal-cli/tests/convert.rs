@@ -148,13 +148,36 @@ strategy = "new-directory"
     assert_eq!(result["ok"], true);
     assert_eq!(result["data"]["target"], "python-dataclasses,rust-module");
     assert_eq!(result["data"]["declaration_count"], 2);
+    assert!(
+        result["data"]["output_cache_status"]
+            .as_str()
+            .is_some_and(|status| status.contains("miss")),
+        "{result}"
+    );
     assert!(output_path.join("backend/models.py").is_file());
     assert!(output_path.join("shared/models.rs").is_file());
+    assert!(output_path.join("shared/Cargo.toml").is_file());
     assert!(result["data"]["files"]
         .as_array()
         .unwrap()
         .iter()
         .any(|file| file == "shared/models.rs"));
+
+    let report_output = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args(["report", output_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        report_output.status.success(),
+        "report command failed: {}",
+        String::from_utf8_lossy(&report_output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report_output.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert!(
+        report["artifacts"]["project-inventory.json"].is_object(),
+        "the CLI report must surface the optional project inventory: {report}"
+    );
 
     std::fs::remove_dir_all(root).unwrap();
 }

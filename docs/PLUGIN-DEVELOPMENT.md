@@ -42,7 +42,9 @@ my-plugin/
 Rules enforced by the host:
 
 - `id` is lowercase ASCII letters, digits and `-`.
-- `schema_version`, `api_version` and `protocol_version` are all `1`.
+- `schema_version` and `api_version` are both `1`. The wire protocol is version 1
+  (`PLUGIN_PROTOCOL_VERSION`) and is carried by the request/response payloads
+  described below, not by a manifest field.
 - `kind` is one of `language_frontend`, `framework_frontend`, `target_backend`,
   `dependency_mapper`, `validator`, `build_provider`, `formatter_provider`.
 - Frontends declare `source`; backends declare `target`; dependency mappers
@@ -99,9 +101,12 @@ or:
 
 A response with a different `id` is ignored while waiting for the current one.
 Requests and responses are capped at 1 MiB each, and the default request
-timeout is 30 seconds. On timeout, oversized output, malformed JSON or EOF the
-host terminates the child. `error.kind` is a short plugin-defined label; the
-message is shown to the user.
+timeout is 30 seconds; the deadline covers both writing the request and waiting
+for the response, so a plugin that stops reading stdin cannot hang the host.
+The host never buffers more than the limit for one line, even if the plugin
+streams data without a newline. On timeout, oversized output, malformed JSON,
+invalid UTF-8 or EOF the host terminates the child. `error.kind` is a short
+plugin-defined label; the message is shown to the user.
 
 The host does not require an initialization handshake. `manifest` is an
 optional introspection method:
@@ -351,10 +356,22 @@ fn main() {
 A backend implements `TargetBackend<I>` and returns `Vec<GeneratedFile>`; the
 host validates those paths with `validate_generated_files`. A dependency mapper
 implements `DependencyMapper` and returns `DependencyResolution` (`Direct`,
-`Adapter`, `Manual` or `Unsupported`) instead of inventing an equivalent.
+`Adapter`, `Manual` or `Unsupported`) instead of inventing an equivalent. A
+validator implements `Validator`: it receives read-only `StagedFile` values and
+returns a `ValidationReport` whose paths, codes, messages and bounds are checked
+by `ValidationReport::validate`; `blocks_publication` applies the host policy
+(error severity or an explicit blocking flag always blocks).
 `FrameworkFrontend`, `BuildProvider` and `FormatterProvider` complete the
 compile-time surface; provider `CommandPlan`s are validated as data and are
 never executed by UNIVERSAL.
+
+Framework frontends, build providers and formatter providers have **no runtime
+dispatch**. Their manifests are installable/introspectable and their
+compile-time traits are conformance-tested, but no conversion pipeline calls
+them. Integrating them requires a detection contract, an allowlisted command
+executor with approval, and a staged-output formatting hook respectively; see
+[`PLUGINS.md`](PLUGINS.md) and the kind matrix below. Do not advertise runtime
+support for them.
 
 ## 4. Conformance
 
@@ -362,8 +379,8 @@ The `universal-plugin-conformance` crate provides fixture runners:
 
 - `check_frontend(&plugin, cases)` with `FrontendExpectation::{Parsed, Error}`.
 - `check_backend(&plugin, cases)` with `BackendExpectation::{Generated, Error}`.
-- `check_framework_frontend`, `check_dependency_mapper`, `check_build_provider`,
-  `check_formatter_provider` with `ExpectedOutput`.
+- `check_framework_frontend`, `check_dependency_mapper`, `check_validator`,
+  `check_build_provider`, `check_formatter_provider` with `ExpectedOutput`.
 
 Each runner validates the manifest, rejects an empty suite, compares exact
 results, and checks generated paths. Provider commands are asserted as data and
@@ -378,7 +395,7 @@ host code.
 | `language_frontend` | Dispatched by `--frontend-plugin` | `LanguageFrontend` | Yes |
 | `target_backend` | Dispatched by `plugin:<id>` target | `TargetBackend` | Yes |
 | `dependency_mapper` | Dispatched by `--dependency-plugin` and wizard | `DependencyMapper` | Yes |
-| `validator` | Dispatched by `--validator-plugin` and wizard | Not yet defined | No |
+| `validator` | Dispatched by `--validator-plugin` and wizard | `Validator` | Yes |
 | `framework_frontend` | Manifest accepted; no host dispatch | `FrameworkFrontend` | Yes |
 | `build_provider` | Manifest accepted; no host dispatch | `BuildProvider` | Yes |
 | `formatter_provider` | Manifest accepted; no host dispatch | `FormatterProvider` | Yes |
@@ -393,13 +410,23 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
 - Dynamic plugins run as the invoking user. Process isolation, a cleared
   environment, an empty working directory and bounded messages are enforced,
   but this is not an OS-level security sandbox. Install only plugins you trust.
-- The manifest cannot grant filesystem, network or process capabilities.
+  Native plugins are explicitly TRUSTED/UNSANDBOXED; WASI/WASM sandboxing is
+  deferred with a recorded risk decision in [`THREAT-MODEL.md`](THREAT-MODEL.md).
+- The manifest cannot grant filesystem, network or process capabilities. The
+  host rejects any manifest asking for more, but for a native executable those
+  fields are declarations, not kernel restrictions.
 - Validators and dependency resolvers receive data over the protocol, never a
   writable output path. The host validates every returned path and value.
+- Validators are read-only: a blocking finding stops publication before the
+  destination exists, and a plugin cannot downgrade an error finding.
 - The MCP client cannot install plugins or approve its own destructive action;
   installation and removal are local CLI operations with typed confirmations.
 - Secrets in the host environment are not passed to plugin processes. Do not put
   credentials in manifests, plugin bundles or generated output.
+- Bundle identity: `bundle_fingerprint` is a SHA-256 integrity digest of an
+  installed bundle. It detects substitution but is not a publisher signature;
+  dynamic plugin records expose it as `bundle_sha256`, and it feeds conversion
+  fingerprints, manifests, provenance and reports.
 
 ## 7. Compatibility policy
 

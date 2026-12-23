@@ -6,8 +6,9 @@
 //! absolute imports, typed functions, classes with annotated fields,
 //! `__init__`, instance methods, dataclasses, `Enum` classes, typed locals,
 //! assignments, `if`/`elif`/`else`, `while`, `for ... in`, `break`, `continue`,
-//! `return`, `raise`, and expressions over primitives, strings, lists,
-//! dictionaries with string keys, optionals, unions and named types.
+//! `return`, `raise`, literal `match`/`case` patterns, and expressions over
+//! primitives, strings, lists, dictionaries with string keys, optionals, unions
+//! and named types.
 //!
 //! Unsupported dynamic constructs (`eval`, `exec`, metaclasses, arbitrary
 //! decorators, monkey-patching, descriptors, comprehensions, generators,
@@ -17,10 +18,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use universal_core::{
     BinaryOperator, CatchClause, ClassDeclaration, ClassMember, ClassMemberKind, Declaration,
-    DeclarationKind, EnumVariant, Expression, ExpressionKind, FunctionDeclaration, LiteralValue,
-    LocalBinding, ObjectEntry, Parameter, PrimitiveType, SemanticIr, SemanticIrMetadata,
-    SemanticModule, SourceSpan, Statement, StatementKind, TypeDeclaration, TypeDefinition, TypeRef,
-    TypeRefKind, UnaryOperator, Visibility, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
+    DeclarationKind, EnumVariant, Expression, ExpressionKind, FunctionDeclaration,
+    InterfaceDeclaration, LiteralValue, LocalBinding, MapEntry, ObjectEntry, Parameter,
+    PrimitiveType, SemanticIr, SemanticIrMetadata, SemanticModule, SourceSpan, Statement,
+    StatementKind, SwitchCase, TypeDeclaration, TypeDefinition, TypeRef, TypeRefKind,
+    UnaryOperator, Visibility, SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
 };
 
 use crate::ProjectError;
@@ -36,6 +38,15 @@ struct PythonFile {
 #[derive(Clone)]
 struct TypeSymbol {
     declaration_id: String,
+    /// False for enums, whose call syntax is a value lookup, not construction.
+    constructible: bool,
+    /// True for `Protocol` classes (IR interfaces).
+    protocol: bool,
+    /// A module-level `T = TypeVar("T")`; replaced by a scoped symbol inside generic
+    /// functions and classes.
+    type_var: bool,
+    /// For a TypeVar: the name of its `bound=` Protocol, resolved when scoped.
+    type_var_bound: Option<String>,
 }
 
 #[derive(Clone)]
@@ -109,9 +120,15 @@ fn parse_sources(sources: &[(String, Vec<u8>)]) -> Result<Vec<PythonFile>, Proje
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .map_err(|error| ProjectError::Scan(error.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        // Re-parse incrementally from this file's previous tree when cached.
+        let tree = crate::parse_with_cached_tree(&mut parser, "python", path, source)
             .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
+        if crate::syntax_depth_exceeded(tree.root_node()) {
+            return Err(ProjectError::Unsupported(format!(
+                "Python nesting deeper than {} levels is unsupported: {path}",
+                crate::MAX_SYNTAX_DEPTH
+            )));
+        }
         if tree.root_node().has_error() {
             return Err(ProjectError::Scan(format!(
                 "Python syntax errors block semantic extraction: {path}"
@@ -348,12 +365,22 @@ fn lower_type(
             }
         }
         "none" => TypeRefKind::Primitive(PrimitiveType::Unit),
-        "subscript" => {
-            let value = node
-                .child_by_field_name("value")
-                .ok_or_else(|| python_location(file, node, "generic type has no name"))?;
-            let slice = node
-                .child_by_field_name("subscript")
+        "subscript" | "generic_type" => {
+            // Newer grammars parse `list[int]` in an annotation as `generic_type`
+            // (name + `type_parameter`); expression-style annotations use `subscript`.
+            let (value, slice) = if node.kind() == "generic_type" {
+                let mut cursor = node.walk();
+                let mut children = node.named_children(&mut cursor);
+                (children.next(), children.next())
+            } else {
+                (
+                    node.child_by_field_name("value"),
+                    node.child_by_field_name("subscript"),
+                )
+            };
+            let value =
+                value.ok_or_else(|| python_location(file, node, "generic type has no name"))?;
+            let slice = slice
                 .ok_or_else(|| python_location(file, node, "generic type has no arguments"))?;
             let name = annotation_name(file, value, imports).ok_or_else(|| {
                 python_location(file, value, "generic type name is not resolvable")
@@ -363,7 +390,7 @@ fn lower_type(
                 let children = slice.named_children(&mut cursor).collect::<Vec<_>>();
                 if children.is_empty() {
                     vec![slice]
-                } else if slice.kind() == "tuple" {
+                } else if slice.kind() == "tuple" || slice.kind() == "type_parameter" {
                     children
                 } else {
                     vec![slice]
@@ -456,13 +483,30 @@ fn lower_type(
                         .map(|argument| lower_type(file, argument, types, imports, global_types))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
-                other => {
-                    return Err(python_location(
-                        file,
-                        node,
-                        format!("unsupported generic type `{other}`"),
-                    ))
-                }
+                other => match resolve_type_symbol(other, types, imports, global_types) {
+                    Some(symbol) if !symbol.type_var && symbol.constructible => {
+                        let value_span = source_span(&file.path, value);
+                        TypeRefKind::Generic {
+                            base: Box::new(TypeRef {
+                                span: value_span,
+                                kind: TypeRefKind::Named(symbol.declaration_id),
+                            }),
+                            arguments: arguments
+                                .into_iter()
+                                .map(|argument| {
+                                    lower_type(file, argument, types, imports, global_types)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        }
+                    }
+                    _ => {
+                        return Err(python_location(
+                            file,
+                            node,
+                            format!("unsupported generic type `{other}`"),
+                        ))
+                    }
+                },
             }
         }
         "binary_operator" => {
@@ -532,7 +576,16 @@ fn union_kind(
     })
 }
 
+/// Field types per class declaration id, for typing `a.b.method()` receivers.
+#[derive(Default)]
+struct PyClassTable {
+    fields: BTreeMap<String, BTreeMap<String, TypeRef>>,
+    /// Return types of non-generic top-level functions by declaration id.
+    returns: BTreeMap<String, TypeRef>,
+}
+
 struct PythonLowering<'a> {
+    classes: &'a PyClassTable,
     file: &'a PythonFile,
     function_id: &'a str,
     types: &'a BTreeMap<String, TypeSymbol>,
@@ -541,6 +594,9 @@ struct PythonLowering<'a> {
     functions: &'a BTreeMap<String, FunctionSymbol>,
     scopes: Vec<BTreeMap<String, (String, TypeRef)>>,
     next_local: usize,
+    /// IDs of locals that were assigned again after their declaration; their
+    /// `LocalBinding.mutable` is set after the body is lowered.
+    rebound: std::collections::HashSet<String>,
 }
 
 impl<'a> PythonLowering<'a> {
@@ -562,6 +618,160 @@ impl<'a> PythonLowering<'a> {
                     kind: TypeRefKind::Primitive(PrimitiveType::Unit),
                 },
             )
+        })
+    }
+
+    /// True when a simple expression is statically a `str`. Used to reject
+    /// operations whose Python semantics (string repetition, mixing `str` and
+    /// non-`str` with `+`) no target represents. Unknown types answer false.
+    fn is_string_typed(&self, node: tree_sitter::Node<'_>) -> bool {
+        match node.kind() {
+            "string" | "concatenated_string" => true,
+            "identifier" => self
+                .resolve_value(text(self.file, node).trim())
+                .is_some_and(|(_, ty)| {
+                    matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String))
+                }),
+            "attribute" | "call" => self
+                .receiver_type(node)
+                .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::String))),
+            "parenthesized_expression" => node
+                .named_child(0)
+                .is_some_and(|child| self.is_string_typed(child)),
+            "binary_operator" => {
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return false;
+                };
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| operator.kind() == "+")
+                {
+                    self.is_string_typed(left) || self.is_string_typed(right)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// True when a simple expression is statically a `bool`. Only literals and
+    /// annotated identifiers are known; unknown types answer false. Used to
+    /// reject arithmetic whose boolean-as-integer semantics no target preserves.
+    fn is_boolean_typed(&self, node: tree_sitter::Node<'_>) -> bool {
+        match node.kind() {
+            "true" | "false" => true,
+            "identifier" => self
+                .resolve_value(text(self.file, node).trim())
+                .is_some_and(|(_, ty)| {
+                    matches!(ty.kind, TypeRefKind::Primitive(PrimitiveType::Boolean))
+                }),
+            "parenthesized_expression" => node
+                .named_child(0)
+                .is_some_and(|child| self.is_boolean_typed(child)),
+            _ => false,
+        }
+    }
+
+    /// `receiver.method(args)` where the receiver is a local, parameter or `self`
+    /// whose declared type is a user class. Calls on builtin objects (`list.append`,
+    /// `str.upper`, ...) have different semantics in every target and are refused.
+    /// Static type of a method-call receiver: a variable, `self`, or an attribute
+    /// chain resolved through the class field table.
+    fn receiver_type(&self, node: tree_sitter::Node<'_>) -> Option<TypeRef> {
+        match node.kind() {
+            "identifier" => self
+                .resolve_value(text(self.file, node).trim())
+                .map(|(_, ty)| ty),
+            "call" => {
+                let callee = node.child_by_field_name("function")?;
+                if callee.kind() != "identifier" {
+                    return None;
+                }
+                let symbol = self.functions.get(text(self.file, callee).trim())?;
+                self.classes.returns.get(&symbol.declaration_id).cloned()
+            }
+            "attribute" => {
+                let owner = self.receiver_type(node.child_by_field_name("object")?)?;
+                let class_id = match owner.kind {
+                    TypeRefKind::Named(id) => id,
+                    TypeRefKind::Generic { base, .. } => match base.kind {
+                        TypeRefKind::Named(id) => id,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let attribute = node.child_by_field_name("attribute")?;
+                self.classes
+                    .fields
+                    .get(&class_id)?
+                    .get(text(self.file, attribute).trim())
+                    .cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_method_call(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+        function: tree_sitter::Node<'_>,
+    ) -> Result<Expression, ProjectError> {
+        let span = source_span(&self.file.path, node);
+        let object = function
+            .child_by_field_name("object")
+            .ok_or_else(|| python_location(self.file, function, "method call has no receiver"))?;
+        let attribute = function
+            .child_by_field_name("attribute")
+            .ok_or_else(|| python_location(self.file, function, "method call has no name"))?;
+        let receiver_is_user_class = self.receiver_type(object).is_some_and(|ty| match ty.kind {
+            TypeRefKind::Named(_) => true,
+            TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
+            _ => false,
+        });
+        if !receiver_is_user_class {
+            return Err(python_location(
+                self.file,
+                function,
+                "method calls are supported only on variables typed as a user class",
+            ));
+        }
+        let target = self.lower_expression(object)?;
+        let arguments_node = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+        let mut cursor = arguments_node.walk();
+        let mut arguments = Vec::new();
+        for argument in arguments_node.named_children(&mut cursor) {
+            if matches!(
+                argument.kind(),
+                "keyword_argument" | "list_splat" | "dictionary_splat"
+            ) {
+                return Err(python_location(
+                    self.file,
+                    argument,
+                    "keyword and splat arguments are unsupported",
+                ));
+            }
+            arguments.push(self.lower_expression(argument)?);
+        }
+        Ok(Expression {
+            id: format!("{span:?}::call"),
+            span: span.clone(),
+            kind: ExpressionKind::Call {
+                callee: Box::new(Expression {
+                    id: format!("{span:?}::callee"),
+                    span,
+                    kind: ExpressionKind::Member {
+                        target: Box::new(target),
+                        member: text(self.file, attribute).trim().to_string(),
+                    },
+                }),
+                arguments,
+            },
         })
     }
 
@@ -615,9 +825,28 @@ impl<'a> PythonLowering<'a> {
                 let attribute = node
                     .child_by_field_name("attribute")
                     .ok_or_else(|| python_location(self.file, node, "attribute has no name"))?;
+                let member = text(self.file, attribute).trim().to_string();
+                // `Color.RED`: the object names an enum type, not a value.
+                let enum_type = (object.kind() == "identifier")
+                    .then(|| text(self.file, object).trim().to_string())
+                    .filter(|name| self.resolve_value(name).is_none())
+                    .and_then(|name| {
+                        resolve_type_symbol(&name, self.types, self.imports, self.global_types)
+                    })
+                    .filter(|symbol| !symbol.constructible);
+                let target = match enum_type {
+                    Some(symbol) => Expression {
+                        id: format!("{span:?}::enum"),
+                        span: span.clone(),
+                        kind: ExpressionKind::Identifier {
+                            declaration_id: symbol.declaration_id,
+                        },
+                    },
+                    None => self.lower_expression(object)?,
+                };
                 ExpressionKind::Member {
-                    target: Box::new(self.lower_expression(object)?),
-                    member: text(self.file, attribute).trim().to_string(),
+                    target: Box::new(target),
+                    member,
                 }
             }
             "subscript" => {
@@ -639,6 +868,9 @@ impl<'a> PythonLowering<'a> {
                 let function = node
                     .child_by_field_name("function")
                     .ok_or_else(|| python_location(self.file, node, "call has no function"))?;
+                if function.kind() == "attribute" {
+                    return self.lower_method_call(node, function);
+                }
                 if function.kind() != "identifier" {
                     return Err(python_location(
                         self.file,
@@ -647,9 +879,58 @@ impl<'a> PythonLowering<'a> {
                     ));
                 }
                 let name = text(self.file, function).trim();
-                let (declaration_id, _) = self.resolve_value(name).ok_or_else(|| {
-                    python_location(self.file, function, format!("unresolved function `{name}`"))
-                })?;
+                if name == "len" && self.resolve_value("len").is_none() {
+                    // `len(xs)` on a list-typed value; strings/dicts differ per target.
+                    let arguments_node = node
+                        .child_by_field_name("arguments")
+                        .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+                    let mut cursor = arguments_node.walk();
+                    let arguments = arguments_node
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() != "comment")
+                        .collect::<Vec<_>>();
+                    let [argument] = arguments.as_slice() else {
+                        return Err(python_location(self.file, node, "`len` takes one argument"));
+                    };
+                    let is_list = self
+                        .receiver_type(*argument)
+                        .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Array(_)));
+                    if !is_list {
+                        return Err(python_location(
+                            self.file,
+                            node,
+                            "`len` is only supported on values statically typed as `list[T]`",
+                        ));
+                    }
+                    let value = self.lower_expression(*argument)?;
+                    return Ok(Expression {
+                        id: format!("{:?}::length", source_span(&self.file.path, node)),
+                        span: source_span(&self.file.path, node),
+                        kind: ExpressionKind::Length {
+                            value: Box::new(value),
+                            float: false,
+                        },
+                    });
+                }
+                let constructed = if self.resolve_value(name).is_none() {
+                    resolve_type_symbol(name, self.types, self.imports, self.global_types)
+                        .filter(|symbol| symbol.constructible)
+                } else {
+                    None
+                };
+                let (declaration_id, _) = match &constructed {
+                    Some(symbol) => (symbol.declaration_id.clone(), None),
+                    None => {
+                        let (id, ty) = self.resolve_value(name).ok_or_else(|| {
+                            python_location(
+                                self.file,
+                                function,
+                                format!("unresolved function `{name}`"),
+                            )
+                        })?;
+                        (id, Some(ty))
+                    }
+                };
                 let arguments_node = node
                     .child_by_field_name("arguments")
                     .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
@@ -668,13 +949,15 @@ impl<'a> PythonLowering<'a> {
                     }
                     arguments.push(self.lower_expression(argument)?);
                 }
-                ExpressionKind::Call {
-                    callee: Box::new(Expression {
-                        id: format!("{span:?}::callee"),
-                        span: span.clone(),
-                        kind: ExpressionKind::Identifier { declaration_id },
-                    }),
-                    arguments,
+                let callee = Box::new(Expression {
+                    id: format!("{span:?}::callee"),
+                    span: span.clone(),
+                    kind: ExpressionKind::Identifier { declaration_id },
+                });
+                if constructed.is_some() {
+                    ExpressionKind::New { callee, arguments }
+                } else {
+                    ExpressionKind::Call { callee, arguments }
                 }
             }
             "binary_operator" => {
@@ -692,7 +975,8 @@ impl<'a> PythonLowering<'a> {
                     "-" => BinaryOperator::Subtract,
                     "*" => BinaryOperator::Multiply,
                     "/" => BinaryOperator::Divide,
-                    "%" | "//" | "**" | "&" | "|" | "^" | "<<" | ">>" | "@" => {
+                    "%" => BinaryOperator::Modulo,
+                    "//" | "**" | "&" | "|" | "^" | "<<" | ">>" | "@" => {
                         return Err(python_location(
                             self.file,
                             operator,
@@ -710,6 +994,43 @@ impl<'a> PythonLowering<'a> {
                         ))
                     }
                 };
+                // Python repeats strings with `*` and raises TypeError when `+`
+                // mixes `str` with another type. No target IR operator represents
+                // repetition, and Rust's concatenation would silently succeed on
+                // the invalid mix, so both are refused instead of mistranslated.
+                match operator {
+                    BinaryOperator::Multiply
+                        if self.is_string_typed(left) || self.is_string_typed(right) =>
+                    {
+                        return Err(python_location(
+                            self.file,
+                            node,
+                            "string repetition has no semantics-preserving IR representation",
+                        ))
+                    }
+                    BinaryOperator::Add
+                        if self.is_string_typed(left) != self.is_string_typed(right) =>
+                    {
+                        return Err(python_location(
+                            self.file,
+                            node,
+                            "concatenation of a string with a non-string value is unsupported",
+                        ))
+                    }
+                    BinaryOperator::Modulo
+                        if self.is_string_typed(left)
+                            || self.is_string_typed(right)
+                            || self.is_boolean_typed(left)
+                            || self.is_boolean_typed(right) =>
+                    {
+                        return Err(python_location(
+                            self.file,
+                            node,
+                            "`%` on strings or booleans has no semantics-preserving IR representation",
+                        ))
+                    }
+                    _ => {}
+                }
                 ExpressionKind::Binary {
                     operator,
                     left: Box::new(self.lower_expression(left)?),
@@ -739,11 +1060,22 @@ impl<'a> PythonLowering<'a> {
                     "<=" => BinaryOperator::LessThanOrEqual,
                     ">" => BinaryOperator::GreaterThan,
                     ">=" => BinaryOperator::GreaterThanOrEqual,
+                    // `x is None` / `x is not None` is the only identity test with a
+                    // defined meaning in every target.
+                    "is" | "is not"
+                        if operands.iter().filter(|o| o.kind() == "none").count() == 1 =>
+                    {
+                        if operator.kind() == "is" {
+                            BinaryOperator::Equal
+                        } else {
+                            BinaryOperator::NotEqual
+                        }
+                    }
                     "is" | "is not" | "in" | "not in" => {
                         return Err(python_location(
                             self.file,
                             operator,
-                            "identity and membership comparisons are unsupported",
+                            "identity comparisons other than `is None` and membership comparisons are unsupported",
                         ))
                     }
                     other => {
@@ -754,6 +1086,24 @@ impl<'a> PythonLowering<'a> {
                         ))
                     }
                 };
+                // Python compares str with non-str by raising (ordering) or
+                // answering False (equality); the Rust target would not compile.
+                if matches!(
+                    operator,
+                    BinaryOperator::Equal
+                        | BinaryOperator::NotEqual
+                        | BinaryOperator::LessThan
+                        | BinaryOperator::LessThanOrEqual
+                        | BinaryOperator::GreaterThan
+                        | BinaryOperator::GreaterThanOrEqual
+                ) && self.is_string_typed(operands[0]) != self.is_string_typed(operands[1])
+                {
+                    return Err(python_location(
+                        self.file,
+                        node,
+                        "comparison of a string with a non-string value is unsupported",
+                    ));
+                }
                 ExpressionKind::Binary {
                     operator,
                     left: Box::new(self.lower_expression(operands[0])?),
@@ -794,6 +1144,17 @@ impl<'a> PythonLowering<'a> {
                     right: Box::new(self.lower_expression(right)?),
                 }
             }
+            "not_operator" => {
+                // In some positions tree-sitter-python exposes `not x` as a bare
+                // `not_operator` node rather than a `unary_operator`.
+                let argument = node
+                    .named_child(0)
+                    .ok_or_else(|| python_location(self.file, node, "`not` has no operand"))?;
+                ExpressionKind::Unary {
+                    operator: UnaryOperator::Not,
+                    operand: Box::new(self.lower_expression(argument)?),
+                }
+            }
             "unary_operator" => {
                 let operator = node
                     .child_by_field_name("operator")
@@ -804,7 +1165,8 @@ impl<'a> PythonLowering<'a> {
                     .ok_or_else(|| python_location(self.file, node, "unary has no argument"))?;
                 let operator = match operator.kind() {
                     "-" => UnaryOperator::Negate,
-                    "not" => UnaryOperator::Not,
+                    // The Python grammar names the `not` token `not_operator`.
+                    "not" | "not_operator" => UnaryOperator::Not,
                     "+" => return self.lower_expression(argument),
                     "~" => {
                         return Err(python_location(
@@ -836,7 +1198,7 @@ impl<'a> PythonLowering<'a> {
             }
             "dictionary" => {
                 let mut cursor = node.walk();
-                let mut entries = Vec::new();
+                let mut pairs = Vec::new();
                 for pair in node.named_children(&mut cursor) {
                     if pair.kind() != "pair" {
                         return Err(python_location(
@@ -848,25 +1210,43 @@ impl<'a> PythonLowering<'a> {
                     let key = pair.child_by_field_name("key").ok_or_else(|| {
                         python_location(self.file, pair, "dictionary entry has no key")
                     })?;
-                    if key.kind() != "string" {
-                        return Err(python_location(
-                            self.file,
-                            key,
-                            "only string dictionary keys are supported",
-                        ));
-                    }
-                    let key = parse_python_string(text(self.file, key)).ok_or_else(|| {
-                        python_location(self.file, key, "unsupported dictionary key")
-                    })?;
                     let value = pair.child_by_field_name("value").ok_or_else(|| {
                         python_location(self.file, pair, "dictionary entry has no value")
                     })?;
-                    entries.push(ObjectEntry {
-                        key,
-                        value: self.lower_expression(value)?,
-                    });
+                    pairs.push((key, value));
                 }
-                ExpressionKind::Object { entries }
+                if pairs.iter().all(|(key, _)| key.kind() == "string") {
+                    let mut entries = Vec::new();
+                    for (key, value) in pairs {
+                        let key = parse_python_string(text(self.file, key)).ok_or_else(|| {
+                            python_location(self.file, key, "unsupported dictionary key")
+                        })?;
+                        entries.push(ObjectEntry {
+                            key,
+                            value: self.lower_expression(value)?,
+                        });
+                    }
+                    ExpressionKind::Object { entries }
+                } else {
+                    // Non-string keys are general mappings; Python dicts preserve
+                    // insertion order, which the ordered `Map` node records.
+                    let mut entries = Vec::new();
+                    for (key, value) in pairs {
+                        entries.push(MapEntry {
+                            key: self.lower_expression(key)?,
+                            value: self.lower_expression(value)?,
+                        });
+                    }
+                    ExpressionKind::Map { entries }
+                }
+            }
+            "set" => {
+                let mut cursor = node.walk();
+                let elements = node
+                    .named_children(&mut cursor)
+                    .map(|element| self.lower_expression(element))
+                    .collect::<Result<Vec<_>, _>>()?;
+                ExpressionKind::Set { elements }
             }
             "conditional_expression" => {
                 let condition = node.child_by_field_name("condition");
@@ -913,6 +1293,7 @@ impl<'a> PythonLowering<'a> {
         let span = source_span(&self.file.path, node);
         let id = format!("{span:?}::{}::stmt", node.kind());
         let kind = match node.kind() {
+            "comment" => return Ok(None),
             "expression_statement" => {
                 let Some(child) = node.named_child(0) else {
                     return Ok(None);
@@ -987,11 +1368,7 @@ impl<'a> PythonLowering<'a> {
                 let else_branch = match alternative {
                     Some(alternative) => {
                         self.scopes.push(BTreeMap::new());
-                        let lowered = if alternative.kind() == "elif_clause" {
-                            self.lower_elif(alternative)?
-                        } else {
-                            self.lower_statement(alternative)?
-                        };
+                        let lowered = self.lower_alternative(alternative)?;
                         self.scopes.pop();
                         lowered.map(Box::new)
                     }
@@ -1004,6 +1381,13 @@ impl<'a> PythonLowering<'a> {
                 }
             }
             "while_statement" => {
+                if node.child_by_field_name("alternative").is_some() {
+                    return Err(python_location(
+                        self.file,
+                        node,
+                        "loop `else` clauses are unsupported",
+                    ));
+                }
                 let condition = node.child_by_field_name("condition").ok_or_else(|| {
                     python_location(self.file, node, "while statement has no condition")
                 })?;
@@ -1025,6 +1409,13 @@ impl<'a> PythonLowering<'a> {
                 }
             }
             "for_statement" => {
+                if node.child_by_field_name("alternative").is_some() {
+                    return Err(python_location(
+                        self.file,
+                        node,
+                        "loop `else` clauses are unsupported",
+                    ));
+                }
                 let left = node
                     .child_by_field_name("left")
                     .ok_or_else(|| python_location(self.file, node, "for loop has no binding"))?;
@@ -1080,6 +1471,7 @@ impl<'a> PythonLowering<'a> {
                         name,
                         span: source_span(&self.file.path, left),
                         ty: element_type,
+                        mutable: false,
                     },
                     iterable,
                     body: Box::new(body.unwrap_or(Statement {
@@ -1098,6 +1490,13 @@ impl<'a> PythonLowering<'a> {
                 let value = node.named_child(0).ok_or_else(|| {
                     python_location(self.file, node, "bare `raise` is unsupported")
                 })?;
+                if node.named_child(1).is_some() {
+                    return Err(python_location(
+                        self.file,
+                        node,
+                        "`raise ... from ...` is unsupported; the cause chain is not modeled",
+                    ));
+                }
                 StatementKind::Throw {
                     value: self.lower_expression(value)?,
                 }
@@ -1134,6 +1533,39 @@ impl<'a> PythonLowering<'a> {
                 }
                 let catch = match handlers.first() {
                     Some(handler) => {
+                        // The IR has one untyped catch. A narrower source handler
+                        // (`except ValueError`) would silently widen in the target.
+                        let handler_type = handler
+                            .named_child(0)
+                            .filter(|child| child.kind() != "block");
+                        if let Some(handler_type) = handler_type {
+                            let type_node = if handler_type.kind() == "as_pattern" {
+                                handler_type.named_child(0)
+                            } else {
+                                Some(handler_type)
+                            };
+                            let type_name =
+                                type_node.map(|node| text(self.file, node).trim().to_string());
+                            match type_name.as_deref() {
+                                Some("Exception" | "BaseException") => {}
+                                Some(other) => {
+                                    return Err(python_location(
+                                        self.file,
+                                        handler_type,
+                                        format!(
+                                            "only catch-all `except Exception` is modeled; `except {other}` would become catch-all in the target"
+                                        ),
+                                    ))
+                                }
+                                None => {
+                                    return Err(python_location(
+                                        self.file,
+                                        handler_type,
+                                        "except type is malformed",
+                                    ))
+                                }
+                            }
+                        }
                         self.scopes.push(BTreeMap::new());
                         let binding = match handler.named_child(0) {
                             Some(parameter) if parameter.kind() == "as_pattern" => {
@@ -1164,6 +1596,7 @@ impl<'a> PythonLowering<'a> {
                                     name,
                                     span: source_span(&self.file.path, alias),
                                     ty: None,
+                                    mutable: false,
                                 })
                             }
                             _ => None,
@@ -1255,6 +1688,7 @@ impl<'a> PythonLowering<'a> {
                         name,
                         span: source_span(&self.file.path, left),
                         ty: Some(ty),
+                        mutable: false,
                     },
                     initializer,
                 }
@@ -1280,13 +1714,7 @@ impl<'a> PythonLowering<'a> {
                     "with statements are unsupported",
                 ))
             }
-            "match_statement" => {
-                return Err(python_location(
-                    self.file,
-                    node,
-                    "match statements are unsupported",
-                ))
-            }
+            "match_statement" => self.lower_match(node)?,
             "assert_statement" => {
                 return Err(python_location(
                     self.file,
@@ -1312,6 +1740,107 @@ impl<'a> PythonLowering<'a> {
         Ok(Some(Statement { id, span, kind }))
     }
 
+    /// Lowers the subset of Python `match` that maps exactly onto a literal
+    /// `switch`: one integer, float or string literal pattern per case, or the
+    /// `_` wildcard (which must come last). Guards, captures, sequence/class
+    /// patterns, or-patterns and singleton patterns (`None`/`True`/`False`, whose
+    /// match uses identity rather than equality) are refused.
+    fn lower_match(&mut self, node: tree_sitter::Node<'_>) -> Result<StatementKind, ProjectError> {
+        let subject = node
+            .child_by_field_name("subject")
+            .ok_or_else(|| python_location(self.file, node, "match statement has no subject"))?;
+        let discriminant = self.lower_expression(subject)?;
+        let body = node
+            .child_by_field_name("body")
+            .ok_or_else(|| python_location(self.file, node, "match statement has no body"))?;
+        let mut cases = Vec::new();
+        let mut seen_wildcard = false;
+        let mut cursor = body.walk();
+        for clause in body.named_children(&mut cursor) {
+            if clause.kind() != "case_clause" {
+                return Err(python_location(
+                    self.file,
+                    clause,
+                    "unsupported match body entry",
+                ));
+            }
+            if seen_wildcard {
+                return Err(python_location(
+                    self.file,
+                    clause,
+                    "unreachable case after the `_` wildcard",
+                ));
+            }
+            if clause.child_by_field_name("guard").is_some() {
+                return Err(python_location(
+                    self.file,
+                    clause,
+                    "match guards are unsupported",
+                ));
+            }
+            let patterns = clause
+                .children(&mut clause.walk())
+                .filter(|child| child.kind() == "case_pattern")
+                .collect::<Vec<_>>();
+            let [pattern] = patterns.as_slice() else {
+                return Err(python_location(
+                    self.file,
+                    clause,
+                    "sequence patterns are unsupported",
+                ));
+            };
+            let test = if text(self.file, *pattern).trim() == "_" {
+                seen_wildcard = true;
+                None
+            } else {
+                let pattern_node = pattern.named_child(0).ok_or_else(|| {
+                    python_location(self.file, *pattern, "case pattern has no content")
+                })?;
+                match pattern_node.kind() {
+                    "integer" | "float" | "string" => Some(self.lower_expression(pattern_node)?),
+                    other => {
+                        return Err(python_location(
+                            self.file,
+                            pattern_node,
+                            format!(
+                                "match pattern `{other}` is unsupported; only integer, float, string and `_` patterns are modeled"
+                            ),
+                        ))
+                    }
+                }
+            };
+            let consequence = clause
+                .child_by_field_name("consequence")
+                .ok_or_else(|| python_location(self.file, clause, "case clause has no body"))?;
+            self.scopes.push(BTreeMap::new());
+            let lowered = self.lower_statement(consequence)?;
+            self.scopes.pop();
+            let statements = match lowered.map(|statement| statement.kind) {
+                Some(StatementKind::Block { statements }) => statements,
+                None => Vec::new(),
+                Some(_) => {
+                    return Err(python_location(
+                        self.file,
+                        consequence,
+                        "case body did not lower to a block",
+                    ))
+                }
+            };
+            cases.push(SwitchCase { test, statements });
+        }
+        if cases.is_empty() {
+            return Err(python_location(
+                self.file,
+                node,
+                "match statement has no cases",
+            ));
+        }
+        Ok(StatementKind::Switch {
+            discriminant,
+            cases,
+        })
+    }
+
     fn lower_elif(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -1333,11 +1862,7 @@ impl<'a> PythonLowering<'a> {
         let else_branch = match alternative {
             Some(alternative) => {
                 self.scopes.push(BTreeMap::new());
-                let lowered = if alternative.kind() == "elif_clause" {
-                    self.lower_elif(alternative)?
-                } else {
-                    self.lower_statement(alternative)?
-                };
+                let lowered = self.lower_alternative(alternative)?;
                 self.scopes.pop();
                 lowered.map(Box::new)
             }
@@ -1352,6 +1877,24 @@ impl<'a> PythonLowering<'a> {
                 else_branch,
             },
         }))
+    }
+
+    /// Lowers an `if`/`elif` alternative: a chained `elif`, an `else` clause or a
+    /// plain statement.
+    fn lower_alternative(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+    ) -> Result<Option<Statement>, ProjectError> {
+        match node.kind() {
+            "elif_clause" => self.lower_elif(node),
+            "else_clause" => {
+                let body = node
+                    .child_by_field_name("body")
+                    .ok_or_else(|| python_location(self.file, node, "else has no body"))?;
+                self.lower_statement(body)
+            }
+            _ => self.lower_statement(node),
+        }
     }
 
     fn lower_annotated_assignment(
@@ -1398,6 +1941,7 @@ impl<'a> PythonLowering<'a> {
                     name,
                     span: source_span(&self.file.path, left),
                     ty: Some(ty),
+                    mutable: false,
                 },
                 initializer,
             },
@@ -1425,6 +1969,21 @@ impl<'a> PythonLowering<'a> {
                 "type comments are unsupported",
             ));
         }
+        // A second assignment to an existing local makes its declaration mutable;
+        // the binding itself was already emitted, so it is marked afterwards.
+        let rebound_id = if left.kind() == "identifier" {
+            let name = text(self.file, left).trim();
+            self.scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(name))
+                .map(|(id, _)| id.clone())
+        } else {
+            None
+        };
+        if let Some(id) = rebound_id {
+            self.rebound.insert(id);
+        }
         Ok(Statement {
             id: format!("{:?}::assignment::stmt", source_span(&self.file.path, node)),
             span: source_span(&self.file.path, node),
@@ -1433,6 +1992,74 @@ impl<'a> PythonLowering<'a> {
                 value: self.lower_expression(right)?,
             },
         })
+    }
+}
+
+/// Marks `LocalBinding.mutable` on declarations whose ID was assigned again
+/// after the declaration, so a backend that cares (Rust `let mut`) can see it.
+fn mark_rebound_bindings(statement: &mut Statement, rebound: &std::collections::HashSet<String>) {
+    match &mut statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                mark_rebound_bindings(statement, rebound);
+            }
+        }
+        StatementKind::Let { binding, .. } => {
+            if rebound.contains(&binding.id) {
+                binding.mutable = true;
+            }
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            mark_rebound_bindings(then_branch, rebound);
+            if let Some(branch) = else_branch {
+                mark_rebound_bindings(branch, rebound);
+            }
+        }
+        StatementKind::While { body, .. } => mark_rebound_bindings(body, rebound),
+        StatementKind::For {
+            initializer, body, ..
+        } => {
+            if let Some(initializer) = initializer {
+                mark_rebound_bindings(initializer, rebound);
+            }
+            mark_rebound_bindings(body, rebound);
+        }
+        StatementKind::ForEach { binding, body, .. } => {
+            if rebound.contains(&binding.id) {
+                binding.mutable = true;
+            }
+            mark_rebound_bindings(body, rebound);
+        }
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            mark_rebound_bindings(body, rebound);
+            if let Some(catch) = catch {
+                if let Some(binding) = &mut catch.binding {
+                    if rebound.contains(&binding.id) {
+                        binding.mutable = true;
+                    }
+                }
+                mark_rebound_bindings(&mut catch.body, rebound);
+            }
+            if let Some(finally) = finally {
+                mark_rebound_bindings(finally, rebound);
+            }
+        }
+        StatementKind::Switch { cases, .. } => {
+            for case in cases {
+                for statement in &mut case.statements {
+                    mark_rebound_bindings(statement, rebound);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1490,6 +2117,7 @@ fn parse_python_string(source: &str) -> Option<String> {
 
 #[derive(Clone, Copy)]
 struct PythonContext<'a> {
+    classes: &'a PyClassTable,
     types: &'a BTreeMap<String, TypeSymbol>,
     imports: &'a BTreeMap<String, ImportSymbol>,
     global_types: &'a BTreeMap<(String, String), TypeSymbol>,
@@ -1503,15 +2131,34 @@ fn lower_function(
     context: PythonContext<'_>,
     this_type: Option<&TypeRef>,
 ) -> Result<FunctionDeclaration, ProjectError> {
+    lower_function_inner(file, node, declaration_id, context, this_type, false)
+}
+
+/// `stub` lowers a bodiless signature (a protocol method): the body is not read.
+fn lower_function_inner(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    context: PythonContext<'_>,
+    this_type: Option<&TypeRef>,
+    stub: bool,
+) -> Result<FunctionDeclaration, ProjectError> {
+    let parameters_node = node
+        .child_by_field_name("parameters")
+        .ok_or_else(|| python_location(file, node, "function has no parameters"))?;
+    let mut used_type_vars = Vec::new();
+    type_vars_under(file, parameters_node, context.types, &mut used_type_vars);
+    if let Some(annotation) = node.child_by_field_name("return_type") {
+        type_vars_under(file, annotation, context.types, &mut used_type_vars);
+    }
+    let (type_parameters, scoped_types) =
+        scope_type_vars(file, node, declaration_id, &used_type_vars, context.types);
     let (types, imports, global_types, functions) = (
-        context.types,
+        &scoped_types,
         context.imports,
         context.global_types,
         context.functions,
     );
-    let parameters_node = node
-        .child_by_field_name("parameters")
-        .ok_or_else(|| python_location(file, node, "function has no parameters"))?;
     let return_type = match node.child_by_field_name("return_type") {
         Some(annotation) => lower_type(file, annotation, types, imports, global_types)?,
         None => TypeRef {
@@ -1524,6 +2171,7 @@ fn lower_function(
         .any(|child| child.kind() == "async");
 
     let mut lowering = PythonLowering {
+        classes: context.classes,
         file,
         function_id: declaration_id,
         types,
@@ -1532,6 +2180,7 @@ fn lower_function(
         functions,
         scopes: vec![BTreeMap::new()],
         next_local: 0,
+        rebound: std::collections::HashSet::new(),
     };
     let mut parameters = Vec::new();
     let mut cursor = parameters_node.walk();
@@ -1624,6 +2273,15 @@ fn lower_function(
     let body_node = node
         .child_by_field_name("body")
         .ok_or_else(|| python_location(file, node, "function has no body"))?;
+    if stub {
+        return Ok(FunctionDeclaration {
+            type_parameters,
+            async_,
+            parameters,
+            return_type,
+            body: None,
+        });
+    }
     let block = lowering.lower_statement(body_node)?;
     let body = match block {
         Some(statement) => Some(statement),
@@ -1635,7 +2293,23 @@ fn lower_function(
             },
         }),
     };
+    let mut body = body;
+    if let Some(statement) = &mut body {
+        mark_rebound_bindings(statement, &lowering.rebound);
+    }
+    if node.child_by_field_name("return_type").is_none()
+        && body
+            .as_ref()
+            .is_some_and(universal_core::statement_returns_value)
+    {
+        return Err(python_location(
+            file,
+            node,
+            "function returns a value but has no return type annotation",
+        ));
+    }
     Ok(FunctionDeclaration {
+        type_parameters,
         async_,
         parameters,
         return_type,
@@ -1643,21 +2317,267 @@ fn lower_function(
     })
 }
 
+/// Names bound by `T = TypeVar("T")` at module level. Bounds, constraints and variance
+/// are refused.
+fn module_type_vars(file: &PythonFile) -> Result<BTreeMap<String, Option<String>>, ProjectError> {
+    let mut names = BTreeMap::new();
+    let root = file.tree.root_node();
+    let mut cursor = root.walk();
+    for statement in root.children(&mut cursor) {
+        if statement.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(assignment) = statement.named_child(0) else {
+            continue;
+        };
+        if assignment.kind() != "assignment" || assignment.child_by_field_name("type").is_some() {
+            continue;
+        }
+        let (Some(left), Some(right)) = (
+            assignment.child_by_field_name("left"),
+            assignment.child_by_field_name("right"),
+        ) else {
+            continue;
+        };
+        if left.kind() != "identifier" || right.kind() != "call" {
+            continue;
+        }
+        let callee = right
+            .child_by_field_name("function")
+            .map(|node| text(file, node).trim().to_string())
+            .unwrap_or_default();
+        if callee != "TypeVar" && callee != "typing.TypeVar" {
+            continue;
+        }
+        let mut bound = None;
+        if let Some(arguments) = right.child_by_field_name("arguments") {
+            let mut arguments_cursor = arguments.walk();
+            for (index, argument) in arguments.named_children(&mut arguments_cursor).enumerate() {
+                let is_bound = argument.kind() == "keyword_argument"
+                    && argument
+                        .child_by_field_name("name")
+                        .is_some_and(|name| text(file, name).trim() == "bound");
+                if index == 0 && argument.kind() == "string" {
+                    continue;
+                }
+                if is_bound {
+                    let value = argument.child_by_field_name("value");
+                    match value {
+                        Some(value) if value.kind() == "identifier" => {
+                            bound = Some(text(file, value).trim().to_string());
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(python_location(
+                    file,
+                    argument,
+                    "only `bound=<Protocol>` is supported on a TypeVar; constraints and variance are unsupported",
+                ));
+            }
+        }
+        names.insert(text(file, left).trim().to_string(), bound);
+    }
+    Ok(names)
+}
+
+/// Names of module TypeVars mentioned under `node`, in first-use order.
+fn type_vars_under(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    types: &BTreeMap<String, TypeSymbol>,
+    out: &mut Vec<String>,
+) {
+    if node.kind() == "identifier" {
+        let name = text(file, node).trim();
+        if types.get(name).is_some_and(|symbol| symbol.type_var) && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        type_vars_under(file, child, types, out);
+    }
+}
+
+/// Scoped copies of `names` as ordinary type symbols owned by `owner_id`.
+fn scope_type_vars(
+    file: &PythonFile,
+    anchor: tree_sitter::Node<'_>,
+    owner_id: &str,
+    names: &[String],
+    types: &BTreeMap<String, TypeSymbol>,
+) -> (
+    Vec<universal_core::TypeParameter>,
+    BTreeMap<String, TypeSymbol>,
+) {
+    let mut scoped = types.clone();
+    let mut parameters = Vec::new();
+    for name in names {
+        let id = format!("{owner_id}::type_param::{name}");
+        let bounds = types
+            .get(name)
+            .and_then(|symbol| symbol.type_var_bound.as_ref())
+            .and_then(|bound| types.get(bound))
+            .filter(|symbol| symbol.protocol)
+            .map(|symbol| vec![symbol.declaration_id.clone()])
+            .unwrap_or_default();
+        scoped.insert(
+            name.clone(),
+            TypeSymbol {
+                declaration_id: id.clone(),
+                constructible: false,
+                protocol: false,
+                type_var: false,
+                type_var_bound: None,
+            },
+        );
+        parameters.push(universal_core::TypeParameter {
+            id,
+            name: name.clone(),
+            bounds,
+            span: source_span(&file.path, anchor),
+        });
+    }
+    (parameters, scoped)
+}
+
+/// True when a function body is only `...`, `pass` and/or a docstring.
+fn is_stub_body(file: &PythonFile, body: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = body.walk();
+    let stub = body.named_children(&mut cursor).all(|statement| {
+        statement.kind() == "pass_statement"
+            || (statement.kind() == "expression_statement"
+                && statement
+                    .named_child(0)
+                    .is_some_and(|child| matches!(child.kind(), "ellipsis" | "string")))
+    });
+    let _ = file;
+    stub
+}
+
+/// `class Shape(Protocol): def area(self) -> float: ...` becomes an IR interface.
+fn lower_protocol_class(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    bases: Vec<String>,
+    context: PythonContext<'_>,
+) -> Result<DeclarationKind, ProjectError> {
+    let body = node
+        .child_by_field_name("body")
+        .ok_or_else(|| python_location(file, node, "protocol has no body"))?;
+    let mut members = Vec::new();
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "function_definition" => {
+                let name = declared_name(file, member)
+                    .ok_or_else(|| python_location(file, member, "method has no name"))?;
+                let body_node = member
+                    .child_by_field_name("body")
+                    .ok_or_else(|| python_location(file, member, "method has no body"))?;
+                if !is_stub_body(file, body_node) {
+                    return Err(python_location(
+                        file,
+                        member,
+                        "protocol methods must have a stub body (`...`)",
+                    ));
+                }
+                let member_id = format!("{declaration_id}::member::{name}");
+                let function = lower_function_inner(file, member, &member_id, context, None, true)?;
+                if function.async_ {
+                    return Err(python_location(
+                        file,
+                        member,
+                        "async protocol methods are unsupported",
+                    ));
+                }
+                members.push(ClassMember {
+                    id: member_id,
+                    name,
+                    span: source_span(&file.path, member),
+                    visibility: Visibility::Public,
+                    kind: ClassMemberKind::Method(function),
+                });
+            }
+            "expression_statement" | "pass_statement" => {
+                let is_docstring_or_pass = member.kind() == "pass_statement"
+                    || member
+                        .named_child(0)
+                        .is_some_and(|child| matches!(child.kind(), "string" | "ellipsis"));
+                if !is_docstring_or_pass {
+                    return Err(python_location(
+                        file,
+                        member,
+                        "protocol data members cannot be mixed with methods; only methods are supported",
+                    ));
+                }
+            }
+            other => {
+                return Err(python_location(
+                    file,
+                    member,
+                    format!("protocol member `{other}` is unsupported"),
+                ))
+            }
+        }
+    }
+    Ok(DeclarationKind::Interface(Box::new(InterfaceDeclaration {
+        type_parameters: Vec::new(),
+        extends: bases,
+        members,
+    })))
+}
+
+fn is_protocol_header(file: &PythonFile, node: tree_sitter::Node<'_>) -> bool {
+    node.child_by_field_name("superclasses")
+        .is_some_and(|superclasses| {
+            let mut cursor = superclasses.walk();
+            let found = superclasses
+                .named_children(&mut cursor)
+                .any(|base| text(file, base).trim().ends_with("Protocol"));
+            found
+        })
+}
+
 fn lower_class(
     file: &PythonFile,
     node: tree_sitter::Node<'_>,
     declaration_id: &str,
-    types: &BTreeMap<String, TypeSymbol>,
-    imports: &BTreeMap<String, ImportSymbol>,
-    global_types: &BTreeMap<(String, String), TypeSymbol>,
-    functions: &BTreeMap<String, FunctionSymbol>,
+    context: PythonContext<'_>,
 ) -> Result<DeclarationKind, ProjectError> {
+    let PythonContext {
+        classes,
+        types,
+        imports,
+        global_types,
+        functions,
+    } = context;
     let module = module_id(&file.path);
     let this_type = TypeRef {
         span: source_span(&file.path, node),
         kind: TypeRefKind::Named(declaration_id.to_string()),
     };
     let mut bases = Vec::new();
+    let mut implements = Vec::new();
+    let mut is_protocol = false;
+    // `class Box(Generic[T])`: T becomes a type parameter scoped to this class.
+    let mut class_type_vars = Vec::new();
+    if let Some(superclasses) = node.child_by_field_name("superclasses") {
+        let mut cursor = superclasses.walk();
+        for base in superclasses.named_children(&mut cursor) {
+            if matches!(base.kind(), "subscript" | "generic_type")
+                && text(file, base).trim_start().starts_with("Generic[")
+            {
+                type_vars_under(file, base, types, &mut class_type_vars);
+            }
+        }
+    }
+    let (class_type_parameters, class_types) =
+        scope_type_vars(file, node, declaration_id, &class_type_vars, types);
+    let types = &class_types;
     if let Some(superclasses) = node.child_by_field_name("superclasses") {
         let mut cursor = superclasses.walk();
         for base in superclasses.named_children(&mut cursor) {
@@ -1668,24 +2588,52 @@ fn lower_class(
                     "class keyword arguments (metaclasses) are unsupported",
                 ));
             }
+            if matches!(base.kind(), "subscript" | "generic_type")
+                && text(file, base).trim_start().starts_with("Generic[")
+            {
+                continue;
+            }
             let name = annotation_name(file, base, imports)
                 .ok_or_else(|| python_location(file, base, "base class name is not resolvable"))?;
             if name == "Enum" || name == "IntEnum" || name == "StrEnum" {
                 return lower_enum_class(file, node, declaration_id);
             }
-            if name == "Protocol" || name == "ABC" {
+            if name == "Protocol" {
+                is_protocol = true;
+                continue;
+            }
+            if name == "ABC" {
                 return Err(python_location(
                     file,
                     base,
-                    "abstract base classes and protocols are unsupported",
+                    "abstract base classes are unsupported; use a Protocol",
                 ));
             }
             let symbol =
                 resolve_type_symbol(&name, types, imports, global_types).ok_or_else(|| {
                     python_location(file, base, format!("unresolved base class `{name}`"))
                 })?;
-            bases.push(symbol.declaration_id);
+            if symbol.protocol && !is_protocol_header(file, node) {
+                implements.push(symbol.declaration_id);
+            } else {
+                bases.push(symbol.declaration_id);
+            }
         }
+    }
+    if is_protocol {
+        return lower_protocol_class(
+            file,
+            node,
+            declaration_id,
+            bases,
+            PythonContext {
+                classes,
+                types,
+                imports,
+                global_types,
+                functions,
+            },
+        );
     }
     let body = node
         .child_by_field_name("body")
@@ -1763,6 +2711,7 @@ fn lower_class(
                     member,
                     &member_id,
                     PythonContext {
+                        classes,
                         types,
                         imports,
                         global_types,
@@ -1772,7 +2721,15 @@ fn lower_class(
                 )?;
                 if name == "__init__" {
                     let (function, derived_fields) = fold_constructor(function, &member_id)?;
-                    members.extend(derived_fields);
+                    // `x: int` plus `self.x = x` describes one field, not two.
+                    for derived in derived_fields {
+                        if !members.iter().any(|existing| {
+                            existing.name == derived.name
+                                && matches!(existing.kind, ClassMemberKind::Field { .. })
+                        }) {
+                            members.push(derived);
+                        }
+                    }
                     members.push(ClassMember {
                         id: member_id,
                         name,
@@ -1790,6 +2747,7 @@ fn lower_class(
                     });
                 }
             }
+            "comment" => {}
             other if member.is_named() => {
                 return Err(python_location(
                     file,
@@ -1802,11 +2760,101 @@ fn lower_class(
     }
     let _ = module;
     Ok(DeclarationKind::Class(Box::new(ClassDeclaration {
+        type_parameters: class_type_parameters,
         abstract_: false,
         extends: bases,
-        implements: Vec::new(),
+        implements,
         members,
     })))
+}
+
+/// Field types of a class (annotated fields plus `self.x = x` constructor folds)
+/// without lowering other method bodies.
+fn scan_class_fields(
+    file: &PythonFile,
+    node: tree_sitter::Node<'_>,
+    declaration_id: &str,
+    types: &BTreeMap<String, TypeSymbol>,
+    imports: &BTreeMap<String, ImportSymbol>,
+    global_types: &BTreeMap<(String, String), TypeSymbol>,
+    functions: &BTreeMap<String, FunctionSymbol>,
+) -> BTreeMap<String, TypeRef> {
+    let mut fields = BTreeMap::new();
+    let mut class_type_vars = Vec::new();
+    if let Some(superclasses) = node.child_by_field_name("superclasses") {
+        let mut cursor = superclasses.walk();
+        for base in superclasses.named_children(&mut cursor) {
+            if matches!(base.kind(), "subscript" | "generic_type")
+                && text(file, base).trim_start().starts_with("Generic[")
+            {
+                type_vars_under(file, base, types, &mut class_type_vars);
+            }
+        }
+    }
+    let (_, class_types) = scope_type_vars(file, node, declaration_id, &class_type_vars, types);
+    let Some(body) = node.child_by_field_name("body") else {
+        return fields;
+    };
+    let empty = PyClassTable::default();
+    let this_type = TypeRef {
+        span: source_span(&file.path, node),
+        kind: TypeRefKind::Named(declaration_id.to_string()),
+    };
+    let mut cursor = body.walk();
+    for member in body.named_children(&mut cursor) {
+        match member.kind() {
+            "expression_statement" => {
+                let Some(child) = member.named_child(0) else {
+                    continue;
+                };
+                if child.kind() != "assignment" {
+                    continue;
+                }
+                let (Some(left), Some(ty_node)) = (
+                    child.child_by_field_name("left"),
+                    child.child_by_field_name("type"),
+                ) else {
+                    continue;
+                };
+                if let Ok(ty) = lower_type(file, ty_node, &class_types, imports, global_types) {
+                    fields.insert(text(file, left).trim().to_string(), ty);
+                }
+            }
+            "function_definition" => {
+                let is_init = member
+                    .child_by_field_name("name")
+                    .is_some_and(|name| text(file, name).trim() == "__init__");
+                if !is_init {
+                    continue;
+                }
+                let member_id = format!("{declaration_id}::member::__init__");
+                let Ok(function) = lower_function(
+                    file,
+                    member,
+                    &member_id,
+                    PythonContext {
+                        classes: &empty,
+                        types: &class_types,
+                        imports,
+                        global_types,
+                        functions,
+                    },
+                    Some(&this_type),
+                ) else {
+                    continue;
+                };
+                if let Ok((_, derived)) = fold_constructor(function, &member_id) {
+                    for field in derived {
+                        if let ClassMemberKind::Field { ty, .. } = field.kind {
+                            fields.insert(field.name, ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fields
 }
 
 fn fold_constructor(
@@ -2040,12 +3088,43 @@ pub fn extract_python_semantic_ir(
                 );
             } else {
                 let symbol_id = declaration_id(&module, "type", &name);
+                let header = text(file, declaration)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
                 types.insert(
                     name,
                     TypeSymbol {
                         declaration_id: symbol_id,
+                        constructible: !header.contains("Enum") && !header.contains("Protocol"),
+                        protocol: header.contains("Protocol"),
+                        type_var: false,
+                        type_var_bound: None,
                     },
                 );
+            }
+        }
+        for (name, bound) in module_type_vars(file)? {
+            types.insert(
+                name,
+                TypeSymbol {
+                    declaration_id: format!("{module}::typevar"),
+                    constructible: false,
+                    protocol: false,
+                    type_var: true,
+                    type_var_bound: bound,
+                },
+            );
+        }
+        for (name, symbol) in &types {
+            if let Some(bound) = &symbol.type_var_bound {
+                if !types.get(bound).is_some_and(|target| target.protocol) {
+                    return Err(ProjectError::Scan(format!(
+                        "{}: TypeVar `{name}` is bound to `{bound}`, which is not a Protocol class in the same file",
+                        file.path
+                    )));
+                }
             }
         }
         symbols.insert(file.path.clone(), types);
@@ -2067,6 +3146,64 @@ pub fn extract_python_semantic_ir(
                 .map(move |(name, symbol)| ((source.clone(), name.clone()), symbol.clone()))
         })
         .collect::<BTreeMap<_, _>>();
+
+    // Pre-pass: field types of every class so attribute chains can be typed.
+    let mut class_table = PyClassTable::default();
+    for file in &files {
+        let file_types = symbols.get(&file.path).cloned().unwrap_or_default();
+        let file_imports = imports.get(&file.path).cloned().unwrap_or_default();
+        let file_functions = function_symbols
+            .get(&file.path)
+            .cloned()
+            .unwrap_or_default();
+        let module = module_id(&file.path);
+        let mut cursor = file.tree.root_node().walk();
+        for statement in file.tree.root_node().children(&mut cursor) {
+            if statement.kind() == "function_definition" {
+                if let (Some(name), Some(annotation)) = (
+                    declared_name(file, statement),
+                    statement.child_by_field_name("return_type"),
+                ) {
+                    let mut used = Vec::new();
+                    type_vars_under(file, annotation, &file_types, &mut used);
+                    if used.is_empty() {
+                        if let Ok(ty) =
+                            lower_type(file, annotation, &file_types, &file_imports, &global_types)
+                        {
+                            class_table
+                                .returns
+                                .insert(declaration_id(&module, "function", &name), ty);
+                        }
+                    }
+                }
+                continue;
+            }
+            let definition = match statement.kind() {
+                "class_definition" => Some(statement),
+                "decorated_definition" => statement
+                    .named_children(&mut statement.walk())
+                    .find(|child| child.kind() == "class_definition"),
+                _ => None,
+            };
+            let Some(definition) = definition else {
+                continue;
+            };
+            let Some(name) = declared_name(file, definition) else {
+                continue;
+            };
+            let id = declaration_id(&module, "type", &name);
+            let fields = scan_class_fields(
+                file,
+                definition,
+                &id,
+                &file_types,
+                &file_imports,
+                &global_types,
+                &file_functions,
+            );
+            class_table.fields.insert(id, fields);
+        }
+    }
 
     let mut modules = Vec::new();
     for file in &files {
@@ -2099,6 +3236,7 @@ pub fn extract_python_semantic_ir(
                         statement,
                         &id,
                         PythonContext {
+                            classes: &class_table,
                             types: &file_types,
                             imports: &file_imports,
                             global_types: &global_types,
@@ -2121,10 +3259,13 @@ pub fn extract_python_semantic_ir(
                         file,
                         statement,
                         &id,
-                        &file_types,
-                        &file_imports,
-                        &global_types,
-                        &file_functions,
+                        PythonContext {
+                            classes: &class_table,
+                            types: &file_types,
+                            imports: &file_imports,
+                            global_types: &global_types,
+                            functions: &file_functions,
+                        },
                     )?;
                     declarations.push(Declaration {
                         id,
@@ -2172,10 +3313,13 @@ pub fn extract_python_semantic_ir(
                         file,
                         definition,
                         &id,
-                        &file_types,
-                        &file_imports,
-                        &global_types,
-                        &file_functions,
+                        PythonContext {
+                            classes: &class_table,
+                            types: &file_types,
+                            imports: &file_imports,
+                            global_types: &global_types,
+                            functions: &file_functions,
+                        },
                     )?;
                     declarations.push(Declaration {
                         id,
@@ -2204,6 +3348,9 @@ pub fn extract_python_semantic_ir(
                             ));
                         }
                         let name = text(file, left).trim().to_string();
+                        if file_types.get(&name).is_some_and(|symbol| symbol.type_var) {
+                            continue;
+                        }
                         return Err(python_location(
                             file,
                             child,
@@ -2232,6 +3379,7 @@ pub fn extract_python_semantic_ir(
                         let initializer = match child.child_by_field_name("right") {
                             Some(right) => {
                                 let mut lowering = PythonLowering {
+                                    classes: &class_table,
                                     file,
                                     function_id: &format!("{module}::module"),
                                     types: &file_types,
@@ -2240,6 +3388,7 @@ pub fn extract_python_semantic_ir(
                                     functions: &file_functions,
                                     scopes: vec![BTreeMap::new()],
                                     next_local: 0,
+                                    rebound: std::collections::HashSet::new(),
                                 };
                                 Some(lowering.lower_expression(right)?)
                             }

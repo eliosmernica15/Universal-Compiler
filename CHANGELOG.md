@@ -2,6 +2,85 @@
 
 ## Unreleased
 
+### Conversion
+- Added a **Go module target**: TypeScript, JavaScript (JSDoc), Python and Go sources
+  convert to a Go package with a small generated runtime, checked integer
+  arithmetic, floor/truncating remainder helpers, `panic`/`recover` exceptions,
+  switch grouping and pointer-receiver classes.
+- Added **Go as a source language** (Tree-sitter Go) and **JavaScript with JSDoc
+  types** (`.js`/`.mjs`, including simple arrow functions and nullable types).
+  A project mixing source languages is refused; no source-language override exists
+  in the CLI or MCP.
+- The Python, Rust and Go backends now handle exceptions (`throw`/`try`/`catch`/
+  `finally`), nullable parameters, array length and index reads, grouped switch cases
+  and boolean `and`/`or` where the source meaning is preserved; Python renders ordered
+  dict/set literals. Rust index assignment and Go maps/optionals beyond parameters are
+  still refused.
+- Semantic refusals replace silent mistranslation for cases that cannot be preserved:
+  non-boolean/collection conditions, operand-returning logic in Rust, sparse arrays,
+  default parameters, loose/cross-type equality, object identity, mixed string
+  concatenation, string repetition and literal zero divisors.
+- Python-source integer and float division now go through checked adapters (a zero
+  divisor panics where Python raises); TypeScript/Go keep IEEE semantics.
+- Added a **project inventory** (`project-inventory.json`) classifying every source file
+  (convertible, resource, manual migration, unsupported, binary) with module and
+  dependency graphs, entry points, application roles and explicit non-claims.
+
+### Semantic IR and frontends
+- New IR nodes and metadata: floor `Modulo` vs truncating `Remainder`, insertion-ordered
+  map/set expressions, `LocalBinding.mutable`, generic interface type parameters and
+  bounds, and `Length`. All have serialization, strict reading, validation, source
+  spans, renamers and round-trip/tamper tests.
+- Stored-IR schema policy: the current schema is accepted, older documents are
+  invalidated explicitly and newer ones are rejected.
+- Frontend completion: Python `match` (literal patterns), generic functions, classes and
+  `Protocol`, `is None`, `len`, map/set literals; TypeScript generic interfaces/classes,
+  interface method declarations, member-chain and call-result receivers, C-style `for`
+  and compound assignment, tsconfig JSONC evidence with unhonored options refused;
+  bounded incremental Tree-sitter parse reuse (`Tree::edit` invalidation).
+- Depth guards refuse excessively nested input instead of overflowing the stack.
+
+### Plugins
+- Dynamic plugin runtime hardening: bounded line reader, write-stall deadline,
+  desync termination, atomic staging, duplicate-ID and symlink rejection, bundle
+  SHA-256 in plugin records, conversion provenance, manifests and cache keys.
+- Dependency-mapper dispatch (`--dependency-plugin`) and validator dispatch
+  (`--validator-plugin`) with host-owned validation and publication policy; provider
+  kinds remain manifest/conformance-only by deliberate deferral.
+- WASI sandboxing is deferred with a recorded risk decision; native plugins are
+  explicitly trusted/unsandboxed.
+
+### CLI and MCP
+- One shared support-matrix source of truth for CLI and MCP catalogs; new
+  `universal_create_conversion_plan`, `universal_get_validation_results` and
+  `universal_get_provenance` MCP tools (36 total); `preview` command, `jobs result`,
+  per-command flag validation, richer plan preview and plan/source binding.
+- Output-file reuse cache with digest verification, hit/miss reporting and
+  `universal cache stats|inspect|clear`.
+- Wizard journey fixes and Go target validation coverage.
+
+### Quality and documentation
+- A reusable behavior harness that converts through the real CLI, runs the source with
+  its official runtime as an oracle and compiles/runs the generated target; Python→Rust,
+  TypeScript, nullable, length, Go frontend/backend and JSDoc JavaScript behavior tests plus
+  hazard refusals.
+- Checked-in fixture families A-F, IR/spec/frontend property tests, five fuzz targets
+  (not run on Windows), adversarial and determinism suites, and std-only benchmark
+  suites with recorded Windows baselines.
+- Added `docs/SEMANTIC-COMPATIBILITY.md`, `docs/THREAT-MODEL.md`,
+  `docs/PLUGIN-DEVELOPMENT.md` and the Rust-only/native-dependency audit in
+  `docs/RUST-ONLY-IMPLEMENTATION.md`; the supported matrix now separates identified,
+  parsed and semantically supported languages.
+
+### Known limits
+- General semantics-preserving project conversion across languages is not implemented;
+  every advertised pair is partial and refuses unsupported input.
+- Toolchain installation is unavailable; no package manager or project script is run.
+- Native plugins are not sandboxed; there is no independent security review yet.
+- Remote CI has never started a job and no release has been published.
+
+### Earlier unreleased entries
+
 - Added `docs/SEMANTIC-COMPATIBILITY.md` and closed Rust-lowering gaps found by probing:
   indexing, operand-returning logical operators, literal zero divisors, non-`Copy`
   aliasing bindings, numeric/collection conditions and out-of-range integer literals are

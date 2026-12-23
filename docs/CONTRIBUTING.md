@@ -6,12 +6,16 @@ Use the repository's pinned Rust toolchain and lockfile. Before submitting Rust 
 
 ```powershell
 cargo fmt --all -- --check
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --workspace --release --locked
 cargo deny check
 cargo audit
 ```
+
+The current verified baseline is recorded in `docs/implementation/BUILD_PLAN.md`
+(Windows, Rust 1.99.1: 351 tests, 0 failures).
 
 Changes to supported behavior should include focused tests and update the CLI reference,
 supported matrix, and relevant safety or format documentation. Keep conversion claims limited
