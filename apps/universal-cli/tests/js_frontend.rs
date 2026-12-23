@@ -9,13 +9,25 @@ fn fixture() -> PathBuf {
 }
 
 fn root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let r = std::env::temp_dir().join(format!(".universal-js-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::env::temp_dir().join(format!(
+        ".universal-js-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&r).unwrap();
     r
+}
+
+/// Node's ESM loader needs a file URL on Windows, where a bare `C:\...` path
+/// is parsed as a URL scheme instead of a path.
+fn import_url(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    format!("file:///{}", text.trim_start_matches('/'))
 }
 
 fn convert(source: &Path, target: &str, out: &Path) -> std::process::Output {
@@ -69,15 +81,16 @@ fn jsdoc_typed_javascript_matches_node_in_python_rust_and_go() {
 
     // Oracle: Node executes the original JavaScript.
     let mut oracle = format!(
-        "import {{ fib, add, run, double, triple, sumTo }} from {:?};\n",
-        source.join("calc.js").display().to_string()
+        "import {{ fib, add, run, double, triple, sumTo }} from \"{}\";\n",
+        import_url(&source.join("calc.js"))
     );
     for (name, args) in &calls {
         oracle.push_str(&format!("console.log({});\n", render(name, args)));
     }
     std::fs::write(root.join("oracle.mjs"), oracle).unwrap();
     let node = Command::new("node")
-        .arg(root.join("oracle.mjs"))
+        .current_dir(&root)
+        .arg("oracle.mjs")
         .output()
         .unwrap();
     let expected = stdout(node, "node");

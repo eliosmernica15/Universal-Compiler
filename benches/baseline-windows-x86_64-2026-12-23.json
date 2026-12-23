@@ -1,0 +1,150 @@
+{
+  "environment": {
+    "arch": "x86_64",
+    "family": "windows",
+    "harness": "std-only manual sampler; 1 warm-up then N samples",
+    "logical_cpus": 16,
+    "os": "windows",
+    "profile": "bench (optimized)",
+    "recorded_at_unix_seconds": 1797980558,
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "universal_project_version": "0.1.0"
+  },
+  "fixtures": [
+    "typescript_project(n): deterministic N modules, one interface, one enum, two functions each",
+    "python_project(n): deterministic N modules, one enum, one class with a method, one function each",
+    "go_project(n): deterministic N modules, one struct with a method, one function each",
+    "materialized typescript project: package.json plus 100 modules on disk"
+  ],
+  "samples": [
+    {
+      "iterations": 30,
+      "max_ns": 870800,
+      "median_ns": 376800,
+      "min_ns": 255200,
+      "name": "typescript semantic IR, 1 modules",
+      "p95_ns": 824000
+    },
+    {
+      "iterations": 30,
+      "max_ns": 570900,
+      "median_ns": 189400,
+      "min_ns": 169000,
+      "name": "go semantic IR, 1 modules",
+      "p95_ns": 492500
+    },
+    {
+      "iterations": 30,
+      "max_ns": 927700,
+      "median_ns": 448100,
+      "min_ns": 298600,
+      "name": "python semantic IR, 1 modules",
+      "p95_ns": 675200
+    },
+    {
+      "iterations": 30,
+      "max_ns": 9561200,
+      "median_ns": 7682700,
+      "min_ns": 5781400,
+      "name": "typescript semantic IR, 20 modules",
+      "p95_ns": 8707100
+    },
+    {
+      "iterations": 30,
+      "max_ns": 8173000,
+      "median_ns": 6251600,
+      "min_ns": 4790400,
+      "name": "go semantic IR, 20 modules",
+      "p95_ns": 8075600
+    },
+    {
+      "iterations": 30,
+      "max_ns": 11683900,
+      "median_ns": 10240700,
+      "min_ns": 9355000,
+      "name": "python semantic IR, 20 modules",
+      "p95_ns": 11439000
+    },
+    {
+      "iterations": 30,
+      "max_ns": 51047200,
+      "median_ns": 34179200,
+      "min_ns": 31019900,
+      "name": "typescript semantic IR, 100 modules",
+      "p95_ns": 40907400
+    },
+    {
+      "iterations": 30,
+      "max_ns": 43948800,
+      "median_ns": 30955700,
+      "min_ns": 26893000,
+      "name": "go semantic IR, 100 modules",
+      "p95_ns": 33816000
+    },
+    {
+      "iterations": 30,
+      "max_ns": 56234700,
+      "median_ns": 50686300,
+      "min_ns": 48952600,
+      "name": "python semantic IR, 100 modules",
+      "p95_ns": 52777000
+    },
+    {
+      "iterations": 10,
+      "max_ns": 1051300,
+      "median_ns": 900100,
+      "min_ns": 612600,
+      "name": "discovery (analyze_project), 100 modules",
+      "p95_ns": 1011300
+    },
+    {
+      "iterations": 10,
+      "max_ns": 1304900,
+      "median_ns": 1178000,
+      "min_ns": 494600,
+      "name": "manifest inventory, 100 modules",
+      "p95_ns": 1299100
+    },
+    {
+      "iterations": 10,
+      "max_ns": 39260400,
+      "median_ns": 34988300,
+      "min_ns": 32444300,
+      "name": "syntax parse (tree-sitter typescript), 100 modules",
+      "p95_ns": 36969200
+    },
+    {
+      "iterations": 20,
+      "max_ns": 10059300,
+      "median_ns": 9026600,
+      "min_ns": 8192900,
+      "name": "cache-key hash (file_fingerprint), 100 modules",
+      "p95_ns": 9935800
+    },
+    {
+      "iterations": 30,
+      "max_ns": 3333400,
+      "median_ns": 2249000,
+      "min_ns": 1125600,
+      "name": "IR validate, 100 ts modules",
+      "p95_ns": 3140100
+    },
+    {
+      "iterations": 30,
+      "max_ns": 126310000,
+      "median_ns": 117697400,
+      "min_ns": 112521700,
+      "name": "IR serialize, 100 ts modules",
+      "p95_ns": 123801800
+    },
+    {
+      "iterations": 30,
+      "max_ns": 43180300,
+      "median_ns": 31799800,
+      "min_ns": 29108400,
+      "name": "IR strict deserialize, 100 ts modules",
+      "p95_ns": 34497900
+    }
+  ],
+  "schema_version": 1
+}

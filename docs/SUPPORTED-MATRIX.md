@@ -1,38 +1,238 @@
 # Supported Matrix
 
-Per-construct semantic classifications and known restrictions are recorded in
-[`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).
+This is the one support-level record for languages, frontends, backends, conversion
+pairs, mappings and validation. Per-construct semantic classifications and known
+restrictions are recorded in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).
 
-| Capability | Status | Notes |
+Vocabulary used here, from the master plan's status policy:
+
+- **VERIFIED** - an automated acceptance test or a reproducible command exercises the
+  claim (each VERIFIED row cites one).
+- **PARTIAL** - implemented for a documented subset; unsupported input is refused with
+  a diagnostic and nothing is published.
+- **IDENTIFIED ONLY** - a manifest or file extension can name the language; it is not
+  parsed, analyzed or converted.
+- **NOT IMPLEMENTED** - no code exists.
+
+"Generated" means files were emitted and published to a new directory. It does not mean
+built, tested, or validated. Nothing here is a claim of general-purpose translation.
+
+## 1. Identified, parsed and semantically supported languages
+
+The `universal languages` command reports the semantic frontends and the recognizable
+extensions. Parsing below is a separate axis: only TypeScript/TSX has a public syntax-report
+command. Extension-based identification is never presented as parsing or conversion support.
+
+| Language | Identified | Parsed | Semantic frontend | Conversion source | Evidence and limits |
+|---|---|---|---|---|---|
+| TypeScript / TSX | Yes (`.ts`, `.tsx`) | Yes, Tree-sitter syntax report via `universal parse` | PARTIAL | Yes | `crates/universal-project/tests/frontend_properties.rs` (`typescript_support_profile_is_explicit`); `universal parse <dir> --json` reports only TypeScript/TSX files with `semantic_analysis: false`. Module and DTO frontends are documented in `SEMANTIC-COMPATIBILITY.md`. |
+| Python | Yes (`.py`) | Yes, in-process Tree-sitter parse inside the frontend (not the public `parse` command) | PARTIAL | Yes | `frontend_properties.rs::python_support_profile_is_explicit`; behavior in `apps/universal-cli/tests/behavior.rs`. Dynamic constructs are refused with file/line/column. |
+| JavaScript | Yes (`.js`, `.jsx`, `.mjs`, `.cjs`) | Only after JSDoc normalization to TypeScript text (`.js`/`.mjs` are conversion inputs) | PARTIAL (JSDoc-typed only) | Yes | `apps/universal-cli/tests/js_frontend.rs::jsdoc_typed_javascript_matches_node_in_python_rust_and_go`; untyped or partially typed JavaScript is refused. |
+| Go | Yes (`.go`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/go_frontend.rs::go_source_matches_real_go_in_python_rust_and_go`; one package, typed subset. |
+| Rust | Yes (`.rs`) | No | No (target only) | No | Module target backend only. |
+| C / C++ | Yes (C: `.c`, `.h`; C++: `.cpp`, `.cc`, `.cxx`, `.hpp`) | No | No | No | IDENTIFIED ONLY. |
+| C# | Yes (`.cs`) | No | No | No | IDENTIFIED ONLY. |
+| Java / Kotlin | Yes (`.java`, `.kt`) | No | No | No | IDENTIFIED ONLY. |
+| Swift | Yes (`.swift`) | No | No | No | IDENTIFIED ONLY. |
+
+One source language per conversion: a project containing several source languages is
+refused by default (`read_module_sources` in `crates/universal-project/src/lib.rs`). The CLI
+`convert --source-language <typescript|javascript|python|go>` option selects one built-in
+frontend and parses only files of that language, so a mixed-language project can be converted
+one language at a time; the MCP server has no source-language override.
+
+## 2. Target backends
+
+`universal targets` lists the module conversion targets and the partial structural
+pairs; `universal frameworks` lists only scaffold frameworks.
+
+| Target | Kind | Status | Evidence |
+|---|---|---|---|
+| React + TypeScript scaffold | Scaffold generator | VERIFIED | `universal-application` unit tests `scaffold_publishes_complete_output_and_escapes_generated_json` and `combined_scaffold_generates_every_selected_target`; release smoke test in `.github/workflows/release.yml` (not yet run). |
+| Python + FastAPI scaffold | Scaffold generator | VERIFIED | Same scaffold tests; release smoke test (not yet run). |
+| Python dataclasses module backend | Module backend | PARTIAL | `apps/universal-cli/tests/ts_behavior.rs`, `fixtures.rs`, `behavior.rs` (generated Python is executed). |
+| Rust module backend | Module backend | PARTIAL | `ts_behavior.rs`, `fixtures.rs`, `ownership.rs` (generated Rust is compiled and run). |
+| Go module backend | Module backend | PARTIAL | `apps/universal-cli/tests/go_backend.rs`, `go_frontend.rs`, `length.rs` (generated Go is built and run). |
+| Pydantic DTO backend | DTO backend | PARTIAL | DTO golden tests in `universal-application`; the Pydantic output is exercised through the DTO conversion tests in `apps/universal-cli/tests/convert.rs`. |
+| Rust struct DTO backend | DTO backend | PARTIAL | `apps/universal-cli/tests/validate.rs::validate_detects_generated_dtos_and_compiles_shared_rust_after_confirmation`; DTO golden tests. |
+| Coordinated DTO multi-target (Pydantic + Rust shared) | Combined DTO backend | PARTIAL | `apps/universal-cli/tests/convert.rs::convert_command_generates_both_selected_dto_targets`; one staged publish and combined report. |
+| Dynamic plugin backend (`framework = "plugin:<id>"`) | Process-isolated backend | EXPERIMENTAL | `apps/universal-cli/tests/plugin_runtime.rs::backend_plugin_output_is_validated_before_publication`; fixture plugin end to end. |
+
+## 3. Conversion pairs and exact supported subsets
+
+The pair list is the same one the CLI (`universal targets`) and every MCP catalog
+report, produced by one shared function in `apps/universal-cli/src/main.rs`. All pairs
+are PARTIAL. A pair converts only its documented subset; unsupported input is refused
+with a diagnostic and no output is published.
+
+### DTO pairs (TypeScript exported interfaces)
+
+| Source → target | Supported subset | Refused |
 |---|---|---|
-| Extension-based language hints | Implemented | C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Rust, Swift. This is not parsing. |
-| TypeScript/TSX syntax parsing | Implemented as syntax-only | Tree-sitter reports CST root/error facts and source spans only; no symbols, types, or conversion. |
-| TypeScript interface → Pydantic/FastAPI DTO | Partial vertical slice | Exported interfaces with string, number, boolean, primitive arrays, optional/union-null properties, and same-file or uniquely resolved named relative-import references convert to Pydantic models; unresolved, ambiguous, package-import, and unsupported constructs block. |
-| TypeScript interface → Rust struct | Partial second target | The same exported-interface subset maps to standalone Rust structs; unresolved or unsupported imports and by-value recursive type cycles block, while array-indirected recursion is supported; generated output is not compiled automatically. |
-| Python semantic frontend | Partial | In-process Tree-sitter Python parsing (no interpreter). Typed functions, classes with annotated fields, `__init__`, methods, `@dataclass`, `Enum` with `auto()`, control flow, lists/dicts/optionals/unions and named types. Dynamic constructs, defaults, `*args`, comprehensions and untyped parameters are rejected with location diagnostics. |
-| Python → Rust conversion | Partial | The shared IR subset converts to a Rust module: structs, `impl` blocks with constructors and methods, enums, aliases, typed functions and collections. The Python source and generated Rust are both executed with equivalent assertions. Inheritance, exceptions, async and dynamic behavior block. |
-| TypeScript module → Python dataclasses | Partial | Interfaces, aliases, enums, typed functions and classes from the semantic frontend become a multi-file Python package with relative imports; generated Python is executed by the test suite. Unsupported constructs block conversion. |
-| TypeScript module → Rust module | Partial | The same semantic IR becomes a Rust module tree with `lib.rs` and cross-module `use`; generated Rust is compiled by the test suite. Exceptions, inheritance and anonymous unions block explicitly. |
-| TypeScript module → dynamic plugin backend | Experimental | A `plugin:<id>` target dispatches the semantic IR to an installed process-isolated plugin; the fixture plugin is tested end-to-end. One external backend per conversion is supported. |
-| Dynamic frontend plugin | Experimental | `--frontend-plugin <id>` dispatches bounded project sources to an installed `language_frontend`; the host validates the returned IR and every module/span source reference before backend generation. |
-| Validator plugin dispatch | Experimental | `--validator-plugin <id>` dispatches bounded read-only staged output to an installed `validator` before publication. The host validates paths against the staged set, severity/code/message vocabulary and bounds, and alone decides publication: failed status, error severity or an explicit blocking flag blocks; warnings may publish and are recorded. A blocked conversion creates no destination and removes staging. |
-| Dependency-resolver plugin dispatch | Experimental | `--dependency-plugin <id>` (and the interactive wizard) dispatches bounded dependency metadata to an installed `dependency_mapper` for `universal plan` and module conversion. The host validates the protocol version, ecosystems, references, duplicates, statuses, package identities, versions and bounds. Accepted mappings appear in the plan result, conversion result, manifest, provenance, diagnostics and Markdown report; built-in conflicts are surfaced as warnings. DTO conversion does not publish dependency mappings. |
-| Coordinated DTO multi-target conversion | Partial | One DTO extraction can generate the Pydantic backend and Rust shared-target output together, with one staged publish and combined report; bounded in-process extraction/backend-generation reuse is available, while per-file parsing and output-file reuse are not. |
-| Manifest-level project discovery | Partial | Cargo, `package.json`, `pyproject.toml`, `requirements.txt`; Cargo direct/workspace/target, Python project/Poetry/requirements, and JavaScript dependency inventory; JavaScript dependency evidence for React, Next.js, Vue, Nuxt, Svelte, SvelteKit, Angular, Astro, Express, Fastify, and NestJS; npm/Yarn/pnpm/Bun declarations and npm/Yarn/pnpm lockfiles. Declared Cargo, npm/Yarn, and pnpm workspace members resolve supported `*`/`?`/`**` patterns and exclusions; pnpm `packages` supports block and one-line flow scalar lists. Unsupported YAML shapes and advanced glob syntax fail explicitly. Local Cargo/Poetry paths and resolvable JavaScript `workspace:`, `file:`, `link:`, and `portal:` dependencies are reported as edges; PEP 621 path references are detected only as `file:` direct references. Malformed supported manifests fail explicitly. |
-| React + TypeScript project scaffold | Implemented | Emits a small deterministic source/config scaffold; build not run. |
-| Python + FastAPI project scaffold | Implemented | Emits a small deterministic source/config scaffold; dependencies are not installed. |
-| Source languages for module conversion | Partial | TypeScript, Python, JavaScript (JSDoc-typed, incl. simple arrow functions and nullable types) and Go (typed subset, pointer receivers) lower to the shared IR in-process via Tree-sitter. Untyped or dynamic code is refused with a location diagnostic. |
-| Module conversion targets | Partial | Python dataclasses, Rust module and Go module (flat package with an overflow-checking runtime). Behavior is compared against Node, Python, rustc and Go in the test suite; the per-construct matrix is in `SEMANTIC-COMPATIBILITY.md`. |
-| Exceptions and nullables in conversion | Partial | `throw`/`try`/`catch`/`finally` map to all three targets (Rust does not carry the thrown value); `T | null`/`Optional` parameters work in all three targets with a guarded-read assumption. Async, inheritance (Go), maps (Go) and non-primitive optionals are refused. |
-| General semantic source parsing / conversion | Partially implemented | TypeScript frontends extract DTOs and a bounded module IR (interfaces, aliases, enums, typed functions); Python and Rust module backends emit dataclasses/modules. Unsupported constructs block conversion, and arbitrary source-to-target translation is not implemented. |
-| Structured semantic IR foundation | Partial | Versioned typed nodes cover modules, declarations, types, expressions, statements, features, and source spans with JSON serialization, strict deserialization, structural validation, and round-trip tests. The TypeScript frontends emit typed IR with real scope resolution and source spans, and the Pydantic/Rust DTO plus Python/Rust module backends consume it; general multi-language source analysis remains unavailable. |
-| Versioned planning IR | Partial | Stable plan IDs and target nodes exist for scaffolds and the narrow DTO path. Supported DTO plans include semantic IR; unsupported syntax/types are reported as explicit gaps. General source planning remains unavailable. |
-| Replacement, in-place writes, backup/restore | Partial | Scaffold replacement is explicit and retains sibling backups; interrupted publishes are journaled and recoverable with `universal recover`. Source replacement and Git worktrees remain unavailable. |
-| Toolchain installation / project scripts | Not implemented | No installs or project scripts are run. |
-| Operation reports/provenance | Implemented for scaffold and DTO operations | Manifest, diagnostics, provenance, and Markdown report are emitted; arbitrary source semantic provenance remains unavailable. |
-| Locked dependency SBOM | Implemented | `universal sbom` emits CycloneDX 1.5 inventory for the locked workspace dependency graph with registry package checksums; it can include target-specific crates and is not a per-platform binary SBOM. License acceptability is verified separately by `cargo-deny`. |
-| Plugin manifest registry | Partial | Lists built-in records and installed dynamic plugins; dynamic plugin code runs only as a process-isolated executable, never inside the UNIVERSAL process. |
-| MCP | Partial | Analysis/spec/plan/inspection/report tools, static catalogs/prompts, workspace-scoped persisted jobs and results, restart recovery, cross-process cancellation, retry, SEP-2663 tasks, progress notifications, MRTR elicitation at `2026-07-28`, independent rmcp-client acceptance tests, workspace-scoped authorization for confined unattended writes, and backup restoration gated by expiring one-time local interactive approval are implemented. Toolchain installation and destructive in-place/Git worktree operations remain unavailable. |
+| TypeScript interfaces → Python Pydantic | Exported interfaces with `string`, `number`, `boolean`, primitive arrays, optional properties, unions of a supported type with `null`/`undefined`, and same-file or uniquely resolved named relative-import references. | Unresolved/ambiguous/package imports, other unions, non-property members, unsupported identifiers, syntax errors in any scanned declaration file. |
+| TypeScript interfaces → Rust structs | The same source subset, mapped to `String`/`f64`/`bool`/`Vec<T>`/`Option<T>`/structs. Array-indirected recursion is supported. | By-value recursive type cycles, Rust-unrepresentable identifiers, the same import and syntax refusals. |
 
-“Generated” means files were emitted and published to a new directory. It does not mean built,
-tested, or validated.
+Both DTO pairs are documented in [`PROJECT-SPEC.md`](PROJECT-SPEC.md) and ADR
+`docs/architecture/decisions/0004-bounded-typescript-dto-slices.md`. The Rust DTO output
+is a standalone `models.rs`; the product compiles it only through the explicit
+`validate --run` command, while tests compile it automatically.
+
+### Module pairs (semantic IR)
+
+| Source → target | Supported subset |
+|---|---|
+| TypeScript modules → Python dataclasses | `SEMANTIC-COMPATIBILITY.md` columns TS-Py; behavior in `ts_behavior.rs`, `ts_async.rs`, `ts_nullable.rs`, `length.rs`. |
+| TypeScript modules → Rust module | Columns TS-Rs; `ts_behavior.rs`, `ts_nullable.rs`, `ownership.rs`, `length.rs`. |
+| TypeScript modules → Go module | Go target section; `go_backend.rs`, `length.rs`. |
+| Python modules → Rust module | Columns Py-Rs; `apps/universal-cli/tests/behavior.rs`. |
+| Python modules → Go module | Go target section; `go_backend.rs::python_app_converted_to_go_matches_python`. |
+| JavaScript (JSDoc) modules → Python dataclasses | JavaScript source section; `js_frontend.rs`. |
+| JavaScript (JSDoc) modules → Rust module | `js_frontend.rs`. |
+| JavaScript (JSDoc) modules → Go module | `js_frontend.rs`. |
+| Go modules → Python dataclasses | Go source section; `go_frontend.rs`. |
+| Go modules → Rust module | `go_frontend.rs`. |
+| Go modules → Go module | `go_frontend.rs` (round trip through the same IR). |
+
+The per-construct columns, restrictions (`R`), rejections (`X`) and missing support
+(`N`) are authoritative in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).
+
+## 4. IR feature support
+
+The semantic IR is versioned (`SEMANTIC_IR_SCHEMA_VERSION = 1`,
+`SEMANTIC_IR_VERSION = "1.0"`) with strict deserialization, structural validation and
+source spans (`crates/universal-core/src/semantic_ir.rs`).
+
+| IR area | Status | Notes |
+|---|---|---|
+| Modules, declarations (function, variable, type/struct/enum/alias, class, interface) | VERIFIED | `universal-core` tests `round_trips_structured_ir_through_json`, `rejects_malformed_or_unknown_ir_fields`, `validates_structured_ir_without_source_compilation`. |
+| Types (primitives, named, array, optional, tuple, function, union, intersection, generic, map, set) | VERIFIED | `round_trips_extended_type_expression_and_statement_nodes`, `round_trips_ordered_map_and_set_expressions_strictly`; map/set are type references, not member operations. |
+| Expressions (literal, identifier, call, binary, member, unary, index, await, length, contains, floor-divide, array, object, map, set, new, conditional, lambda) | VERIFIED | Same round-trip/strict-reader tests; frontend lowering is per-language and partial. |
+| Statements (block, let, expression, return, if, while, assignment, for, for-each, throw, try, switch, break, continue) | VERIFIED | Same round-trip/strict-reader tests. |
+| Operator meaning (`Modulo` floor vs `Remainder` truncating) | VERIFIED | Behavior tests against Python, Node and Go (`SEMANTIC-COMPATIBILITY.md`). |
+| Source spans and source map | VERIFIED | `universal-core` `source_map_lists_every_identified_node_with_its_span`; `frontend_properties.rs::frontend_source_maps_stay_inside_their_sources`. |
+| Local mutability metadata | VERIFIED | `frontend_properties.rs::local_mutability_is_recorded_from_source_declarations`; consumed in `ownership.rs`. |
+| Type parameters and bounds (functions, classes, interfaces) | VERIFIED | `frontend_properties.rs` generic tests; rendering differs by target (see below). |
+| Stored-IR schema policy | VERIFIED | Current schema accepted, older invalidated, newer rejected (`stored_ir_policy_applies_to_frontend_output`). |
+| Ownership / mutability beyond local bindings | NOT IMPLEMENTED | Move checking exists in the Rust backend; no full ownership metadata in IR. |
+| TypeScript `new Map`/`new Set` member operations | PARTIAL | `size` and `has(...)` lower to `length`/`contains` (behavior-tested against Node; Go refuses `has` because its map/set types are not represented); `get`/`set`/`add`/`delete`/`clear`, iteration and indexing are refused because the IR cannot represent them. |
+| Pattern matching beyond literal switch cases | NOT IMPLEMENTED | Python literal `match` lowers to `Switch`; richer patterns are refused. |
+
+## 5. Framework mappings
+
+Framework **detection** is not framework **conversion**. Only the two scaffold
+frameworks generate code.
+
+| Framework | Evidence | Can generate? |
+|---|---|---|
+| React (TypeScript frontend scaffold) | `package.json` dependency detection plus scaffold target | Yes (`react` + `typescript`) |
+| FastAPI (Python backend scaffold) | dependency detection plus scaffold target | Yes (`fastapi` + `python`) |
+| Next.js, Vue, Nuxt, Svelte, SvelteKit, Angular, Astro, Express, Fastify, NestJS | `package.json` dependency detection only (`crates/universal-project/src/lib.rs`) | No - reported as evidence, never converted |
+
+Framework plugins (`framework_frontend`) are manifest/conformance-only: no product
+pipeline dispatches them (`PLUGINS.md`).
+
+## 6. Dependency mappings
+
+`map_dependencies` in `crates/universal-application/src/dependency_mapping.rs` is an
+explicit table; a dependency is never silently substituted. Each row has a `resolution`
+(`direct`, `adapter`, `manual`, `unsupported`) and a derived `status` (`exact`,
+`compatible`, `partial`, `unavailable`). Same-ecosystem dependencies are `direct`; unknown
+cross-ecosystem ones become `manual`; packages with no faithful equivalent are `unsupported`.
+Nothing is installed or executed.
+
+| Source ecosystem | Package | Target ecosystem | Target | Equivalence |
+|---|---|---|---|---|
+| npm | express | pip | fastapi | adapter (`compatible`) |
+| npm | fastify | pip | fastapi | adapter |
+| npm | zod | pip | pydantic | adapter |
+| npm | axios | pip | httpx | adapter |
+| npm | jest | pip | pytest | adapter |
+| npm | react | pip | - | unsupported |
+| npm | lodash | pip | - | manual |
+| npm | express | cargo | axum | adapter |
+| npm | zod | cargo | serde | adapter |
+| npm | axios | cargo | reqwest | adapter |
+| npm | react | cargo | - | unsupported |
+| pip | fastapi | cargo | axum | adapter |
+| pip | pydantic | cargo | serde | adapter |
+| cargo | serde | pip | pydantic | adapter |
+| cargo | axum | pip | fastapi | adapter |
+
+An installed `dependency_mapper` plugin can contribute validated mappings over this
+table (`--dependency-plugin`, interactive wizard); conflicts with a concrete built-in
+target are warnings. Mappings appear in plan and conversion results, manifests,
+provenance, diagnostics and reports; they never change what is installed because
+nothing is installed.
+
+## 7. Build-validation support
+
+`universal validate <output> --run --allow-execution --confirm
+UNIVERSAL-VALIDATE-CONFIRMED` is the only product path that runs toolchain commands.
+Application tests, project scripts, installs and package managers are never run.
+
+| Detected output | Fixed command | Covered by `validate --run` |
+|---|---|---|
+| Frontend scaffold (`frontend/package.json`) | `tsc --noEmit -p tsconfig.json` | Yes |
+| Rust DTO model (`backend/models.rs`, `shared/models.rs`) | `rustc --edition=2021 --crate-type=lib --emit=metadata ... --error-format=json` | Yes |
+| Rust module crate (`backend/Cargo.toml`, `backend/lib.rs`) | `rustc --edition=2021 --crate-type=lib ... backend/lib.rs` | Yes (`validate_compiles_generated_rust_module_crate`) |
+| Python backend (`backend/pyproject.toml` or `backend/models.py`) | `python -I -B -c <fixed ast.parse check>` | Yes |
+| Go backend (`backend/go.mod`) | `go build ./...` | Yes |
+
+Execution policy (exact executable, structured argv, allowlisted environment,
+300-second timeout, process-tree termination, 256 KiB output caps, parsed diagnostics)
+is documented in [`TOOLCHAINS.md`](TOOLCHAINS.md). `test_status` is always `not-run`.
+The Go check is selected from `backend/go.mod` and from Go output published under
+`shared/` (`validate_builds_go_output_published_under_shared`). The Rust check covers
+DTO `models.rs` files and generated Rust module crates.
+
+## 8. Behavior-test evidence
+
+For module conversion, every positive claim above runs the source with its official
+runtime as an oracle and runs/compiles the generated target with the real toolchain.
+DTO evidence is golden-output plus compilation, not behavior comparison.
+
+| Pair | Positive evidence | Negative (refusal) evidence |
+|---|---|---|
+| Python → Rust | `behavior.rs` (loops, recursion, strings, classes, enums, protocols, generics, exceptions, dataclasses) | `behavior.rs::python_hazards_are_refused_and_publish_nothing`, `ownership.rs` |
+| TypeScript → Python / Rust | `ts_behavior.rs`, `ts_async.rs`, `ts_nullable.rs`, `length.rs` | `ts_behavior.rs` refusal tests, `typescript_unsupported` fixture |
+| TypeScript → Go | `go_backend.rs`, `length.rs` | `go_backend.rs::go_backend_refuses_unpreservable_code_without_publishing` |
+| Python → Go | `go_backend.rs::python_app_converted_to_go_matches_python` | `go_backend.rs` refusal tests |
+| JavaScript (JSDoc) → Python / Rust / Go | `js_frontend.rs` | `js_frontend.rs::untyped_or_partially_typed_javascript_is_refused_without_output` |
+| Go → Python / Rust / Go | `go_frontend.rs` | `go_frontend.rs::go_constructs_with_different_meaning_are_refused_without_output` |
+| DTO pairs | DTO golden tests; Rust DTO compile in `validate.rs` | DTO unsupported-block tests |
+| Checked-in fixture families A-F | `fixtures.rs` (A/B), plugin fixtures (D/E/F) | `fixtures.rs::unsupported_semantics_fixture_refuses_without_publishing` |
+
+Behavior tests that need an external runtime (`node`, `python`, `go`, `rustc`) skip
+with a printed notice when it is absent; a skipped test is not evidence.
+
+## 9. Other product capabilities
+
+| Capability | Status | Notes and evidence |
+|---|---|---|
+| Replacement, backup and restore | PARTIAL | Scaffold/output replacement and restore need explicit destructive flags plus exact typed confirmations; publishes are journaled and `universal recover` can inspect/roll back/complete them (`apps/universal-cli/tests/recover.rs`). Git worktree transactions and in-place source editing are unavailable. |
+| Persisted job, approval and recovery state | PARTIAL | Workspace-scoped MCP job records survive restarts; restore approval is expiring, one-time and action/target-bound, granted only from a local interactive terminal (`mcp_jobs.rs`). |
+| Operation reports and provenance | VERIFIED for scaffold, DTO and module operations | Deterministic manifest, diagnostics, provenance, Markdown report and (for project conversion) `project-inventory.json`; `determinism.rs::repeated_conversions_are_byte_identical_and_cache_status_is_reported`. |
+| Locked dependency SBOM | VERIFIED | `sbom.rs::sbom_command_emits_a_closed_cyclonedx_dependency_graph`; CycloneDX 1.5 from the embedded lockfile, not a per-platform binary SBOM. |
+| Plugin registry | PARTIAL | `universal plugins` lists five built-in records plus installed dynamic plugins; install/replace/remove/rollback are local CLI operations with typed confirmations, and MCP can list and inspect but not change or run plugins. |
+| MCP server | PARTIAL | 36 tools, static resources, workflow prompts, SEP-2663 tasks, progress, MRTR elicitation, workspace authorization and independent rmcp-client tests. Destructive operations stay local; no coding-agent integration test. |
+| Toolchain installation | NOT IMPLEMENTED (UNAVAILABLE) | `universal toolchains install` fails closed; owner action documented in `TOOLCHAINS.md`. |
+| Output-file reuse | IMPLEMENTED, TESTED | Bounded in-memory target-output cache backed by a persistent on-disk module-output cache (64 entries / 64 MiB), with digest verification; determinism tests prove a hit publishes byte-identical output and that reuse works across processes. `universal cache stats\|inspect` report both levels. |
+| Coding-agent MCP integration | NOT IMPLEMENTED | Environment-blocked; the independent rmcp client is the current independent evidence. |
+
+## 10. Platform limitations
+
+- This snapshot's complete baseline is Windows (MSVC) with Rust 1.99.1, Node 24.22.2,
+  Python 3.11.9 and Go 1.27.5: 385 tests, 0 failures, fmt/check/Clippy/`cargo deny`/
+  `cargo audit` clean (see `docs/implementation/BUILD_PLAN.md`).
+- Earlier Linux checkpoints (Rust 1.97.0) passed 165 tests at the first baseline and 179
+  later; Linux and macOS have not been verified at this exact snapshot.
+- Remote GitHub Actions has never started a job for this repository (runner/billing
+  blocker); CI results are unverified, not green.
+- Xcode tooling is macOS-only and is reported as `platform-unavailable` elsewhere.
+- The Unix process-group termination path and the Windows FFI helpers are
+  platform-specific; only the Windows build is exercised here.
+- `cargo-fuzz` needs nightly and a Unix-like environment: the five fuzz targets exist
+  but were not run on Windows. Property tests (proptest) are the executed substitute,
+  not an equivalent one.
+- No tagged release exists; release artifacts, checksums and attestations are
+  configured but unexercised.

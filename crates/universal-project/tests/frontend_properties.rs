@@ -5,7 +5,7 @@
 //! strict JSON round trip.
 
 use proptest::prelude::*;
-use universal_core::SemanticIr;
+use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
     extract_go_semantic_ir, extract_python_semantic_ir, extract_typescript_semantic_ir,
 };
@@ -48,13 +48,14 @@ proptest! {
         start in 0usize..400, len in 0usize..24, insert in "\\PC{0,16}"
     ) {
         let source = mutate(TS_SEED, start, len, &insert);
-        let input = vec![("m.ts".to_string(), source.into_bytes())];
+        let input = vec![("m.ts".to_string(), source.clone().into_bytes())];
         let first = extract_typescript_semantic_ir(&input);
         let second = extract_typescript_semantic_ir(&input);
         prop_assert_eq!(first.is_ok(), second.is_ok());
         if let (Ok(a), Ok(b)) = (first, second) {
             prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
             check_ir(&a);
+            check_source_map(&a, "m.ts", &source);
         }
     }
 
@@ -63,13 +64,14 @@ proptest! {
         start in 0usize..400, len in 0usize..24, insert in "\\PC{0,16}"
     ) {
         let source = mutate(PY_SEED, start, len, &insert);
-        let input = vec![("m.py".to_string(), source.into_bytes())];
+        let input = vec![("m.py".to_string(), source.clone().into_bytes())];
         let first = extract_python_semantic_ir(&input);
         let second = extract_python_semantic_ir(&input);
         prop_assert_eq!(first.is_ok(), second.is_ok());
         if let (Ok(a), Ok(b)) = (first, second) {
             prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
             check_ir(&a);
+            check_source_map(&a, "m.py", &source);
         }
     }
 
@@ -78,13 +80,14 @@ proptest! {
         start in 0usize..400, len in 0usize..24, insert in "\\PC{0,16}"
     ) {
         let source = mutate(GO_SEED, start, len, &insert);
-        let input = vec![("m.go".to_string(), source.into_bytes())];
+        let input = vec![("m.go".to_string(), source.clone().into_bytes())];
         let first = extract_go_semantic_ir(&input);
         let second = extract_go_semantic_ir(&input);
         prop_assert_eq!(first.is_ok(), second.is_ok());
         if let (Ok(a), Ok(b)) = (first, second) {
             prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
             check_ir(&a);
+            check_source_map(&a, "m.go", &source);
         }
     }
 
@@ -250,10 +253,6 @@ fn unsupported_interface_forms_are_refused() {
             "export interface A { n: number; f(): number; }\n",
         ),
         (
-            "generic interface",
-            "export interface A<T> { f(): number; }\n",
-        ),
-        (
             "builtin method call",
             "export function f(s: string): number { return s.length(); }\n",
         ),
@@ -345,6 +344,54 @@ fn python_generics_round_trip_and_unsupported_forms_are_refused() {
             "{label} should be refused"
         );
     }
+}
+
+#[test]
+fn generic_interface_ir_round_trips_and_its_type_parameter_is_scoped() {
+    let source = "export interface Named { label(): string; }\n\
+                  export interface Sized<T extends Named> { sizeOf(value: T): number; }\n\
+                  export class Text implements Sized { sizeOf(value: string): number { return value.length; } }\n";
+    let ir = extract_typescript_semantic_ir(&[("g.ts".to_string(), source.as_bytes().to_vec())])
+        .expect("bounded generic interfaces are supported");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    let sized = json["modules"][0]["declarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|declaration| declaration["name"] == "Sized")
+        .unwrap();
+    assert_eq!(sized["kind"]["type_parameters"][0]["name"], "T");
+    assert_eq!(
+        sized["kind"]["type_parameters"][0]["bounds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let round_tripped: SemanticIr = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(round_tripped, ir);
+
+    // Removing the declaration leaves dangling `T` references that must not validate.
+    let mut tampered = json;
+    let declarations = tampered["modules"][0]["declarations"]
+        .as_array_mut()
+        .unwrap();
+    let sized = declarations
+        .iter_mut()
+        .find(|declaration| declaration["name"] == "Sized")
+        .unwrap();
+    sized["kind"]
+        .as_object_mut()
+        .unwrap()
+        .remove("type_parameters");
+    let tampered: SemanticIr = serde_json::from_value(tampered).unwrap();
+    let validation = tampered.validate();
+    assert!(!validation.is_valid());
+    assert!(validation
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "invalid_type_reference"));
 }
 
 #[test]
@@ -537,6 +584,449 @@ fn deeply_nested_typescript_and_python_do_not_overflow_the_stack() {
             .join()
             .expect("frontends must not overflow the stack");
     }
+}
+
+/// Every identified node must map back into the source it was lowered from: the
+/// same source id, a non-inverted span inside the text, and unique node ids.
+fn check_source_map(ir: &SemanticIr, path: &str, source: &str) {
+    let map = ir.source_map();
+    assert!(!map.is_empty(), "frontend emitted no source-mapped nodes");
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in &map {
+        assert_eq!(
+            entry.span.source_id, path,
+            "span points at another source: {entry:?}"
+        );
+        assert!(
+            entry.span.start_byte <= entry.span.end_byte,
+            "inverted span: {entry:?}"
+        );
+        assert!(
+            entry.span.end_byte <= source.len() as u64,
+            "span past the end of the source: {entry:?}"
+        );
+        assert!(
+            entry.span.start_position(source) <= entry.span.end_position(source),
+            "span positions invert: {entry:?}"
+        );
+        assert!(
+            ids.insert(entry.node_id.clone()),
+            "duplicate node id in source map: {}",
+            entry.node_id
+        );
+    }
+}
+
+#[test]
+fn frontend_source_maps_stay_inside_their_sources() {
+    for (kind, source) in [("ts", TS_SEED), ("py", PY_SEED), ("go", GO_SEED)] {
+        let path = format!("m.{kind}");
+        let input = vec![(path.clone(), source.as_bytes().to_vec())];
+        let ir = match kind {
+            "go" => extract_go_semantic_ir(&input),
+            "py" => extract_python_semantic_ir(&input),
+            _ => extract_typescript_semantic_ir(&input),
+        }
+        .expect("seed must extract");
+        check_source_map(&ir, &path, source);
+
+        // Anonymous type spans are visited too, so the walk covers more than the ID map.
+        let mut spans = 0;
+        ir.walk_spans(&mut |_, _| spans += 1);
+        assert!(
+            spans > ir.source_map().len(),
+            "{kind}: no type spans visited"
+        );
+    }
+}
+
+#[test]
+fn stored_ir_policy_applies_to_frontend_output() {
+    let ir = extract_python_semantic_ir(&[("m.py".to_string(), PY_SEED.as_bytes().to_vec())])
+        .expect("Python seed must be supported");
+    let mut value = serde_json::to_value(&ir).unwrap();
+    assert_eq!(SemanticIr::from_stored_json_value(&value).unwrap(), ir);
+
+    // An old schema is invalidated, not silently read as the current one.
+    value["metadata"]["schema_version"] = serde_json::json!(SEMANTIC_IR_SCHEMA_VERSION - 1);
+    assert_eq!(
+        SemanticIr::from_stored_json_value(&value),
+        Err(StoredIrError::OutdatedSchema {
+            found: SEMANTIC_IR_SCHEMA_VERSION - 1,
+            supported: SEMANTIC_IR_SCHEMA_VERSION,
+        })
+    );
+}
+
+#[test]
+fn typescript_support_profile_is_explicit() {
+    // Positive: aliased named imports resolve across files.
+    let files = vec![
+        (
+            "shape.ts".to_string(),
+            b"export interface Shape { area(): number; }\n".to_vec(),
+        ),
+        (
+            "main.ts".to_string(),
+            b"import { Shape as S } from \"./shape\";\nexport function f(s: S): number { return s.area(); }\n"
+                .to_vec(),
+        ),
+    ];
+    let ir = extract_typescript_semantic_ir(&files).expect("aliased named imports are supported");
+    check_ir(&ir);
+
+    // Negative: forms with no IR representation are refused, not silently dropped.
+    for (label, source) in [
+        ("any", "export function f(x: any): number { return 1; }\n"),
+        (
+            "unknown",
+            "export function f(x: unknown): number { return 1; }\n",
+        ),
+        (
+            "decorator",
+            "@sealed\nexport class C { constructor(public n: number) {} }\n",
+        ),
+        (
+            "dynamic import",
+            "export function f(): number { const m = import(\"./x\"); return 1; }\n",
+        ),
+        (
+            "namespace",
+            "export namespace N { export const x: number = 1; }\n",
+        ),
+        (
+            "export list",
+            "function f(): number { return 1; }\nexport { f };\n",
+        ),
+        ("re-export", "export * from \"./x\";\n"),
+        ("export const", "export const pi: number = 3;\n"),
+        (
+            "default import",
+            "import X from \"./x\";\nexport function f(): number { return 1; }\n",
+        ),
+        (
+            "namespace import",
+            "import * as X from \"./x\";\nexport function f(): number { return 1; }\n",
+        ),
+        (
+            "side-effect import",
+            "import \"./x\";\nexport function f(): number { return 1; }\n",
+        ),
+        (
+            "optional parameter",
+            "export function f(x?: number): number { return 1; }\n",
+        ),
+        (
+            "generic method",
+            "export class C { m<T>(x: T): T { return x; } }\n",
+        ),
+    ] {
+        let result =
+            extract_typescript_semantic_ir(&[("m.ts".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn python_support_profile_is_explicit() {
+    // Positive: package-relative import, dataclass and cross-file reference.
+    let files = vec![
+        ("pkg/__init__.py".to_string(), Vec::new()),
+        (
+            "pkg/model.py".to_string(),
+            b"from dataclasses import dataclass\n\n@dataclass\nclass Point:\n    x: int\n    y: int\n"
+                .to_vec(),
+        ),
+        (
+            "pkg/use.py".to_string(),
+            b"from .model import Point\n\ndef norm(p: Point) -> int:\n    return p.x + p.y\n"
+                .to_vec(),
+        ),
+    ];
+    let ir = extract_python_semantic_ir(&files).expect("relative package imports are supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        (
+            "function decorator",
+            "def deco(f: int) -> int:\n    return f\n\n@deco\ndef f(x: int) -> int:\n    return x\n",
+        ),
+        (
+            "match capture pattern",
+            "def f(x: int) -> int:\n    match x:\n        case y:\n            return y\n",
+        ),
+        (
+            "with",
+            "def f() -> int:\n    with open(\"x\") as h:\n        return 1\n",
+        ),
+        (
+            "comprehension",
+            "def f(xs: list[int]) -> list[int]:\n    return [x for x in xs]\n",
+        ),
+        ("generator", "def f() -> int:\n    yield 1\n"),
+        (
+            "multiple except handlers",
+            "def f(x: int) -> int:\n    try:\n        return x\n    except ValueError:\n        return 1\n    except TypeError:\n        return 2\n",
+        ),
+        (
+            "star import",
+            "from math import *\n\ndef f() -> float:\n    return sqrt(4.0)\n",
+        ),
+        (
+            "dynamic import",
+            "import importlib\n\ndef f() -> int:\n    m = importlib.import_module(\"os\")\n    return 1\n",
+        ),
+        ("star args", "def f(*args: int) -> int:\n    return 1\n"),
+        ("default args", "def f(x: int = 1) -> int:\n    return x\n"),
+        (
+            "global",
+            "x = 1\n\ndef f() -> int:\n    global x\n    return x\n",
+        ),
+        (
+            "nested function",
+            "def f() -> int:\n    def g() -> int:\n        return 1\n    return g()\n",
+        ),
+        (
+            "metaclass",
+            "class C(metaclass=type):\n    x: int\n",
+        ),
+        (
+            "abstract base class",
+            "from abc import ABC\n\nclass A(ABC):\n    x: int\n",
+        ),
+        (
+            "tuple unpacking",
+            "def f(pair: tuple[int, int]) -> int:\n    a, b = pair\n    return a\n",
+        ),
+        (
+            "slice",
+            "def f(xs: list[int]) -> list[int]:\n    return xs[1:]\n",
+        ),
+        (
+            "f-string",
+            "def f(n: int) -> str:\n    return f\"n={n}\"\n",
+        ),
+        (
+            "loop else",
+            "def f(xs: list[int]) -> int:\n    for x in xs:\n        if x > 0:\n            return x\n    else:\n        return 0\n",
+        ),
+        (
+            "narrow except",
+            "def f(x: int) -> int:\n    try:\n        return x\n    except ValueError:\n        return 1\n",
+        ),
+        (
+            "raise from",
+            "def f() -> int:\n    raise ValueError(\"x\") from None\n",
+        ),
+    ] {
+        let result =
+            extract_python_semantic_ir(&[("m.py".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn javascript_requires_jsdoc_types_and_esm() {
+    let typed = "/** @param {number} a\n * @returns {number} */\nexport function double(a) { return a * 2; }\n";
+    let ir = extract_typescript_semantic_ir(&[("m.js".to_string(), typed.as_bytes().to_vec())])
+        .expect("JSDoc-typed JavaScript is supported");
+    check_ir(&ir);
+
+    // `@type` annotates class fields that the constructor does not re-declare.
+    let field_typed = "export class Holder {\n  /** @type {number} */\n  value;\n  /** @param {number} v\n   * @returns {number} */\n  set(v) {\n    this.value = v;\n    return this.value;\n  }\n}\n";
+    let ir =
+        extract_typescript_semantic_ir(&[("m.js".to_string(), field_typed.as_bytes().to_vec())])
+            .expect("field @type is supported");
+    check_ir(&ir);
+    assert!(serde_json::to_string(&ir).unwrap().contains("\"field\""));
+
+    for (label, source) in [
+        ("untyped", "export function double(a) { return a * 2; }\n"),
+        (
+            "commonjs require",
+            "const m = require(\"./m\");\nmodule.exports = { m };\n",
+        ),
+        (
+            "commonjs exports",
+            "/** @type {number} */\nlet n = 1;\nexports.n = n;\n",
+        ),
+    ] {
+        let result =
+            extract_typescript_semantic_ir(&[("m.js".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn python_literal_match_lowers_to_switch_and_dynamic_patterns_are_refused() {
+    let source = "def classify(n: int) -> int:\n    match n:\n        case 1:\n            return 10\n        case 2.5:\n            return 25\n        case \"x\":\n            return 3\n        case _:\n            return 0\n";
+    let ir = extract_python_semantic_ir(&[("m.py".to_string(), source.as_bytes().to_vec())])
+        .expect("literal match patterns are supported");
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    let switch =
+        &json["modules"][0]["declarations"][0]["kind"]["body"]["kind"]["statements"][0]["kind"];
+    assert_eq!(switch["kind"], "switch");
+    assert_eq!(switch["cases"].as_array().unwrap().len(), 4);
+    assert_eq!(switch["cases"][0]["test"]["kind"]["value"]["value"], "1");
+    assert!(
+        switch["cases"][3]["test"].is_null(),
+        "wildcard is the default case"
+    );
+
+    for (label, body) in [
+        ("guard", "        case 1 if n > 0:\n            return 1\n"),
+        ("capture", "        case x:\n            return 1\n"),
+        (
+            "class pattern",
+            "        case int():\n            return 1\n",
+        ),
+        ("or pattern", "        case 1 | 2:\n            return 1\n"),
+        ("singleton", "        case None:\n            return 1\n"),
+        ("sequence", "        case [a, b]:\n            return 1\n"),
+        (
+            "unreachable after wildcard",
+            "        case _:\n            return 1\n        case 1:\n            return 2\n",
+        ),
+    ] {
+        let source = format!("def f(n: int) -> int:\n    match n:\n{body}");
+        let result = extract_python_semantic_ir(&[("m.py".to_string(), source.into_bytes())]);
+        assert!(result.is_err(), "{label} pattern should be refused");
+    }
+}
+
+#[test]
+fn typescript_priority_one_constructs_lower_to_ir() {
+    let source = r#"export function flow(xs: number[]): number {
+  let total: number = 0;
+  for (const x of xs) {
+    if (x > 0) {
+      total = total + x;
+    } else {
+      total = total - 1;
+    }
+  }
+  while (total > 100) {
+    total = total - 10;
+  }
+  switch (total) {
+    case 0:
+      total = 1;
+      break;
+    default:
+      total = total + 1;
+      break;
+  }
+  try {
+    total = total + 1;
+  } catch (error) {
+    total = 0;
+  }
+  return total;
+}
+"#;
+    let ir = extract_typescript_semantic_ir(&[("m.ts".to_string(), source.as_bytes().to_vec())])
+        .expect("bounded TypeScript control flow lowers");
+    check_ir(&ir);
+    let json = serde_json::to_string(&ir).unwrap();
+    for kind in [
+        "\"for-each\"",
+        "\"while\"",
+        "\"switch\"",
+        "\"try\"",
+        "\"if\"",
+    ] {
+        assert!(json.contains(kind), "missing {kind}: {json}");
+    }
+}
+
+#[test]
+fn python_priority_one_constructs_lower_to_ir() {
+    let source = "from dataclasses import dataclass\nfrom enum import Enum, auto\n\nclass Color(Enum):\n    RED = auto()\n\n@dataclass\nclass Item:\n    name: str\n    count: int\n\ndef totals(xs: list[int]) -> int:\n    total: int = 0\n    for x in xs:\n        if x > 0:\n            total = total + x\n        elif x == 0:\n            total = total + 1\n        else:\n            total = total - 1\n    while total > 100:\n        total = total - 10\n    try:\n        total = total + 1\n    except Exception:\n        total = 0\n    finally:\n        total = total + 2\n    return total\n";
+    let ir = extract_python_semantic_ir(&[("m.py".to_string(), source.as_bytes().to_vec())])
+        .expect("bounded Python control flow lowers");
+    check_ir(&ir);
+    let json = serde_json::to_string(&ir).unwrap();
+    for kind in [
+        "\"for-each\"",
+        "\"while\"",
+        "\"try\"",
+        "\"if\"",
+        "\"enum\"",
+        "\"class\"",
+    ] {
+        assert!(json.contains(kind), "missing {kind}: {json}");
+    }
+}
+
+#[test]
+fn local_mutability_is_recorded_from_source_declarations() {
+    fn find_binding<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+        if let serde_json::Value::Object(map) = value {
+            if let Some(binding) = map.get("kind").and_then(|kind| kind.get("binding")) {
+                if binding.get("name").and_then(|value| value.as_str()) == Some(name) {
+                    return Some(binding);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_binding(child, name) {
+                    return Some(found);
+                }
+            }
+        } else if let serde_json::Value::Array(items) = value {
+            for child in items {
+                if let Some(found) = find_binding(child, name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    fn find_binding_mut<'a>(
+        value: &'a mut serde_json::Value,
+        name: &str,
+    ) -> Option<&'a mut serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => {
+                let is_binding = map
+                    .get("kind")
+                    .and_then(|kind| kind.get("binding"))
+                    .and_then(|binding| binding.get("name"))
+                    .and_then(|value| value.as_str())
+                    == Some(name);
+                if is_binding {
+                    return map.get_mut("kind").and_then(|kind| kind.get_mut("binding"));
+                }
+                map.values_mut()
+                    .find_map(|child| find_binding_mut(child, name))
+            }
+            serde_json::Value::Array(items) => items
+                .iter_mut()
+                .find_map(|child| find_binding_mut(child, name)),
+            _ => None,
+        }
+    }
+
+    let source = "export function f(n: number): number {\n  let a: number = n;\n  const b: number = 1;\n  a = a + b;\n  return a;\n}\n";
+    let ir = extract_typescript_semantic_ir(&[("m.ts".to_string(), source.as_bytes().to_vec())])
+        .unwrap();
+    check_ir(&ir);
+    let json = serde_json::to_value(&ir).unwrap();
+    assert_eq!(find_binding(&json, "a").unwrap()["mutable"], true);
+    // `const` is the default false and is not emitted, keeping old bytes stable.
+    assert!(find_binding(&json, "b").unwrap().get("mutable").is_none());
+
+    // A Python local that is assigned again becomes mutable.
+    let python = "def f(n: int) -> int:\n    a: int = n\n    a = a + 1\n    return a\n";
+    let ir =
+        extract_python_semantic_ir(&[("m.py".to_string(), python.as_bytes().to_vec())]).unwrap();
+    check_ir(&ir);
+    let mut json = serde_json::to_value(&ir).unwrap();
+    assert_eq!(find_binding(&json, "a").unwrap()["mutable"], true);
+
+    // Strictness: a non-boolean `mutable` is rejected, not coerced.
+    find_binding_mut(&mut json, "a").unwrap()["mutable"] = serde_json::json!("yes");
+    assert!(serde_json::from_value::<SemanticIr>(json).is_err());
 }
 
 /// Complexity regression gate. Absolute timings are meaningless on shared machines, so

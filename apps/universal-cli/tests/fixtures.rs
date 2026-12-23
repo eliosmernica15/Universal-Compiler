@@ -9,12 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn temporary_root() -> PathBuf {
+    // The wall clock can be coarse (notably on Windows/macOS CI), so two parallel
+    // tests may read the same nanosecond. A process-wide counter keeps paths unique.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-fixture-test-{}-{nonce}",
+        ".universal-fixture-test-{}-{nonce}-{sequence}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();

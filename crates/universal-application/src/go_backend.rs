@@ -60,13 +60,27 @@ const RESERVED: &[&str] = &[
     "recover",
     "string",
     "int",
+    "int8",
+    "int16",
+    "int32",
     "int64",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
+    "float32",
     "float64",
+    "complex",
+    "complex64",
+    "complex128",
     "bool",
     "byte",
     "rune",
     "any",
     "error",
+    "comparable",
     "true",
     "false",
     "nil",
@@ -75,8 +89,20 @@ const RESERVED: &[&str] = &[
     "max",
     "clear",
     "close",
+    "imag",
+    "real",
+    // predeclared special names: `init` runs automatically and cannot be called,
+    // and `_` discards values, so a source declaration must not keep either name.
+    "init",
+    "_",
+    // identifiers generated code itself relies on
     "self",
     "math",
+    "uniAdd",
+    "uniSub",
+    "uniMul",
+    "uniTry",
+    "uniThrown",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +123,9 @@ struct Ctx {
     bools: BTreeSet<String>,
     /// Parameters of optional primitive type, represented as `*T` (nil is null).
     optionals: BTreeSet<String>,
+    /// Go type of registered values (locals, parameters, constants and function
+    /// results), used only to type ternary expressions.
+    value_types: BTreeMap<String, String>,
 }
 
 fn ident(name: &str) -> String {
@@ -207,6 +236,84 @@ fn register_function(id: &str, function: &FunctionDeclaration, ctx: &mut Ctx) {
     }
 }
 
+/// Second pass: record the Go type of parameters, locals, constants and
+/// function results. `go_type` needs the complete name/kind tables, so this
+/// runs after every declaration has been registered.
+fn register_function_types(id: &str, function: &FunctionDeclaration, ctx: &mut Ctx) {
+    for parameter in &function.parameters {
+        if let Some(ty) = go_type(&parameter.ty, ctx) {
+            ctx.value_types.insert(parameter.id.clone(), ty);
+        }
+    }
+    if let Some(ty) = go_type(&function.return_type, ctx) {
+        ctx.value_types.insert(id.to_string(), ty);
+    }
+    if let Some(body) = &function.body {
+        register_statement_types(body, ctx);
+    }
+}
+
+fn register_statement_types(statement: &Statement, ctx: &mut Ctx) {
+    match &statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                register_statement_types(statement, ctx);
+            }
+        }
+        StatementKind::Let { binding, .. } => {
+            if let Some(ty) = binding.ty.as_ref().and_then(|ty| go_type(ty, ctx)) {
+                ctx.value_types.insert(binding.id.clone(), ty);
+            }
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            register_statement_types(then_branch, ctx);
+            if let Some(branch) = else_branch {
+                register_statement_types(branch, ctx);
+            }
+        }
+        StatementKind::While { body, .. } => register_statement_types(body, ctx),
+        StatementKind::For {
+            initializer, body, ..
+        } => {
+            if let Some(initializer) = initializer {
+                register_statement_types(initializer, ctx);
+            }
+            register_statement_types(body, ctx);
+        }
+        StatementKind::ForEach { binding, body, .. } => {
+            if let Some(ty) = binding.ty.as_ref().and_then(|ty| go_type(ty, ctx)) {
+                ctx.value_types.insert(binding.id.clone(), ty);
+            }
+            register_statement_types(body, ctx);
+        }
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            register_statement_types(body, ctx);
+            if let Some(catch) = catch {
+                register_statement_types(&catch.body, ctx);
+            }
+            if let Some(finally) = finally {
+                register_statement_types(finally, ctx);
+            }
+        }
+        StatementKind::Switch { cases, .. } => {
+            for case in cases {
+                for statement in &case.statements {
+                    register_statement_types(statement, ctx);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 trait ReturnsBool {
     fn return_type_is_bool(&self) -> bool;
 }
@@ -223,6 +330,7 @@ fn build_context(ir: &SemanticIr) -> Result<Ctx, PluginError> {
         kinds: BTreeMap::new(),
         bools: BTreeSet::new(),
         optionals: BTreeSet::new(),
+        value_types: BTreeMap::new(),
     };
     let mut seen = BTreeMap::<String, String>::new();
     for module in &ir.modules {
@@ -294,6 +402,41 @@ fn build_context(ir: &SemanticIr) -> Result<Ctx, PluginError> {
                         }
                     }
                 }
+            }
+        }
+    }
+    // Second pass, now that every declaration name and kind is known, so
+    // `go_type` can resolve named references in any declaration order.
+    for module in &ir.modules {
+        for declaration in &module.declarations {
+            match &declaration.kind {
+                DeclarationKind::Function(function) => {
+                    register_function_types(&declaration.id, function, &mut ctx)
+                }
+                DeclarationKind::Variable(variable) => {
+                    if let Some(ty) = go_type(&variable.ty, &ctx) {
+                        ctx.value_types.insert(declaration.id.clone(), ty);
+                    }
+                }
+                DeclarationKind::Interface(interface) => {
+                    for member in &interface.members {
+                        if let ClassMemberKind::Method(function) = &member.kind {
+                            register_function_types(&member.id, function, &mut ctx);
+                        }
+                    }
+                }
+                DeclarationKind::Class(class) => {
+                    for member in &class.members {
+                        match &member.kind {
+                            ClassMemberKind::Method(function)
+                            | ClassMemberKind::Constructor(function) => {
+                                register_function_types(&member.id, function, &mut ctx)
+                            }
+                            ClassMemberKind::Field { .. } => {}
+                        }
+                    }
+                }
+                DeclarationKind::Type(_) => {}
             }
         }
     }
@@ -384,6 +527,96 @@ fn is_bool_expression(expression: &Expression, ctx: &Ctx) -> bool {
         },
         ExpressionKind::Member { member, .. } => ctx.bools.contains(&format!("field:{member}")),
         _ => false,
+    }
+}
+
+fn expression_type(expression: &Expression, ctx: &Ctx) -> Option<String> {
+    match &expression.kind {
+        ExpressionKind::Literal { value } => match value {
+            LiteralValue::Unit => None,
+            LiteralValue::Boolean(_) => Some("bool".to_string()),
+            LiteralValue::Integer(_) => Some("int64".to_string()),
+            LiteralValue::Float(_) => Some("float64".to_string()),
+            LiteralValue::String(_) => Some("string".to_string()),
+        },
+        ExpressionKind::Identifier { declaration_id } => {
+            ctx.value_types.get(declaration_id).cloned()
+        }
+        ExpressionKind::Call { callee, .. } => match &callee.kind {
+            ExpressionKind::Identifier { declaration_id } => {
+                ctx.value_types.get(declaration_id).cloned()
+            }
+            _ => None,
+        },
+        ExpressionKind::New { callee, .. } => match &callee.kind {
+            ExpressionKind::Identifier { declaration_id } => {
+                let name = ctx.names.get(declaration_id)?;
+                (ctx.kinds.get(declaration_id) == Some(&Kind::Class)).then(|| format!("*{name}"))
+            }
+            _ => None,
+        },
+        ExpressionKind::Unary { operator, operand } => match operator {
+            UnaryOperator::Negate => expression_type(operand, ctx),
+            UnaryOperator::Not => Some("bool".to_string()),
+        },
+        ExpressionKind::Binary {
+            operator,
+            left,
+            right,
+        } => match operator {
+            BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply => {
+                common_type(expression_type(left, ctx), expression_type(right, ctx))
+            }
+            BinaryOperator::Modulo | BinaryOperator::Remainder => {
+                common_type(expression_type(left, ctx), expression_type(right, ctx))
+            }
+            BinaryOperator::Divide => Some("float64".to_string()),
+            _ => Some("bool".to_string()),
+        },
+        ExpressionKind::Length { float, .. } => {
+            Some(if *float { "float64" } else { "int64" }.to_string())
+        }
+        ExpressionKind::Index { target, .. } => {
+            expression_type(target, ctx).and_then(|ty| ty.strip_prefix("[]").map(str::to_string))
+        }
+        ExpressionKind::Conditional {
+            then_value,
+            else_value,
+            ..
+        } => common_type(
+            expression_type(then_value, ctx),
+            expression_type(else_value, ctx),
+        ),
+        _ => None,
+    }
+}
+
+/// The Go type shared by two branch types, promoting mixed int/float arithmetic
+/// to `float64` (both source languages do the same).
+fn common_type(left: Option<String>, right: Option<String>) -> Option<String> {
+    match (left?, right?) {
+        (left, right) if left == right => Some(left),
+        (left, right)
+            if matches!(
+                (left.as_str(), right.as_str()),
+                ("int64", "float64") | ("float64", "int64")
+            ) =>
+        {
+            Some("float64".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn coerce_expression(node: &Expression, target: &str, ctx: &Ctx) -> Result<String, PluginError> {
+    let actual = expression_type(node, ctx);
+    let rendered = expression(node, ctx)?;
+    match actual.as_deref() {
+        Some(actual) if actual == target => Ok(rendered),
+        Some("int64") if target == "float64" => Ok(format!("float64({rendered})")),
+        _ => unsupported(format!(
+            "cannot convert a ternary branch to the common Go type `{target}`"
+        )),
     }
 }
 
@@ -502,7 +735,7 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                     "`and`/`or` return an operand in the source languages; Go's `&&`/`||` are boolean-only (operands must be provably boolean)",
                 );
             }
-            if matches!(operator, BinaryOperator::Divide)
+            if matches!(operator, BinaryOperator::Divide | BinaryOperator::Modulo)
                 && matches!(
                     &right.kind,
                     ExpressionKind::Literal {
@@ -510,7 +743,8 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                     } if v.parse::<f64>().is_ok_and(|n| n == 0.0)
                 )
             {
-                return unsupported("division by a literal zero");
+                // Python raises for a zero divisor; Go yields NaN for floats.
+                return unsupported("division or modulo by a literal zero");
             }
             let left = self::expression(left, ctx)?;
             let right = self::expression(right, ctx)?;
@@ -519,6 +753,9 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                 BinaryOperator::Subtract => format!("uniSub({left}, {right})"),
                 BinaryOperator::Multiply => format!("uniMul({left}, {right})"),
                 BinaryOperator::Divide => format!("(float64({left}) / float64({right}))"),
+                BinaryOperator::FloorDivide => format!("uniDivFloor({left}, {right})"),
+                BinaryOperator::Modulo => format!("uniRemFloor({left}, {right})"),
+                BinaryOperator::Remainder => format!("uniRemTrunc({left}, {right})"),
                 BinaryOperator::Equal => format!("({left} == {right})"),
                 BinaryOperator::NotEqual => format!("({left} != {right})"),
                 BinaryOperator::LessThan => format!("({left} < {right})"),
@@ -564,15 +801,48 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
             if crate::module_conversion::is_negative_index(index) {
                 return unsupported("negative index (Python wraps around, Go panics)");
             }
+            if expression_type(target, ctx).as_deref() == Some("string") {
+                return unsupported(
+                    "string indexing: Go yields a byte while the source languages index characters",
+                );
+            }
             format!(
                 "{}[int64({})]",
                 self::expression(target, ctx)?,
                 self::expression(index, ctx)?
             )
         }
+        ExpressionKind::Conditional {
+            condition: test,
+            then_value,
+            else_value,
+        } => {
+            // Go has no ternary operator. A typed immediately-invoked function
+            // literal keeps evaluation lazy (exactly one branch runs), unlike a
+            // map or a helper taking both values.
+            let test = condition(test, ctx)?;
+            let ty = common_type(
+                expression_type(then_value, ctx),
+                expression_type(else_value, ctx),
+            )
+            .ok_or_else(|| {
+                PluginError::Unsupported(
+                    "ternary branches have no common provable Go type".to_string(),
+                )
+            })?;
+            let then_code = coerce_expression(then_value, &ty, ctx)?;
+            let else_code = coerce_expression(else_value, &ty, ctx)?;
+            format!("func() {ty} {{ if {test} {{ return {then_code} }}; return {else_code} }}()")
+        }
+        ExpressionKind::Contains { .. } => {
+            return unsupported(
+                "map/set membership: Go map and set types are not represented by this backend",
+            )
+        }
         ExpressionKind::Await { .. }
         | ExpressionKind::Object { .. }
-        | ExpressionKind::Conditional { .. }
+        | ExpressionKind::Map { .. }
+        | ExpressionKind::Set { .. }
         | ExpressionKind::Lambda { .. } => {
             return unsupported("this expression form has no verified Go mapping")
         }
@@ -811,10 +1081,51 @@ fn block(
             }
             out.push(format!("{pad}}}"));
         }
-        StatementKind::For { .. } => {
-            return unsupported(
-                "`for` with an update clause, `throw` and `try` have no verified Go mapping yet",
-            )
+        StatementKind::For {
+            initializer,
+            condition: test,
+            update,
+            body,
+        } => {
+            if let Some(initializer) = initializer {
+                block(initializer, indent, out, ctx)?;
+            }
+            let test = match test {
+                Some(test) => condition(test, ctx)?,
+                None => String::new(),
+            };
+            let post = match &update {
+                Some(update) => go_post_statement(update, ctx)?,
+                None => None,
+            };
+            match post {
+                Some(post) => {
+                    // Go runs the post statement after `continue` too, exactly
+                    // like the source three-clause loop.
+                    out.push(format!("{pad}for ; {test}; {post} {{"));
+                    block(body, indent + 1, out, ctx)?;
+                    out.push(format!("{pad}}}"));
+                }
+                None => {
+                    if update.is_some() {
+                        if statement_continues_outer_loop(body) {
+                            return unsupported(
+                                "`continue` in a three-clause loop whose update is not a Go post statement would skip the update",
+                            );
+                        }
+                        return unsupported(
+                            "the loop update is not a Go post statement (only calls are)",
+                        );
+                    }
+                    if test.is_empty() {
+                        out.push(format!("{pad}for {{"));
+                    } else {
+                        out.push(format!("{pad}for {test} {{"));
+                    }
+                    block(body, indent + 1, out, ctx)?;
+                    out.push(format!("{pad}}}"));
+                }
+            }
         }
     }
     Ok(())
@@ -833,6 +1144,53 @@ fn bind_catch(
         out.push(format!("{pad}_ = {name}"));
     }
     Ok(())
+}
+
+/// Render an expression as a Go post statement when Go allows one (a call).
+fn go_post_statement(update: &Expression, ctx: &Ctx) -> Result<Option<String>, PluginError> {
+    match update.kind {
+        ExpressionKind::Call { .. } => Ok(Some(expression(update, ctx)?)),
+        _ => Ok(None),
+    }
+}
+
+/// True if a `continue` in this statement targets the enclosing loop (a nested
+/// loop captures its own `continue`; a `switch` does not).
+fn statement_continues_outer_loop(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::Continue => true,
+        StatementKind::Block { statements } => {
+            statements.iter().any(statement_continues_outer_loop)
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            statement_continues_outer_loop(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|branch| statement_continues_outer_loop(branch))
+        }
+        StatementKind::Switch { cases, .. } => cases
+            .iter()
+            .flat_map(|case| &case.statements)
+            .any(statement_continues_outer_loop),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            statement_continues_outer_loop(body)
+                || catch
+                    .as_ref()
+                    .is_some_and(|catch| statement_continues_outer_loop(&catch.body))
+                || finally
+                    .as_ref()
+                    .is_some_and(|finally| statement_continues_outer_loop(finally))
+        }
+        _ => false,
+    }
 }
 
 /// True if a statement contains `return`/`break`/`continue` that would leave a closure.
@@ -1015,6 +1373,12 @@ fn emit_interface(
     ctx: &Ctx,
     lines: &mut Vec<String>,
 ) -> Result<(), PluginError> {
+    if !interface.type_parameters.is_empty() {
+        return unsupported(format!(
+            "generic interface `{}`: Go does not allow type parameters on interface declarations",
+            declaration.name
+        ));
+    }
     lines.push(format!(
         "type {} interface {{",
         ctx.names.get(&declaration.id).expect("registered")
@@ -1324,6 +1688,67 @@ func uniMul[T int64 | float64](a, b T) T {
 		return any(x.(float64) * any(b).(float64)).(T)
 	}
 }
+
+// uniDivFloor is Python's `//`: the quotient rounds toward negative infinity,
+// and a zero divisor panics as Python raises.
+func uniDivFloor[T int64 | float64](a, b T) T {
+	switch x := any(a).(type) {
+	case int64:
+		y := any(b).(int64)
+		if y == 0 {
+			panic("integer division by zero")
+		}
+		q := x / y
+		r := x % y
+		if r != 0 && (r < 0) != (y < 0) {
+			q--
+		}
+		return any(q).(T)
+	default:
+		y := any(b).(float64)
+		if y == 0 {
+			panic("float division by zero")
+		}
+		return any(math.Floor(x.(float64) / y)).(T)
+	}
+}
+
+// uniRemFloor is Python's `%`: the result has the divisor's sign.
+func uniRemFloor[T int64 | float64](a, b T) T {
+	switch x := any(a).(type) {
+	case int64:
+		y := any(b).(int64)
+		if y == 0 {
+			panic("integer modulo by zero")
+		}
+		r := x % y
+		if r != 0 && (r < 0) != (y < 0) {
+			r += y
+		}
+		return any(r).(T)
+	default:
+		y := any(b).(float64)
+		r := math.Mod(x.(float64), y)
+		if r != 0 && (r < 0) != (y < 0) {
+			r += y
+		}
+		return any(r).(T)
+	}
+}
+
+// uniRemTrunc is JavaScript/Go `%`: the result has the dividend's sign.
+func uniRemTrunc[T int64 | float64](a, b T) T {
+	switch x := any(a).(type) {
+	case int64:
+		y := any(b).(int64)
+		if y == 0 {
+			panic("integer modulo by zero")
+		}
+		return any(x % y).(T)
+	default:
+		return any(math.Mod(x.(float64), any(b).(float64))).(T)
+	}
+}
 "#;
 
 pub(crate) fn generate_go_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>, PluginError> {
@@ -1377,4 +1802,299 @@ pub(crate) fn generate_go_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>,
         });
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use universal_core::{
+        LocalBinding, Parameter, SemanticIrMetadata, SemanticModule, SourceSpan,
+        SEMANTIC_IR_SCHEMA_VERSION, SEMANTIC_IR_VERSION,
+    };
+
+    fn span() -> SourceSpan {
+        SourceSpan {
+            source_id: "m.ts".to_string(),
+            start_byte: 0,
+            end_byte: 1,
+        }
+    }
+
+    fn int_type() -> TypeRef {
+        TypeRef {
+            span: span(),
+            kind: TypeRefKind::Primitive(PrimitiveType::Integer),
+        }
+    }
+
+    fn unique(prefix: &str) -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!(
+            "{prefix}-{}",
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+    }
+
+    fn identifier(id: &str) -> Expression {
+        Expression {
+            id: unique("expr"),
+            span: span(),
+            kind: ExpressionKind::Identifier {
+                declaration_id: id.to_string(),
+            },
+        }
+    }
+
+    fn int(value: &str) -> Expression {
+        Expression {
+            id: unique("lit"),
+            span: span(),
+            kind: ExpressionKind::Literal {
+                value: LiteralValue::Integer(value.to_string()),
+            },
+        }
+    }
+
+    fn statement(id: &str, kind: StatementKind) -> Statement {
+        Statement {
+            id: id.to_string(),
+            span: span(),
+            kind,
+        }
+    }
+
+    fn function(
+        id: &str,
+        parameters: Vec<Parameter>,
+        return_type: TypeRef,
+        body: Statement,
+    ) -> Declaration {
+        Declaration {
+            id: id.to_string(),
+            name: id.to_string(),
+            span: span(),
+            kind: DeclarationKind::Function(Box::new(FunctionDeclaration {
+                async_: false,
+                type_parameters: Vec::new(),
+                parameters,
+                return_type,
+                body: Some(body),
+            })),
+        }
+    }
+
+    fn ir(declarations: Vec<Declaration>) -> SemanticIr {
+        SemanticIr {
+            metadata: SemanticIrMetadata {
+                schema_version: SEMANTIC_IR_SCHEMA_VERSION,
+                ir_version: SEMANTIC_IR_VERSION.to_string(),
+                source_language: "typescript".to_string(),
+                required_features: vec!["modules".to_string()],
+            },
+            modules: vec![SemanticModule {
+                id: "module".to_string(),
+                name: "m.ts".to_string(),
+                span: span(),
+                declarations,
+            }],
+        }
+    }
+
+    #[test]
+    fn three_clause_loop_with_continue_uses_a_go_post_statement() {
+        // function tick(n: int): int { return n }
+        let tick = function(
+            "tick",
+            vec![Parameter {
+                id: "tick-param".to_string(),
+                name: "n".to_string(),
+                span: span(),
+                ty: int_type(),
+            }],
+            int_type(),
+            statement(
+                "tick-body",
+                StatementKind::Return {
+                    value: Some(identifier("tick-param")),
+                },
+            ),
+        );
+        // for (let i: int = 0; i < 3; tick(i)) { if (i == 1) { continue } }
+        let initializer = statement(
+            "init",
+            StatementKind::Let {
+                binding: LocalBinding {
+                    id: "i".to_string(),
+                    name: "i".to_string(),
+                    span: span(),
+                    ty: Some(int_type()),
+                    mutable: true,
+                },
+                initializer: Some(int("0")),
+            },
+        );
+        let condition = Expression {
+            id: "cond".to_string(),
+            span: span(),
+            kind: ExpressionKind::Binary {
+                operator: BinaryOperator::LessThan,
+                left: Box::new(identifier("i")),
+                right: Box::new(int("3")),
+            },
+        };
+        let update = Expression {
+            id: "update".to_string(),
+            span: span(),
+            kind: ExpressionKind::Call {
+                callee: Box::new(identifier("tick")),
+                arguments: vec![identifier("i")],
+            },
+        };
+        let comparison = Expression {
+            id: "cmp".to_string(),
+            span: span(),
+            kind: ExpressionKind::Binary {
+                operator: BinaryOperator::Equal,
+                left: Box::new(identifier("i")),
+                right: Box::new(int("1")),
+            },
+        };
+        let if_statement = statement(
+            "if",
+            StatementKind::If {
+                condition: comparison,
+                then_branch: Box::new(statement(
+                    "if-block",
+                    StatementKind::Block {
+                        statements: vec![statement("continue", StatementKind::Continue)],
+                    },
+                )),
+                else_branch: None,
+            },
+        );
+        let loop_statement = statement(
+            "loop",
+            StatementKind::For {
+                initializer: Some(Box::new(initializer)),
+                condition: Some(condition),
+                update: Some(update),
+                body: Box::new(statement(
+                    "body",
+                    StatementKind::Block {
+                        statements: vec![if_statement],
+                    },
+                )),
+            },
+        );
+        let run = function(
+            "run",
+            Vec::new(),
+            TypeRef {
+                span: span(),
+                kind: TypeRefKind::Primitive(PrimitiveType::Unit),
+            },
+            statement(
+                "run-body",
+                StatementKind::Block {
+                    statements: vec![loop_statement],
+                },
+            ),
+        );
+        let ir = ir(vec![tick, run]);
+        assert!(ir.validate().is_valid());
+
+        let files = generate_go_project(&ir).unwrap();
+        let source = files
+            .iter()
+            .find(|file| file.relative_path == "backend/m.go")
+            .unwrap();
+        assert!(
+            source.contents.contains("for ; (i < int64(3)); tick(i) {"),
+            "{}",
+            source.contents
+        );
+        assert!(source.contents.contains("continue"));
+
+        // The generated package must be valid Go.
+        if std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok()
+        {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir()
+                .join(format!("universal-go-unit-{}-{nonce}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            for file in &files {
+                let path = root.join(&file.relative_path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &file.contents).unwrap();
+            }
+            let build = std::process::Command::new("go")
+                .args(["build", "./..."])
+                .current_dir(root.join("backend"))
+                .env("GOCACHE", root.join("gocache"))
+                .output()
+                .unwrap();
+            assert!(
+                build.status.success(),
+                "{}",
+                String::from_utf8_lossy(&build.stderr)
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn ternary_needs_a_common_provable_branch_type() {
+        let n = Parameter {
+            id: "n".to_string(),
+            name: "n".to_string(),
+            span: span(),
+            ty: int_type(),
+        };
+        let conditional = Expression {
+            id: "conditional".to_string(),
+            span: span(),
+            kind: ExpressionKind::Conditional {
+                condition: Box::new(Expression {
+                    id: "condition".to_string(),
+                    span: span(),
+                    kind: ExpressionKind::Binary {
+                        operator: BinaryOperator::GreaterThan,
+                        left: Box::new(identifier("n")),
+                        right: Box::new(int("0")),
+                    },
+                }),
+                then_value: Box::new(identifier("n")),
+                else_value: Box::new(int("0")),
+            },
+        };
+        let f = function(
+            "f",
+            vec![n],
+            int_type(),
+            statement(
+                "return",
+                StatementKind::Return {
+                    value: Some(conditional),
+                },
+            ),
+        );
+        let files = generate_go_project(&ir(vec![f])).unwrap();
+        let source = files
+            .iter()
+            .find(|file| file.relative_path == "backend/m.go")
+            .unwrap();
+        assert!(
+            source.contents.contains(
+                "return func() int64 { if (n > int64(0)) { return n }; return int64(0) }()"
+            ),
+            "{}",
+            source.contents
+        );
+    }
 }

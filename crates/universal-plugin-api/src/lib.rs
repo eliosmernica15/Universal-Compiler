@@ -52,6 +52,7 @@ pub enum PluginKind {
     FrameworkFrontend,
     TargetBackend,
     DependencyMapper,
+    Validator,
     BuildProvider,
     FormatterProvider,
 }
@@ -66,6 +67,7 @@ impl Serialize for PluginKind {
             Self::FrameworkFrontend => "framework_frontend",
             Self::TargetBackend => "target_backend",
             Self::DependencyMapper => "dependency_mapper",
+            Self::Validator => "validator",
             Self::BuildProvider => "build_provider",
             Self::FormatterProvider => "formatter_provider",
         })
@@ -111,13 +113,14 @@ impl std::error::Error for PluginError {}
 
 pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
     let valid_id = !manifest.id.is_empty()
+        && manifest.id.len() <= 128
         && manifest
             .id
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
     if !valid_id {
         return Err(PluginError::InvalidInput(
-            "plugin id must contain lowercase ASCII letters, digits, or hyphens".to_string(),
+            "plugin id must be at most 128 lowercase ASCII letters, digits, or hyphens".to_string(),
         ));
     }
     if manifest.version.trim().is_empty() {
@@ -188,7 +191,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
         PluginKind::LanguageFrontend | PluginKind::FrameworkFrontend => !has_source,
         PluginKind::TargetBackend => !has_target,
         PluginKind::DependencyMapper => !has_source || !has_target,
-        PluginKind::BuildProvider | PluginKind::FormatterProvider => false,
+        PluginKind::Validator | PluginKind::BuildProvider | PluginKind::FormatterProvider => false,
     } {
         return Err(PluginError::InvalidInput(
             "plugin kind requires source and/or target identifiers in its manifest".to_string(),
@@ -228,7 +231,7 @@ pub fn validate_generated_files(files: &[GeneratedFile]) -> Result<(), PluginErr
     let mut paths = std::collections::BTreeSet::new();
     for file in files {
         file.validate_path()?;
-        if !paths.insert(file.relative_path.to_lowercase()) {
+        if !paths.insert(path_collision_key(&file.relative_path)) {
             return Err(PluginError::InvalidInput(format!(
                 "generated output paths collide on a case-insensitive filesystem: {:?}",
                 file.relative_path
@@ -238,12 +241,44 @@ pub fn validate_generated_files(files: &[GeneratedFile]) -> Result<(), PluginErr
     Ok(())
 }
 
+/// Conservative key for the case-insensitive, separator-insensitive comparison
+/// performed by NTFS and the default macOS filesystem. Unicode uppercase is an
+/// over-approximation of the platform case table, so it can reject a pair that
+/// would not actually collide, but it never accepts a real collision.
+fn path_collision_key(path: &str) -> String {
+    path.replace('\\', "/").to_uppercase()
+}
+
+const MAX_RELATIVE_PATH_BYTES: usize = 4096;
+
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && bytes.len() == 4
+        && bytes[3].is_ascii_digit()
+        && bytes[3] != b'0'
+}
+
 fn validate_relative_path(path: &str, allow_current_directory: bool) -> Result<(), PluginError> {
     let valid_current_directory = allow_current_directory && path == ".";
     if path.is_empty()
+        || path.len() > MAX_RELATIVE_PATH_BYTES
         || path.starts_with(['/', '\\'])
         || path.contains(':')
         || path.contains('\0')
+        || path.chars().any(char::is_control)
         || (!valid_current_directory
             && path
                 .split(['/', '\\'])
@@ -252,6 +287,20 @@ fn validate_relative_path(path: &str, allow_current_directory: bool) -> Result<(
         return Err(PluginError::InvalidInput(format!(
             "path is not a safe relative path: {path:?}"
         )));
+    }
+    if !valid_current_directory {
+        for segment in path.split(['/', '\\']) {
+            if segment.ends_with(['.', ' ']) {
+                return Err(PluginError::InvalidInput(format!(
+                    "path has a segment that Windows would silently rewrite: {path:?}"
+                )));
+            }
+            if is_windows_reserved_name(segment) {
+                return Err(PluginError::InvalidInput(format!(
+                    "path uses a reserved Windows device name: {path:?}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -266,7 +315,7 @@ pub fn validate_project_snapshot(snapshot: &ProjectSnapshot) -> Result<(), Plugi
     let mut paths = std::collections::BTreeSet::new();
     for file in &snapshot.files {
         file.validate_path()?;
-        if !paths.insert(file.path.to_lowercase()) {
+        if !paths.insert(path_collision_key(&file.path)) {
             return Err(PluginError::InvalidInput(format!(
                 "project snapshot paths collide on a case-insensitive filesystem: {:?}",
                 file.path
@@ -367,6 +416,129 @@ pub trait FormatterProvider: Plugin {
     fn plan_format(&self, generated_paths: &[String]) -> Result<Vec<CommandPlan>, PluginError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl Serialize for ValidationSeverity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Info => "info",
+        })
+    }
+}
+
+/// One read-only staged file offered to a validator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFile {
+    pub path: String,
+    pub contents: String,
+}
+
+impl StagedFile {
+    pub fn validate_path(&self) -> Result<(), PluginError> {
+        validate_relative_path(&self.path, false)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationDiagnostic {
+    pub severity: ValidationSeverity,
+    pub code: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+    pub message: String,
+    pub blocks_publication: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationStatus {
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub status: ValidationStatus,
+    pub diagnostics: Vec<ValidationDiagnostic>,
+}
+
+impl ValidationReport {
+    pub const MAX_DIAGNOSTICS: usize = 256;
+    pub const MAX_CODE_CHARS: usize = 128;
+    pub const MAX_MESSAGE_CHARS: usize = 2048;
+
+    /// Validate the report against the exact staged paths the host sent.
+    ///
+    /// Paths must match exactly (a case-insensitive alias is not accepted),
+    /// codes and messages are bounded, and zero line/column values are invalid.
+    pub fn validate(&self, staged_paths: &[String]) -> Result<(), PluginError> {
+        if self.diagnostics.len() > Self::MAX_DIAGNOSTICS {
+            return Err(PluginError::InvalidInput(format!(
+                "validator returned more than {} diagnostics",
+                Self::MAX_DIAGNOSTICS
+            )));
+        }
+        for diagnostic in &self.diagnostics {
+            let valid_code = !diagnostic.code.is_empty()
+                && diagnostic.code.len() <= Self::MAX_CODE_CHARS
+                && diagnostic
+                    .code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+            if !valid_code {
+                return Err(PluginError::InvalidInput(format!(
+                    "validator returned an invalid diagnostic code: {:?}",
+                    diagnostic.code
+                )));
+            }
+            if diagnostic.message.trim().is_empty()
+                || diagnostic.message.chars().count() > Self::MAX_MESSAGE_CHARS
+                || diagnostic.message.chars().any(char::is_control)
+            {
+                return Err(PluginError::InvalidInput(
+                    "validator returned an empty, oversized or unsafe diagnostic message"
+                        .to_string(),
+                ));
+            }
+            if !staged_paths.iter().any(|path| path == &diagnostic.path) {
+                return Err(PluginError::InvalidInput(format!(
+                    "validator referenced a path outside the staged output: {:?}",
+                    diagnostic.path
+                )));
+            }
+            if diagnostic.line == Some(0) || diagnostic.column == Some(0) {
+                return Err(PluginError::InvalidInput(
+                    "validator returned a zero line or column".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Host publication policy: a failed status, an error finding or an
+    /// explicit blocking finding always blocks.
+    pub fn blocks_publication(&self) -> bool {
+        self.status == ValidationStatus::Failed
+            || self.diagnostics.iter().any(|diagnostic| {
+                diagnostic.blocks_publication || diagnostic.severity == ValidationSeverity::Error
+            })
+    }
+}
+
+pub trait Validator: Plugin {
+    fn validate(&self, staged: &[StagedFile]) -> Result<ValidationReport, PluginError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +617,65 @@ mod tests {
                 contents: String::new(),
             },
         ])
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_windows_device_names_rewritten_segments_and_separator_collisions() {
+        for path in [
+            "CON",
+            "con.py",
+            "src/NUL.txt",
+            "aux/readme",
+            "COM1.log",
+            "lpt9",
+            "trailing./file.py",
+            "trailing /file.py",
+            "file.py.",
+            "file.py ",
+            "bad\u{7}name.py",
+            "bin/file.py:stream",
+        ] {
+            let file = GeneratedFile {
+                relative_path: path.to_string(),
+                contents: String::new(),
+            };
+            assert!(file.validate_path().is_err(), "accepted {path:?}");
+        }
+
+        // COM0 is not a reserved device name.
+        GeneratedFile {
+            relative_path: "com0.txt".to_string(),
+            contents: String::new(),
+        }
+        .validate_path()
+        .unwrap();
+
+        // Backslash and slash name the same path on Windows.
+        assert!(validate_generated_files(&[
+            GeneratedFile {
+                relative_path: "a/b.txt".to_string(),
+                contents: String::new(),
+            },
+            GeneratedFile {
+                relative_path: "A\\B.TXT".to_string(),
+                contents: String::new(),
+            },
+        ])
+        .is_err());
+
+        assert!(validate_project_snapshot(&ProjectSnapshot {
+            files: vec![
+                SourceFile {
+                    path: "src/models.ts".to_string(),
+                    contents: String::new(),
+                },
+                SourceFile {
+                    path: "src\\MODELS.ts".to_string(),
+                    contents: String::new(),
+                },
+            ],
+        })
         .is_err());
     }
 

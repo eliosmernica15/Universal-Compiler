@@ -27,8 +27,8 @@ inspect transactions read-only; it has no recovery write tool.
 `--allow-destructive` plus `UNIVERSAL-RESTORE-CONFIRMED` and replaces the destination with the
 selected backup.
 
-The TypeScript DTO converter also writes only to a new destination and stages its generated
-directory before publishing. It does not modify the source project.
+The TypeScript DTO and module converters also write only to a new destination and stage
+their generated directory before publishing. They do not modify the source project.
 
 Module conversion can run a process-isolated validator over read-only staged file contents
 before the staging directory is renamed. The host owns the publication decision (failed status,

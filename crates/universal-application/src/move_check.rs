@@ -115,9 +115,35 @@ impl Checker<'_> {
                 body,
             } => {
                 self.expression(iterable)?;
-                for _ in 0..2 {
+                // `for x in xs` consumes a non-`Copy` Vec in the Rust backend unless
+                // the loop was rendered as `.iter().copied()`/`.iter().cloned()`, so
+                // any later use must be refused instead of emitting non-compiling Rust.
+                let consumed = match &iterable.kind {
+                    ExpressionKind::Identifier { declaration_id }
+                        if self.moves_on_pass(declaration_id)
+                            && !self
+                                .names
+                                .contains_key(&format!("@iter_copy:{declaration_id}"))
+                            && !self
+                                .names
+                                .contains_key(&format!("@iter_clone:{declaration_id}")) =>
+                    {
+                        Some(declaration_id.clone())
+                    }
+                    _ => None,
+                };
+                for iteration in 0..2 {
+                    // The first iteration moves the collection before the second.
+                    if iteration == 1 {
+                        if let Some(id) = &consumed {
+                            self.moved.insert(id.clone());
+                        }
+                    }
                     self.moved.remove(&binding.id);
                     self.statement(body)?;
+                }
+                if let Some(id) = consumed {
+                    self.moved.insert(id);
                 }
             }
             StatementKind::Assignment { target, value } => {
@@ -218,6 +244,23 @@ impl Checker<'_> {
                 for entry in entries {
                     self.expression(&entry.value)?;
                 }
+            }
+            ExpressionKind::Map { entries } => {
+                for entry in entries {
+                    self.expression(&entry.key)?;
+                    self.expression(&entry.value)?;
+                }
+            }
+            ExpressionKind::Set { elements } => {
+                for element in elements {
+                    self.expression(element)?;
+                }
+            }
+            ExpressionKind::Contains {
+                collection, value, ..
+            } => {
+                self.expression(collection)?;
+                self.expression(value)?;
             }
             ExpressionKind::Conditional {
                 condition,

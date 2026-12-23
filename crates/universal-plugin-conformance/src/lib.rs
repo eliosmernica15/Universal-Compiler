@@ -2,8 +2,8 @@ use std::fmt;
 use universal_plugin_api::{
     validate_generated_files, validate_manifest, BuildProvider, CommandPlan, Dependency,
     DependencyMapper, DependencyResolution, FormatterProvider, FrameworkDetection,
-    FrameworkFrontend, GeneratedFile, LanguageFrontend, PluginError, ProjectSnapshot,
-    TargetBackend,
+    FrameworkFrontend, GeneratedFile, LanguageFrontend, PluginError, ProjectSnapshot, StagedFile,
+    TargetBackend, ValidationReport, Validator,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,13 @@ pub struct FormatterProviderCase {
     pub name: String,
     pub generated_paths: Vec<String>,
     pub expected: ExpectedOutput<Vec<CommandPlan>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorCase {
+    pub name: String,
+    pub staged: Vec<StagedFile>,
+    pub expected: ExpectedOutput<ValidationReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +305,73 @@ where
     }))
 }
 
+pub fn check_validator<V>(
+    validator: &V,
+    cases: &[ValidatorCase],
+) -> Result<(), Vec<ConformanceFailure>>
+where
+    V: Validator,
+{
+    if let Err(error) = validate_manifest(validator.manifest()) {
+        return Err(manifest_failure(error));
+    }
+    if cases.is_empty() {
+        return Err(empty_suite_failure());
+    }
+
+    let mut failures = Vec::new();
+    for case in cases {
+        let mut staged_paths = Vec::new();
+        let mut input_invalid = false;
+        for file in &case.staged {
+            match file.validate_path() {
+                Ok(()) => staged_paths.push(file.path.clone()),
+                Err(error) => {
+                    failures.push(failure(
+                        &case.name,
+                        format!("staged fixture path violates the input contract: {error}"),
+                    ));
+                    input_invalid = true;
+                }
+            }
+        }
+        if input_invalid {
+            continue;
+        }
+        match (&case.expected, validator.validate(&case.staged)) {
+            (ExpectedOutput::Output(expected), Ok(actual)) => {
+                if let Err(error) = actual.validate(&staged_paths) {
+                    failures.push(failure(
+                        &case.name,
+                        format!("validation report violates the output contract: {error}"),
+                    ));
+                } else if expected != &actual {
+                    failures.push(failure(
+                        &case.name,
+                        format!(
+                            "validation report did not match; expected {expected:?}, got {actual:?}"
+                        ),
+                    ));
+                }
+            }
+            (ExpectedOutput::Output(_), Err(error)) => {
+                failures.push(failure(&case.name, format!("unexpected error: {error}")));
+            }
+            (ExpectedOutput::Error(expected), Err(error)) if expected.matches(&error) => {}
+            (ExpectedOutput::Error(expected), Err(error)) => failures.push(failure(
+                &case.name,
+                format!("expected {expected:?}, got error {error}"),
+            )),
+            (ExpectedOutput::Error(expected), Ok(actual)) => failures.push(failure(
+                &case.name,
+                format!("expected {expected:?} error, but plugin returned {actual:?}"),
+            )),
+        }
+    }
+
+    failures.is_empty().then_some(()).ok_or(failures)
+}
+
 fn check_cases<'a, T: PartialEq + fmt::Debug + 'a>(
     cases: impl IntoIterator<Item = (&'a str, &'a ExpectedOutput<T>, Result<T, PluginError>)>,
 ) -> Result<(), Vec<ConformanceFailure>> {
@@ -380,5 +454,270 @@ fn failure(case: &str, message: String) -> ConformanceFailure {
     ConformanceFailure {
         case: Some(case.to_string()),
         message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use universal_plugin_api::{
+        Plugin, PluginKind, PluginManifest, PluginTrust, SourceFile, ValidationDiagnostic,
+        ValidationSeverity, ValidationStatus, PLUGIN_API_VERSION,
+    };
+
+    fn manifest(id: &str, kind: PluginKind) -> PluginManifest {
+        PluginManifest {
+            id: id.to_string(),
+            version: "0.1.0".to_string(),
+            api_version: PLUGIN_API_VERSION,
+            kind,
+            source: matches!(
+                kind,
+                PluginKind::LanguageFrontend
+                    | PluginKind::FrameworkFrontend
+                    | PluginKind::DependencyMapper
+            )
+            .then(|| "fixture-source".to_string()),
+            target: matches!(
+                kind,
+                PluginKind::TargetBackend | PluginKind::DependencyMapper
+            )
+            .then(|| "fixture-target".to_string()),
+            language_or_framework_versions: vec!["test-1".to_string()],
+            capabilities: vec!["test-conformance".to_string()],
+            license: "MIT".to_string(),
+            trust: PluginTrust::ThirdParty,
+            dependencies: Vec::new(),
+            toolchain_requirements: Vec::new(),
+            conformance_suite: vec!["conformance-unit-test".to_string()],
+        }
+    }
+
+    fn snapshot(files: usize) -> ProjectSnapshot {
+        ProjectSnapshot {
+            files: (0..files)
+                .map(|index| SourceFile {
+                    path: format!("src/file{index}.txt"),
+                    contents: "fixture".to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    struct CountingFrontend {
+        manifest: PluginManifest,
+    }
+
+    impl Plugin for CountingFrontend {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+    }
+
+    impl LanguageFrontend for CountingFrontend {
+        type Ir = usize;
+
+        fn parse(&self, project: &ProjectSnapshot) -> Result<usize, PluginError> {
+            if project.files.is_empty() {
+                return Err(PluginError::InvalidInput("no files".to_string()));
+            }
+            Ok(project.files.len())
+        }
+    }
+
+    struct TextBackend {
+        manifest: PluginManifest,
+        path: &'static str,
+    }
+
+    impl Plugin for TextBackend {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+    }
+
+    impl TargetBackend<usize> for TextBackend {
+        fn generate(&self, ir: &usize) -> Result<Vec<GeneratedFile>, PluginError> {
+            Ok(vec![GeneratedFile {
+                relative_path: format!("{}/{ir}.txt", self.path),
+                contents: "generated".to_string(),
+            }])
+        }
+    }
+
+    struct PathCheckingValidator {
+        manifest: PluginManifest,
+        reported_path: &'static str,
+    }
+
+    impl Plugin for PathCheckingValidator {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+    }
+
+    impl Validator for PathCheckingValidator {
+        fn validate(&self, staged: &[StagedFile]) -> Result<ValidationReport, PluginError> {
+            let _ = staged;
+            Ok(ValidationReport {
+                status: ValidationStatus::Passed,
+                diagnostics: vec![ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    code: "fixture".to_string(),
+                    path: self.reported_path.to_string(),
+                    line: Some(1),
+                    column: Some(1),
+                    message: "fixture diagnostic".to_string(),
+                    blocks_publication: false,
+                }],
+            })
+        }
+    }
+
+    struct FixedBuildProvider {
+        manifest: PluginManifest,
+        working_directory: &'static str,
+    }
+
+    impl Plugin for FixedBuildProvider {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+    }
+
+    impl BuildProvider for FixedBuildProvider {
+        fn plan_commands(
+            &self,
+            project: &ProjectSnapshot,
+        ) -> Result<Vec<CommandPlan>, PluginError> {
+            let _ = project;
+            Ok(vec![CommandPlan {
+                purpose: universal_plugin_api::CommandPurpose::Build,
+                executable: "cargo".to_string(),
+                arguments: vec!["build".to_string()],
+                working_directory: self.working_directory.to_string(),
+            }])
+        }
+    }
+
+    #[test]
+    fn frontend_cases_accept_matching_ir_and_report_mismatches_and_empty_suites() {
+        let frontend = CountingFrontend {
+            manifest: manifest("counting-frontend", PluginKind::LanguageFrontend),
+        };
+        let cases = vec![
+            FrontendCase {
+                name: "two files".to_string(),
+                project: snapshot(2),
+                expected: FrontendExpectation::Parsed(2),
+            },
+            FrontendCase {
+                name: "empty input".to_string(),
+                project: snapshot(0),
+                expected: FrontendExpectation::Error(ExpectedPluginError::InvalidInput),
+            },
+        ];
+        assert_eq!(check_frontend(&frontend, &cases), Ok(()));
+
+        let mismatched = vec![FrontendCase {
+            name: "wrong count".to_string(),
+            project: snapshot(2),
+            expected: FrontendExpectation::Parsed(3),
+        }];
+        let failures = check_frontend(&frontend, &mismatched).unwrap_err();
+        assert_eq!(failures[0].case.as_deref(), Some("wrong count"));
+        assert!(failures[0].message.contains("did not match"));
+
+        let empty = check_frontend(&frontend, &[]).unwrap_err();
+        assert!(empty[0].message.contains("at least one fixture case"));
+    }
+
+    #[test]
+    fn backend_cases_enforce_the_generated_output_contract() {
+        let safe = TextBackend {
+            manifest: manifest("text-backend", PluginKind::TargetBackend),
+            path: "generated",
+        };
+        let expected = vec![GeneratedFile {
+            relative_path: "generated/2.txt".to_string(),
+            contents: "generated".to_string(),
+        }];
+        let cases = vec![BackendCase {
+            name: "two modules".to_string(),
+            ir: 2usize,
+            expected: BackendExpectation::Generated(expected),
+        }];
+        assert_eq!(check_backend(&safe, &cases), Ok(()));
+
+        let unsafe_backend = TextBackend {
+            manifest: manifest("unsafe-backend", PluginKind::TargetBackend),
+            path: "../escape",
+        };
+        let failures = check_backend(&unsafe_backend, &cases).unwrap_err();
+        assert!(failures[0].message.contains("output contract"));
+    }
+
+    #[test]
+    fn validator_cases_reject_reports_that_spoof_staged_paths() {
+        let honest = PathCheckingValidator {
+            manifest: manifest("honest-validator", PluginKind::Validator),
+            reported_path: "out/model.py",
+        };
+        let staged = vec![StagedFile {
+            path: "out/model.py".to_string(),
+            contents: "x = 1\n".to_string(),
+        }];
+        let expected = ValidationReport {
+            status: ValidationStatus::Passed,
+            diagnostics: vec![ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                code: "fixture".to_string(),
+                path: "out/model.py".to_string(),
+                line: Some(1),
+                column: Some(1),
+                message: "fixture diagnostic".to_string(),
+                blocks_publication: false,
+            }],
+        };
+        let cases = vec![ValidatorCase {
+            name: "honest".to_string(),
+            staged: staged.clone(),
+            expected: ExpectedOutput::Output(expected),
+        }];
+        assert_eq!(check_validator(&honest, &cases), Ok(()));
+
+        let spoofed = PathCheckingValidator {
+            manifest: manifest("spoofed-validator", PluginKind::Validator),
+            reported_path: "../outside.py",
+        };
+        let failures = check_validator(&spoofed, &cases).unwrap_err();
+        assert!(failures[0].message.contains("output contract"));
+    }
+
+    #[test]
+    fn provider_command_plans_are_validated_as_data_and_never_executed() {
+        let valid = FixedBuildProvider {
+            manifest: manifest("build-provider", PluginKind::BuildProvider),
+            working_directory: ".",
+        };
+        let plan = vec![CommandPlan {
+            purpose: universal_plugin_api::CommandPurpose::Build,
+            executable: "cargo".to_string(),
+            arguments: vec!["build".to_string()],
+            working_directory: ".".to_string(),
+        }];
+        let cases = vec![BuildProviderCase {
+            name: "valid plan".to_string(),
+            project: snapshot(1),
+            expected: ExpectedOutput::Output(plan),
+        }];
+        assert_eq!(check_build_provider(&valid, &cases), Ok(()));
+
+        let escaping = FixedBuildProvider {
+            manifest: manifest("escaping-provider", PluginKind::BuildProvider),
+            working_directory: "../outside",
+        };
+        let failures = check_build_provider(&escaping, &cases).unwrap_err();
+        assert!(failures[0].message.contains("output contract"));
     }
 }

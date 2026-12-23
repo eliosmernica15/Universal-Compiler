@@ -3,12 +3,14 @@ use std::process::Command;
 
 #[test]
 fn projects_command_lists_manifest_backed_candidates() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-projects-test-{}-{nonce}",
+        ".universal-projects-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir_all(root.join("frontend")).unwrap();
@@ -96,12 +98,14 @@ fn projects_command_lists_manifest_backed_candidates() {
 
 #[test]
 fn wizard_can_select_a_nested_project_root() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-wizard-project-test-{}-{nonce}",
+        ".universal-wizard-project-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let nested = root.join("nested project");
@@ -134,12 +138,14 @@ fn wizard_can_select_a_nested_project_root() {
 
 #[test]
 fn wizard_accepts_a_quoted_path_with_spaces_when_no_manifest_is_found() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-wizard-path-test-{}-{nonce}",
+        ".universal-wizard-path-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let selected = root.join("typed project");
@@ -175,12 +181,14 @@ fn wizard_accepts_a_quoted_path_with_spaces_when_no_manifest_is_found() {
 
 #[test]
 fn wizard_converts_a_project_through_multi_select_targets() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-wizard-convert-test-{}-{nonce}",
+        ".universal-wizard-convert-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -203,13 +211,13 @@ fn wizard_converts_a_project_through_multi_select_targets() {
         .spawn()
         .unwrap();
     // Convert, select the TypeScript component, choose the Rust module target,
-    // decline dependency-resolver and validator plugins, accept the default
-    // output directory, and confirm.
+    // accept the suggested source language, decline dependency-resolver and
+    // validator plugins, accept the default output directory, and confirm.
     child
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(b"2\n2\n4\n\n\n\ny\n")
+        .write_all(b"2\n2\n4\n\n\n\n\ny\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
 
@@ -237,12 +245,14 @@ fn wizard_converts_a_project_through_multi_select_targets() {
 
 #[test]
 fn wizard_accepts_quoted_path_for_different_project_action() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-wizard-alternate-test-{}-{nonce}",
+        ".universal-wizard-alternate-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     let selected = root.join("alternate project");

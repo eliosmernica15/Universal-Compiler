@@ -13,6 +13,13 @@ fn spec(target: &str) -> PathBuf {
         .join(format!("{target}.toml"))
 }
 
+/// Node's ESM loader needs a file URL on Windows, where a bare `C:\...` path
+/// is parsed as a URL scheme instead of a path.
+fn import_url(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    format!("file:///{}", text.trim_start_matches('/'))
+}
+
 fn convert(src: &Path, target: &str, out: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_universal"))
         .arg("convert")
@@ -39,11 +46,16 @@ fn text(output: std::process::Output, who: &str) -> Vec<String> {
 
 #[test]
 fn nullable_parameters_match_node_in_python_and_rust() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(".universal-null-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-null-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
@@ -53,14 +65,15 @@ fn nullable_parameters_match_node_in_python_and_rust() {
     std::fs::write(
         root.join("oracle.ts"),
         format!(
-            "import {{ pick, has }} from {:?};\nconsole.log(pick(1, 2));\nconsole.log(pick(1, null));\nconsole.log(has(null));\nconsole.log(has(0));\n",
-            src.join("m.ts").display().to_string()
+            "import {{ pick, has }} from \"{}\";\nconsole.log(pick(1, 2));\nconsole.log(pick(1, null));\nconsole.log(has(null));\nconsole.log(has(0));\n",
+            import_url(&src.join("m.ts"))
         ),
     )
     .unwrap();
     let node = Command::new("node")
         .args(["--experimental-transform-types", "--no-warnings"])
-        .arg(root.join("oracle.ts"))
+        .current_dir(&root)
+        .arg("oracle.ts")
         .output()
         .unwrap();
     let expected = text(node, "node");
@@ -161,12 +174,16 @@ const PY_SOURCE: &str = "from typing import Optional\n\ndef pick(a: float, b: Op
 
 #[test]
 fn python_is_none_matches_real_python_in_rust() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!(".universal-pynull-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-pynull-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
@@ -235,12 +252,16 @@ const JS_SOURCE: &str = "/**\n * @param {number} a\n * @param {number|null} b\n 
 
 #[test]
 fn jsdoc_nullable_types_match_node_in_python_and_rust() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!(".universal-jsnull-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-jsnull-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
@@ -248,13 +269,14 @@ fn jsdoc_nullable_types_match_node_in_python_and_rust() {
     std::fs::write(
         root.join("oracle.mjs"),
         format!(
-            "import {{ pick, has }} from {:?};\nconsole.log(pick(1, 2));\nconsole.log(pick(1, null));\nconsole.log(has(null));\nconsole.log(has(0));\n",
-            src.join("m.js").display().to_string()
+            "import {{ pick, has }} from \"{}\";\nconsole.log(pick(1, 2));\nconsole.log(pick(1, null));\nconsole.log(has(null));\nconsole.log(has(0));\n",
+            import_url(&src.join("m.js"))
         ),
     )
     .unwrap();
     let node = Command::new("node")
-        .arg(root.join("oracle.mjs"))
+        .current_dir(&root)
+        .arg("oracle.mjs")
         .output()
         .unwrap();
     let expected = text(node, "node");
@@ -316,4 +338,65 @@ fn jsdoc_nullable_types_match_node_in_python_and_rust() {
     let out = Command::new(root.join("driver_bin")).output().unwrap();
     assert_eq!(expected, text(out, "rust"));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[path = "fixtures/behavior_harness/mod.rs"]
+mod harness;
+
+#[test]
+fn undefined_is_distinct_from_null_and_is_refused() {
+    // `null` is representable (tests above); `undefined` is a different
+    // JavaScript value with no IR representation, so it must be refused.
+    let scratch = harness::Scratch::new("ts-undefined");
+    scratch.write(
+        "src/m.ts",
+        "export function f(): number | undefined { return undefined; }\n",
+    );
+    harness::convert_refused(
+        &scratch.path("src"),
+        &harness::fixture("ts_behavior/specs/python.toml"),
+        &scratch.path("out"),
+        "undefined",
+    );
+}
+
+#[test]
+fn loose_null_equality_matches_node_in_python_and_rust() {
+    if !harness::command_available("node") {
+        eprintln!("node not installed; skipping oracle comparison");
+        return;
+    }
+    let scratch = harness::Scratch::new("ts-loose-null");
+    let source = "export function isNull(x: number | null): boolean {\n  return x == null;\n}\n";
+    scratch.write("src/m.ts", source);
+    let node = harness::run_node(
+        scratch.root(),
+        &format!("{source}\nconsole.log(isNull(null));\nconsole.log(isNull(5));\n"),
+    );
+    let expected = harness::lines(&node, "node");
+
+    let py = scratch.path("py");
+    harness::convert_ok(
+        &scratch.path("src"),
+        &harness::fixture("ts_behavior/specs/python.toml"),
+        &py,
+    );
+    let python = harness::run_python(
+        &py.join("backend"),
+        "from m import *\nprint(str(isNull(None)).lower())\nprint(str(isNull(5.0)).lower())\n",
+    );
+    assert_eq!(harness::lines(&python, "python"), expected);
+
+    let rs = scratch.path("rs");
+    harness::convert_ok(
+        &scratch.path("src"),
+        &harness::fixture("ts_behavior/specs/rust.toml"),
+        &rs,
+    );
+    harness::compile_rust_library(scratch.root(), &rs.join("backend/lib.rs"));
+    let rust = harness::run_rust_driver(
+        scratch.root(),
+        "use backend::m::isNull;\nfn main() {\n    println!(\"{}\", isNull(None));\n    println!(\"{}\", isNull(Some(5.0)));\n}\n",
+    );
+    assert_eq!(harness::lines(&rust, "rust"), expected);
 }

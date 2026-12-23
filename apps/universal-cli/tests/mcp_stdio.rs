@@ -2,12 +2,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 fn temporary_root() -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-mcp-stdio-test-{}-{nonce}",
+        ".universal-mcp-stdio-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
@@ -336,10 +338,15 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         "universal_get_ir_summary",
         "universal_validate_output",
         "universal_get_diagnostics",
+        "universal_get_validation_results",
+        "universal_get_provenance",
         "universal_get_conversion_report",
         "universal_compare_projects",
         "universal_list_backups",
         "universal_history",
+        "universal_preview_changes",
+        "universal_retry_job",
+        "universal_list_dependency_actions",
         "universal_start_conversion",
         "universal_list_jobs",
         "universal_get_job_status",
@@ -350,6 +357,19 @@ fn stdio_protocol_initializes_and_serves_tools_and_resources() {
         assert!(
             tools.iter().any(|tool| tool["name"] == required_tool),
             "required MCP tool {required_tool} is missing"
+        );
+    }
+    let mut tool_names = std::collections::BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert!(tool_names.insert(name), "duplicate MCP tool {name}");
+        assert_eq!(
+            tool["inputSchema"]["type"], "object",
+            "MCP tool {name} must declare an object input schema"
+        );
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"], false,
+            "MCP tool {name} must reject unknown arguments"
         );
     }
     assert_eq!(responses[2]["id"], 3);
@@ -586,7 +606,7 @@ fn mcp_doctor_probes_the_stdio_protocol() {
     assert_eq!(report["status"], "healthy");
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["protocol_version"], "2025-11-25");
-    assert_eq!(report["tools"], 34);
+    assert_eq!(report["tools"], 36);
     assert_eq!(report["resources"], 14);
     assert_eq!(report["prompts"], 9);
     assert_eq!(report["resource_templates"], 1);

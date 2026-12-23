@@ -76,3 +76,7 @@ func Mix(a float64, flag bool) float64 {
 	}
 	return a
 }
+
+func Mod(a int64, b int64) int64 {
+	return a % b
+}

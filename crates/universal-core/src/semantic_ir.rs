@@ -33,12 +33,15 @@ impl Serialize for SemanticIr {
 }
 
 impl<'de> serde::Deserialize<'de> for SemanticIr {
+    /// Deserialization is the stored-IR entry point, so it applies the
+    /// schema-version policy of [`SemanticIr::from_stored_json_value`]: only the
+    /// current schema is read, an older one is invalidated and a newer one rejected.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let value = serde_json::Value::deserialize(deserializer)?;
-        SemanticIr::from_json_value(&value).map_err(serde::de::Error::custom)
+        SemanticIr::from_stored_json_value(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -95,11 +98,23 @@ fn declaration_json(declaration: &Declaration) -> serde_json::Value {
             "kind": "type",
             "definition": type_definition_json(&ty.definition),
         }),
-        DeclarationKind::Interface(interface) => serde_json::json!({
-            "kind": "interface",
-            "extends": interface.extends,
-            "members": interface.members.iter().map(class_member_json).collect::<Vec<_>>(),
-        }),
+        DeclarationKind::Interface(interface) => {
+            let mut value = serde_json::json!({
+                "kind": "interface",
+                "extends": interface.extends,
+                "members": interface.members.iter().map(class_member_json).collect::<Vec<_>>(),
+            });
+            if !interface.type_parameters.is_empty() {
+                value["type_parameters"] = serde_json::Value::Array(
+                    interface
+                        .type_parameters
+                        .iter()
+                        .map(type_parameter_json)
+                        .collect(),
+                );
+            }
+            value
+        }
         DeclarationKind::Class(class) => {
             let mut value = serde_json::json!({
                 "kind": "class",
@@ -322,6 +337,9 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
                 BinaryOperator::Subtract => "subtract",
                 BinaryOperator::Multiply => "multiply",
                 BinaryOperator::Divide => "divide",
+                BinaryOperator::FloorDivide => "floor-divide",
+                BinaryOperator::Modulo => "modulo",
+                BinaryOperator::Remainder => "remainder",
                 BinaryOperator::Equal => "equal",
                 BinaryOperator::NotEqual => "not-equal",
                 BinaryOperator::LessThan => "less-than",
@@ -374,6 +392,30 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
                     "value": expression_json(&entry.value),
                 }))
                 .collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Map { entries } => serde_json::json!({
+            "kind": "map",
+            "entries": entries
+                .iter()
+                .map(|entry| serde_json::json!({
+                    "key": expression_json(&entry.key),
+                    "value": expression_json(&entry.value),
+                }))
+                .collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Set { elements } => serde_json::json!({
+            "kind": "set",
+            "elements": elements.iter().map(expression_json).collect::<Vec<_>>(),
+        }),
+        ExpressionKind::Contains {
+            collection,
+            value,
+            set,
+        } => serde_json::json!({
+            "kind": "contains",
+            "collection": expression_json(collection),
+            "value": expression_json(value),
+            "set": set,
         }),
         ExpressionKind::New { callee, arguments } => serde_json::json!({
             "kind": "new",
@@ -509,12 +551,17 @@ fn statement_json(statement: &Statement) -> serde_json::Value {
 }
 
 fn local_binding_json(binding: &LocalBinding) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "id": binding.id,
         "name": binding.name,
         "span": span_json(&binding.span),
         "type": binding.ty.as_ref().map(type_json),
-    })
+    });
+    // Emitted only when true so IR without the metadata is byte-identical to before.
+    if binding.mutable {
+        value["mutable"] = serde_json::json!(true);
+    }
+    value
 }
 
 fn span_json(span: &SourceSpan) -> serde_json::Value {
@@ -538,6 +585,52 @@ pub struct SourceSpan {
     pub source_id: String,
     pub start_byte: u64,
     pub end_byte: u64,
+}
+
+/// A 1-based line and column position inside a source text.
+///
+/// Columns are counted in UTF-8 bytes within the line, matching the
+/// Tree-sitter positions the frontends use; a multi-byte character therefore
+/// advances the column by its byte length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LineColumn {
+    pub line: usize,
+    pub column: usize,
+}
+
+fn line_column(source: &str, offset: u64) -> LineColumn {
+    let bytes = source.as_bytes();
+    let offset = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let mut line = 1;
+    let mut line_start = 0;
+    for (index, byte) in bytes[..offset].iter().enumerate() {
+        if *byte == b'\n' {
+            line += 1;
+            line_start = index + 1;
+        }
+    }
+    LineColumn {
+        line,
+        column: offset - line_start + 1,
+    }
+}
+
+impl SourceSpan {
+    /// 1-based line/column of `start_byte` in `source`.
+    ///
+    /// Offsets past the end of the text are clamped; the IR stores byte offsets
+    /// only, so line and column are derived from the source when a diagnostic
+    /// needs to be rendered.
+    pub fn start_position(&self, source: &str) -> LineColumn {
+        line_column(source, self.start_byte)
+    }
+
+    /// 1-based line/column of `end_byte` in `source` (see [`Self::start_position`]).
+    pub fn end_position(&self, source: &str) -> LineColumn {
+        line_column(source, self.end_byte)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -570,6 +663,8 @@ pub enum DeclarationKind {
 /// interfaces remain `Type` structs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceDeclaration {
+    /// Unconstrained type parameters, visible only inside this interface.
+    pub type_parameters: Vec<TypeParameter>,
     /// Extended interface declaration IDs.
     pub extends: Vec<String>,
     pub members: Vec<ClassMember>,
@@ -764,6 +859,23 @@ pub enum ExpressionKind {
     Object {
         entries: Vec<ObjectEntry>,
     },
+    /// Insertion-ordered mapping literal. `Object` stays the string-keyed
+    /// record form; `Map` allows arbitrary expression keys.
+    Map {
+        entries: Vec<MapEntry>,
+    },
+    /// Insertion-ordered set literal.
+    Set {
+        elements: Vec<Expression>,
+    },
+    /// Membership: `value in collection` / `collection.has(value)`.
+    /// `set` selects a set (`contains`) instead of a map (`contains_key` on the
+    /// key) for targets whose collection APIs differ.
+    Contains {
+        collection: Box<Expression>,
+        value: Box<Expression>,
+        set: bool,
+    },
     New {
         callee: Box<Expression>,
         arguments: Vec<Expression>,
@@ -785,6 +897,13 @@ pub struct ObjectEntry {
     pub value: Expression,
 }
 
+/// One key/value pair of an insertion-ordered [`ExpressionKind::Map`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEntry {
+    pub key: Expression,
+    pub value: Expression,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiteralValue {
     Unit,
@@ -800,6 +919,14 @@ pub enum BinaryOperator {
     Subtract,
     Multiply,
     Divide,
+    /// Floor division: the quotient rounded toward negative infinity
+    /// (Python's `//`), which differs from truncating integer division.
+    FloorDivide,
+    /// Floor modulo: the result has the sign of the divisor (Python's `%`).
+    Modulo,
+    /// Truncating remainder: the result has the sign of the dividend
+    /// (JavaScript, Go and Rust's `%`).
+    Remainder,
     Equal,
     NotEqual,
     LessThan,
@@ -897,6 +1024,10 @@ pub struct LocalBinding {
     pub name: String,
     pub span: SourceSpan,
     pub ty: Option<TypeRef>,
+    /// Whether the source allows the binding to be reassigned (`let`/`var`/`:=`
+    /// or a Python local that is reassigned). `const` and Python never-rebound
+    /// locals are immutable. Backends that need it (Rust `let mut`) consume it.
+    pub mutable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -905,6 +1036,9 @@ pub struct SemanticIrDiagnostic {
     pub message: String,
     pub node_id: Option<String>,
     pub span: Option<SourceSpan>,
+    /// Other source locations that explain this diagnostic, such as the first
+    /// definition of a duplicated node ID.
+    pub related_spans: Vec<SourceSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -918,6 +1052,39 @@ impl SemanticIrValidation {
     }
 }
 
+/// Why a stored IR document was not accepted. See
+/// [`SemanticIr::from_stored_json_value`] for the schema policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredIrError {
+    /// The document declares an older schema. It is invalidated explicitly and
+    /// must be re-generated; it is never migrated in place.
+    OutdatedSchema { found: u32, supported: u32 },
+    /// The document declares a newer schema than this compiler understands.
+    NewerSchema { found: u32, supported: u32 },
+    /// The document claims the current schema but does not match its strict wire format.
+    Malformed(String),
+}
+
+impl std::fmt::Display for StoredIrError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoredIrError::OutdatedSchema { found, supported } => write!(
+                formatter,
+                "stored IR schema version {found} is outdated (this compiler reads {supported}); no migration is defined, re-generate the IR"
+            ),
+            StoredIrError::NewerSchema { found, supported } => write!(
+                formatter,
+                "stored IR schema version {found} was written by a newer compiler (this compiler reads {supported})"
+            ),
+            StoredIrError::Malformed(message) => {
+                write!(formatter, "stored IR is malformed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoredIrError {}
+
 impl SemanticIr {
     /// Performs structural validation only; it does not analyze source semantics.
     pub fn validate(&self) -> SemanticIrValidation {
@@ -929,6 +1096,55 @@ impl SemanticIr {
         supported_features: &[&str],
     ) -> SemanticIrValidation {
         Validator::new(self, supported_features).validate()
+    }
+
+    /// Reads a persistent IR document (cache entry, stored artifact, plugin payload)
+    /// under the schema-version policy.
+    ///
+    /// The policy is deliberately conservative: only
+    /// [`SEMANTIC_IR_SCHEMA_VERSION`] is understood. An older document is
+    /// **invalidated explicitly** instead of being migrated or reinterpreted,
+    /// because a field that changed meaning between versions would deserialize
+    /// into a plausible but subtly wrong IR. A newer document is rejected because
+    /// this compiler cannot know its fields. Callers that accept old data must
+    /// re-generate it with the current compiler.
+    ///
+    /// Unlike [`Self::from_json_value`], which is the raw strict wire reader used
+    /// by `Deserialize`, this checks the declared version *before* interpreting
+    /// any node.
+    pub fn from_stored_json_value(value: &serde_json::Value) -> Result<Self, StoredIrError> {
+        let schema_version = value
+            .get("metadata")
+            .and_then(|metadata| metadata.get("schema_version"))
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                StoredIrError::Malformed(
+                    "$.metadata.schema_version must be a non-negative integer".to_owned(),
+                )
+            })?;
+        let schema_version = u32::try_from(schema_version).map_err(|_| {
+            StoredIrError::Malformed("$.metadata.schema_version is out of range".to_owned())
+        })?;
+        match schema_version.cmp(&SEMANTIC_IR_SCHEMA_VERSION) {
+            std::cmp::Ordering::Less => Err(StoredIrError::OutdatedSchema {
+                found: schema_version,
+                supported: SEMANTIC_IR_SCHEMA_VERSION,
+            }),
+            std::cmp::Ordering::Greater => Err(StoredIrError::NewerSchema {
+                found: schema_version,
+                supported: SEMANTIC_IR_SCHEMA_VERSION,
+            }),
+            std::cmp::Ordering::Equal => {
+                Self::from_json_value(value).map_err(StoredIrError::Malformed)
+            }
+        }
+    }
+
+    /// Reads stored IR text under the same policy as [`Self::from_stored_json_value`].
+    pub fn from_stored_json_str(text: &str) -> Result<Self, StoredIrError> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| StoredIrError::Malformed(format!("invalid IR JSON: {error}")))?;
+        Self::from_stored_json_value(&value)
     }
 }
 
@@ -1074,11 +1290,14 @@ impl<'a> Validator<'a> {
             );
         }
         if self.ids.contains_key(id) {
-            self.push(
+            // Point at the first definition as well, so the diagnostic is actionable.
+            let original = self.ids.get(id).cloned().flatten();
+            self.push_related(
                 "duplicate_id",
                 format!("Node ID '{id}' is used more than once."),
                 Some(id.to_owned()),
                 span,
+                original.into_iter().collect(),
             );
         } else {
             self.ids.insert(id, span);
@@ -1126,6 +1345,10 @@ impl<'a> Validator<'a> {
                 }
             },
             DeclarationKind::Interface(interface) => {
+                let interface_scope_start = self.scoped_type_parameters.len();
+                for type_parameter in &interface.type_parameters {
+                    self.collect_type_parameter(type_parameter);
+                }
                 for reference in &interface.extends {
                     self.references.push((reference, "type", None));
                 }
@@ -1148,6 +1371,7 @@ impl<'a> Validator<'a> {
                         ),
                     }
                 }
+                self.scoped_type_parameters.truncate(interface_scope_start);
             }
             DeclarationKind::Class(class) => {
                 let class_scope_start = self.scoped_type_parameters.len();
@@ -1272,6 +1496,23 @@ impl<'a> Validator<'a> {
                 for entry in entries {
                     self.collect_expression(&entry.value);
                 }
+            }
+            ExpressionKind::Map { entries } => {
+                for entry in entries {
+                    self.collect_expression(&entry.key);
+                    self.collect_expression(&entry.value);
+                }
+            }
+            ExpressionKind::Set { elements } => {
+                for element in elements {
+                    self.collect_expression(element);
+                }
+            }
+            ExpressionKind::Contains {
+                collection, value, ..
+            } => {
+                self.collect_expression(collection);
+                self.collect_expression(value);
             }
             ExpressionKind::New { callee, arguments } => {
                 self.collect_expression(callee);
@@ -1421,11 +1662,23 @@ impl<'a> Validator<'a> {
         node_id: Option<String>,
         span: Option<SourceSpan>,
     ) {
+        self.push_related(code, message, node_id, span, Vec::new());
+    }
+
+    fn push_related(
+        &mut self,
+        code: &'static str,
+        message: String,
+        node_id: Option<String>,
+        span: Option<SourceSpan>,
+        related_spans: Vec<SourceSpan>,
+    ) {
         self.diagnostics.push(SemanticIrDiagnostic {
             code: code.to_owned(),
             message,
             node_id,
             span,
+            related_spans,
         });
     }
 
@@ -1516,6 +1769,21 @@ fn ir_bool(
     ir_required(map, key, path)?
         .as_bool()
         .ok_or_else(|| format!("{path}.{key} must be a boolean"))
+}
+
+/// An optional boolean field: absent (or null) is `false`, anything else must be a
+/// real boolean. Used for additive metadata that older IR documents never had.
+fn ir_optional_bool(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<bool, String> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| format!("{path}.{key} must be a boolean")),
+    }
 }
 
 fn ir_array<'a>(
@@ -1701,8 +1969,13 @@ fn ir_declaration(value: &serde_json::Value, path: &str) -> Result<Declaration, 
             }))
         }
         "interface" => {
-            ir_reject_unknown(kind_object, &["kind", "extends", "members"], &kind_path)?;
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "type_parameters", "extends", "members"],
+                &kind_path,
+            )?;
             DeclarationKind::Interface(Box::new(InterfaceDeclaration {
+                type_parameters: ir_type_parameters(kind_object, &kind_path)?,
                 extends: ir_string_array(kind_object, "extends", &kind_path)?,
                 members: ir_array(kind_object, "members", &kind_path)?
                     .iter()
@@ -2101,6 +2374,9 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                 "subtract" => BinaryOperator::Subtract,
                 "multiply" => BinaryOperator::Multiply,
                 "divide" => BinaryOperator::Divide,
+                "floor-divide" => BinaryOperator::FloorDivide,
+                "modulo" => BinaryOperator::Modulo,
+                "remainder" => BinaryOperator::Remainder,
                 "equal" => BinaryOperator::Equal,
                 "not-equal" => BinaryOperator::NotEqual,
                 "less-than" => BinaryOperator::LessThan,
@@ -2224,6 +2500,62 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                     .collect::<Result<Vec<_>, String>>()?,
             }
         }
+        "map" => {
+            ir_reject_unknown(kind_object, &["kind", "entries"], &kind_path)?;
+            ExpressionKind::Map {
+                entries: ir_array(kind_object, "entries", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let path = format!("{kind_path}.entries[{index}]");
+                        let entry = ir_object(entry, &path)?;
+                        ir_reject_unknown(entry, &["key", "value"], &path)?;
+                        Ok(MapEntry {
+                            key: ir_expression(
+                                ir_required(entry, "key", &path)?,
+                                &format!("{path}.key"),
+                            )?,
+                            value: ir_expression(
+                                ir_required(entry, "value", &path)?,
+                                &format!("{path}.value"),
+                            )?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            }
+        }
+        "set" => {
+            ir_reject_unknown(kind_object, &["kind", "elements"], &kind_path)?;
+            ExpressionKind::Set {
+                elements: ir_array(kind_object, "elements", &kind_path)?
+                    .iter()
+                    .enumerate()
+                    .map(|(index, element)| {
+                        ir_expression(element, &format!("{kind_path}.elements[{index}]"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            }
+        }
+        "contains" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "collection", "value", "set"],
+                &kind_path,
+            )?;
+            ExpressionKind::Contains {
+                collection: Box::new(ir_expression(
+                    ir_required(kind_object, "collection", &kind_path)?,
+                    &format!("{kind_path}.collection"),
+                )?),
+                value: Box::new(ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+                set: ir_required(kind_object, "set", &kind_path)?
+                    .as_bool()
+                    .ok_or_else(|| format!("{kind_path}.set must be a boolean"))?,
+            }
+        }
         "new" => {
             ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
             ExpressionKind::New {
@@ -2289,7 +2621,7 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
 
 fn ir_local_binding(value: &serde_json::Value, path: &str) -> Result<LocalBinding, String> {
     let binding = ir_object(value, path)?;
-    ir_reject_unknown(binding, &["id", "name", "span", "type"], path)?;
+    ir_reject_unknown(binding, &["id", "name", "span", "type", "mutable"], path)?;
     Ok(LocalBinding {
         id: ir_string(binding, "id", path)?,
         name: ir_string(binding, "name", path)?,
@@ -2298,6 +2630,7 @@ fn ir_local_binding(value: &serde_json::Value, path: &str) -> Result<LocalBindin
             None | Some(serde_json::Value::Null) => None,
             Some(ty) => Some(ir_type_ref(ty, &format!("{path}.type"))?),
         },
+        mutable: ir_optional_bool(binding, "mutable", path)?,
     })
 }
 
@@ -2322,21 +2655,10 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
         }
         "let" => {
             ir_reject_unknown(kind_object, &["kind", "binding", "initializer"], &kind_path)?;
-            let binding_path = format!("{kind_path}.binding");
-            let binding = ir_object(
+            let binding = ir_local_binding(
                 ir_required(kind_object, "binding", &kind_path)?,
-                &binding_path,
+                &format!("{kind_path}.binding"),
             )?;
-            ir_reject_unknown(binding, &["id", "name", "span", "type"], &binding_path)?;
-            let binding = LocalBinding {
-                id: ir_string(binding, "id", &binding_path)?,
-                name: ir_string(binding, "name", &binding_path)?,
-                span: ir_span(binding, &binding_path)?,
-                ty: match binding.get("type") {
-                    None | Some(serde_json::Value::Null) => None,
-                    Some(ty) => Some(ir_type_ref(ty, &format!("{binding_path}.type"))?),
-                },
-            };
             let initializer = match kind_object.get("initializer") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(initializer) => Some(ir_expression(
@@ -2454,21 +2776,12 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
                 &kind_path,
             )?;
             let binding_path = format!("{kind_path}.binding");
-            let binding = ir_object(
+            let binding = ir_local_binding(
                 ir_required(kind_object, "binding", &kind_path)?,
                 &binding_path,
             )?;
-            ir_reject_unknown(binding, &["id", "name", "span", "type"], &binding_path)?;
             StatementKind::ForEach {
-                binding: LocalBinding {
-                    id: ir_string(binding, "id", &binding_path)?,
-                    name: ir_string(binding, "name", &binding_path)?,
-                    span: ir_span(binding, &binding_path)?,
-                    ty: match binding.get("type") {
-                        None | Some(serde_json::Value::Null) => None,
-                        Some(ty) => Some(ir_type_ref(ty, &format!("{binding_path}.type"))?),
-                    },
-                },
+                binding,
                 iterable: ir_expression(
                     ir_required(kind_object, "iterable", &kind_path)?,
                     &format!("{kind_path}.iterable"),
@@ -2577,6 +2890,354 @@ fn ir_statement(value: &serde_json::Value, path: &str) -> Result<Statement, Stri
     })
 }
 
+// ---------------------------------------------------------------------------
+// Source map
+// ---------------------------------------------------------------------------
+
+/// One identified IR node and the source span it was lowered from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceMapEntry {
+    pub node_id: String,
+    pub span: SourceSpan,
+}
+
+impl SemanticIr {
+    /// Calls `visit` for every source span in the IR in deterministic document
+    /// order, with the owning node's ID when the node has one.
+    ///
+    /// Type references carry a span but no ID, so they are visited with `None`.
+    /// The traversal covers modules, declarations, class/interface members,
+    /// type parameters, parameters, fields, enum variants, local bindings,
+    /// statements, expressions and every nested type reference.
+    pub fn walk_spans(&self, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+        for module in &self.modules {
+            visit(Some(&module.id), &module.span);
+            for declaration in &module.declarations {
+                walk_declaration(declaration, visit);
+            }
+        }
+    }
+
+    /// Every identified node with its source span, in deterministic IR order.
+    ///
+    /// This is the mapping a backend or diagnostic renderer uses to point a
+    /// generated construct back at the source node it came from. Anonymous
+    /// type-reference spans are available through [`Self::walk_spans`].
+    pub fn source_map(&self) -> Vec<SourceMapEntry> {
+        let mut entries = Vec::new();
+        self.walk_spans(&mut |node_id, span| {
+            if let Some(node_id) = node_id {
+                entries.push(SourceMapEntry {
+                    node_id: node_id.to_owned(),
+                    span: span.clone(),
+                });
+            }
+        });
+        entries
+    }
+}
+
+fn walk_type(ty: &TypeRef, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(None, &ty.span);
+    match &ty.kind {
+        TypeRefKind::Primitive(_) | TypeRefKind::Named(_) => {}
+        TypeRefKind::Array(inner) | TypeRefKind::Optional(inner) | TypeRefKind::Set(inner) => {
+            walk_type(inner, visit);
+        }
+        TypeRefKind::Tuple(items) => {
+            for item in items {
+                walk_type(item, visit);
+            }
+        }
+        TypeRefKind::Union(variants) | TypeRefKind::Intersection(variants) => {
+            for variant in variants {
+                walk_type(variant, visit);
+            }
+        }
+        TypeRefKind::Generic { base, arguments } => {
+            walk_type(base, visit);
+            for argument in arguments {
+                walk_type(argument, visit);
+            }
+        }
+        TypeRefKind::Map { key, value } => {
+            walk_type(key, visit);
+            walk_type(value, visit);
+        }
+        TypeRefKind::Function { parameters, result } => {
+            for parameter in parameters {
+                walk_type(parameter, visit);
+            }
+            walk_type(result, visit);
+        }
+    }
+}
+
+fn walk_type_parameters(
+    type_parameters: &[TypeParameter],
+    visit: &mut dyn FnMut(Option<&str>, &SourceSpan),
+) {
+    for type_parameter in type_parameters {
+        visit(Some(&type_parameter.id), &type_parameter.span);
+    }
+}
+
+fn walk_parameter(parameter: &Parameter, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&parameter.id), &parameter.span);
+    walk_type(&parameter.ty, visit);
+}
+
+fn walk_function(function: &FunctionDeclaration, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    walk_type_parameters(&function.type_parameters, visit);
+    for parameter in &function.parameters {
+        walk_parameter(parameter, visit);
+    }
+    walk_type(&function.return_type, visit);
+    if let Some(body) = &function.body {
+        walk_statement(body, visit);
+    }
+}
+
+fn walk_member(member: &ClassMember, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&member.id), &member.span);
+    match &member.kind {
+        ClassMemberKind::Field { ty, .. } => walk_type(ty, visit),
+        ClassMemberKind::Method(function) | ClassMemberKind::Constructor(function) => {
+            walk_function(function, visit)
+        }
+    }
+}
+
+fn walk_field(field: &Field, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&field.id), &field.span);
+    walk_type(&field.ty, visit);
+}
+
+fn walk_binding(binding: &LocalBinding, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&binding.id), &binding.span);
+    if let Some(ty) = &binding.ty {
+        walk_type(ty, visit);
+    }
+}
+
+fn walk_declaration(declaration: &Declaration, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&declaration.id), &declaration.span);
+    match &declaration.kind {
+        DeclarationKind::Function(function) => walk_function(function, visit),
+        DeclarationKind::Variable(variable) => {
+            walk_type(&variable.ty, visit);
+            if let Some(initializer) = &variable.initializer {
+                walk_expression(initializer, visit);
+            }
+        }
+        DeclarationKind::Type(ty) => match &ty.definition {
+            TypeDefinition::Alias { target } => walk_type(target, visit),
+            TypeDefinition::Struct { fields } => {
+                for field in fields {
+                    walk_field(field, visit);
+                }
+            }
+            TypeDefinition::Enum { variants } => {
+                for variant in variants {
+                    visit(Some(&variant.id), &variant.span);
+                    for field in &variant.fields {
+                        walk_field(field, visit);
+                    }
+                }
+            }
+        },
+        DeclarationKind::Class(class) => {
+            walk_type_parameters(&class.type_parameters, visit);
+            for member in &class.members {
+                walk_member(member, visit);
+            }
+        }
+        DeclarationKind::Interface(interface) => {
+            walk_type_parameters(&interface.type_parameters, visit);
+            for member in &interface.members {
+                walk_member(member, visit);
+            }
+        }
+    }
+}
+
+fn walk_expression(expression: &Expression, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&expression.id), &expression.span);
+    match &expression.kind {
+        ExpressionKind::Literal { .. } | ExpressionKind::Identifier { .. } => {}
+        ExpressionKind::Call { callee, arguments } => {
+            walk_expression(callee, visit);
+            for argument in arguments {
+                walk_expression(argument, visit);
+            }
+        }
+        ExpressionKind::Binary { left, right, .. } => {
+            walk_expression(left, visit);
+            walk_expression(right, visit);
+        }
+        ExpressionKind::Member { target, .. } => walk_expression(target, visit),
+        ExpressionKind::Unary { operand, .. } => walk_expression(operand, visit),
+        ExpressionKind::Index { target, index } => {
+            walk_expression(target, visit);
+            walk_expression(index, visit);
+        }
+        ExpressionKind::Await { value } | ExpressionKind::Length { value, .. } => {
+            walk_expression(value, visit)
+        }
+        ExpressionKind::Array { elements } => {
+            for element in elements {
+                walk_expression(element, visit);
+            }
+        }
+        ExpressionKind::Object { entries } => {
+            for entry in entries {
+                walk_expression(&entry.value, visit);
+            }
+        }
+        ExpressionKind::Map { entries } => {
+            for entry in entries {
+                walk_expression(&entry.key, visit);
+                walk_expression(&entry.value, visit);
+            }
+        }
+        ExpressionKind::Set { elements } => {
+            for element in elements {
+                walk_expression(element, visit);
+            }
+        }
+        ExpressionKind::Contains {
+            collection, value, ..
+        } => {
+            walk_expression(collection, visit);
+            walk_expression(value, visit);
+        }
+        ExpressionKind::New { callee, arguments } => {
+            walk_expression(callee, visit);
+            for argument in arguments {
+                walk_expression(argument, visit);
+            }
+        }
+        ExpressionKind::Conditional {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            walk_expression(condition, visit);
+            walk_expression(then_value, visit);
+            walk_expression(else_value, visit);
+        }
+        ExpressionKind::Lambda { parameters, body } => {
+            for parameter in parameters {
+                walk_parameter(parameter, visit);
+            }
+            walk_expression(body, visit);
+        }
+    }
+}
+
+fn walk_statement(statement: &Statement, visit: &mut dyn FnMut(Option<&str>, &SourceSpan)) {
+    visit(Some(&statement.id), &statement.span);
+    match &statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                walk_statement(statement, visit);
+            }
+        }
+        StatementKind::Let {
+            binding,
+            initializer,
+        } => {
+            walk_binding(binding, visit);
+            if let Some(initializer) = initializer {
+                walk_expression(initializer, visit);
+            }
+        }
+        StatementKind::Expression { expression } => walk_expression(expression, visit),
+        StatementKind::Return { value } => {
+            if let Some(value) = value {
+                walk_expression(value, visit);
+            }
+        }
+        StatementKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            walk_expression(condition, visit);
+            walk_statement(then_branch, visit);
+            if let Some(else_branch) = else_branch {
+                walk_statement(else_branch, visit);
+            }
+        }
+        StatementKind::While { condition, body } => {
+            walk_expression(condition, visit);
+            walk_statement(body, visit);
+        }
+        StatementKind::Assignment { target, value } => {
+            walk_expression(target, visit);
+            walk_expression(value, visit);
+        }
+        StatementKind::For {
+            initializer,
+            condition,
+            update,
+            body,
+        } => {
+            if let Some(initializer) = initializer {
+                walk_statement(initializer, visit);
+            }
+            if let Some(condition) = condition {
+                walk_expression(condition, visit);
+            }
+            if let Some(update) = update {
+                walk_expression(update, visit);
+            }
+            walk_statement(body, visit);
+        }
+        StatementKind::ForEach {
+            binding,
+            iterable,
+            body,
+        } => {
+            walk_binding(binding, visit);
+            walk_expression(iterable, visit);
+            walk_statement(body, visit);
+        }
+        StatementKind::Throw { value } => walk_expression(value, visit),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            walk_statement(body, visit);
+            if let Some(catch) = catch {
+                if let Some(binding) = &catch.binding {
+                    walk_binding(binding, visit);
+                }
+                walk_statement(&catch.body, visit);
+            }
+            if let Some(finally) = finally {
+                walk_statement(finally, visit);
+            }
+        }
+        StatementKind::Switch {
+            discriminant,
+            cases,
+        } => {
+            walk_expression(discriminant, visit);
+            for case in cases {
+                if let Some(test) = &case.test {
+                    walk_expression(test, visit);
+                }
+                for statement in &case.statements {
+                    walk_statement(statement, visit);
+                }
+            }
+        }
+        StatementKind::Break | StatementKind::Continue => {}
+    }
+}
+
 /// Renames every user-chosen identifier (declarations, parameters, locals, fields, enum
 /// variants, class members and `.member` accesses) through `rename`, consistently, so a
 /// backend can avoid its target language's reserved words. Ids and spans are untouched.
@@ -2645,6 +3306,23 @@ pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) 
                     entry.key = rename(&entry.key);
                     expr(&mut entry.value, rename);
                 }
+            }
+            ExpressionKind::Map { entries } => {
+                for entry in entries {
+                    expr(&mut entry.key, rename);
+                    expr(&mut entry.value, rename);
+                }
+            }
+            ExpressionKind::Set { elements } => {
+                for element in elements {
+                    expr(element, rename);
+                }
+            }
+            ExpressionKind::Contains {
+                collection, value, ..
+            } => {
+                expr(collection, rename);
+                expr(value, rename);
             }
             ExpressionKind::Conditional {
                 condition,
@@ -3030,6 +3708,13 @@ mod tests {
         assert!(codes.contains("duplicate_id"));
         assert!(codes.contains("invalid_type_reference"));
         assert!(codes.contains("invalid_reference"));
+        // The duplicate points at the first definition as a related span.
+        let duplicate = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "duplicate_id")
+            .expect("duplicate id diagnostic");
+        assert_eq!(duplicate.related_spans.len(), 1);
+        assert_eq!(duplicate.related_spans[0].start_byte, 0);
     }
 
     #[test]
@@ -3203,6 +3888,7 @@ mod tests {
                                                     name: "item".to_owned(),
                                                     span: span(52, 56),
                                                     ty: None,
+                                                    mutable: false,
                                                 },
                                                 iterable: expr(
                                                     "iterable",
@@ -3247,6 +3933,156 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_ordered_map_and_set_expressions_strictly() {
+        let mut ir = valid_ir();
+        let literal = |id: &str, value: LiteralValue| Expression {
+            id: format!("expr::{id}"),
+            span: span(1, 2),
+            kind: ExpressionKind::Literal { value },
+        };
+        let map = Expression {
+            id: "expr::map".to_owned(),
+            span: span(8, 9),
+            kind: ExpressionKind::Map {
+                entries: vec![
+                    MapEntry {
+                        key: literal("map-key-0", LiteralValue::Integer("1".to_owned())),
+                        value: literal("map-value-0", LiteralValue::String("a".to_owned())),
+                    },
+                    MapEntry {
+                        key: literal("map-key-1", LiteralValue::String("b".to_owned())),
+                        value: literal("map-value-1", LiteralValue::Boolean(true)),
+                    },
+                ],
+            },
+        };
+        let set = Expression {
+            id: "expr::set".to_owned(),
+            span: span(9, 10),
+            kind: ExpressionKind::Set {
+                elements: vec![
+                    literal("set-0", LiteralValue::Integer("3".to_owned())),
+                    literal("set-1", LiteralValue::Integer("1".to_owned())),
+                ],
+            },
+        };
+        let contains = Expression {
+            id: "expr::contains".to_owned(),
+            span: span(10, 11),
+            kind: ExpressionKind::Contains {
+                collection: Box::new(Expression {
+                    id: "expr::contains-collection".to_owned(),
+                    span: span(10, 11),
+                    kind: ExpressionKind::Identifier {
+                        declaration_id: "binding-set".to_owned(),
+                    },
+                }),
+                value: Box::new(literal(
+                    "contains-value",
+                    LiteralValue::Integer("3".to_owned()),
+                )),
+                set: true,
+            },
+        };
+        let DeclarationKind::Function(function) = &mut ir.modules[0].declarations[1].kind else {
+            unreachable!("valid_ir has a function second");
+        };
+        let body = function.body.take().expect("valid_ir function has a body");
+        function.body = Some(Statement {
+            id: "block".to_owned(),
+            span: span(8, 10),
+            kind: StatementKind::Block {
+                statements: vec![
+                    Statement {
+                        id: "let-map".to_owned(),
+                        span: span(8, 9),
+                        kind: StatementKind::Let {
+                            binding: LocalBinding {
+                                id: "binding-map".to_owned(),
+                                name: "m".to_owned(),
+                                span: span(8, 9),
+                                ty: None,
+                                mutable: false,
+                            },
+                            initializer: Some(map),
+                        },
+                    },
+                    Statement {
+                        id: "let-set".to_owned(),
+                        span: span(9, 10),
+                        kind: StatementKind::Let {
+                            binding: LocalBinding {
+                                id: "binding-set".to_owned(),
+                                name: "s".to_owned(),
+                                span: span(9, 10),
+                                ty: None,
+                                mutable: false,
+                            },
+                            initializer: Some(set),
+                        },
+                    },
+                    Statement {
+                        id: "check-set".to_owned(),
+                        span: span(10, 11),
+                        kind: StatementKind::Expression {
+                            expression: contains,
+                        },
+                    },
+                    body,
+                ],
+            },
+        });
+
+        let validation = ir.validate();
+        assert!(validation.is_valid(), "{:?}", validation.diagnostics);
+        let value = serde_json::to_value(&ir).unwrap();
+        let statements =
+            &value["modules"][0]["declarations"][1]["kind"]["body"]["kind"]["statements"];
+        assert_eq!(statements[0]["kind"]["initializer"]["kind"]["kind"], "map");
+        // Insertion order is the wire order, not a sorted one.
+        assert_eq!(
+            statements[0]["kind"]["initializer"]["kind"]["entries"][0]["key"]["kind"]["value"]
+                ["value"],
+            "1"
+        );
+        assert_eq!(
+            statements[0]["kind"]["initializer"]["kind"]["entries"][1]["key"]["kind"]["value"]
+                ["value"],
+            "b"
+        );
+        assert_eq!(statements[1]["kind"]["initializer"]["kind"]["kind"], "set");
+        assert_eq!(
+            statements[1]["kind"]["initializer"]["kind"]["elements"][0]["kind"]["value"]["value"],
+            "3"
+        );
+        assert_eq!(
+            statements[2]["kind"]["expression"]["kind"]["kind"],
+            "contains"
+        );
+        assert_eq!(
+            statements[2]["kind"]["expression"]["kind"]["set"],
+            serde_json::json!(true)
+        );
+
+        let restored = SemanticIr::from_json_value(&value).unwrap();
+        assert_eq!(restored, ir);
+
+        // Strictness: an unknown map-entry field is rejected, not ignored.
+        let mut tampered = value.clone();
+        tampered["modules"][0]["declarations"][1]["kind"]["body"]["kind"]["statements"][0]
+            ["kind"]["initializer"]["kind"]["entries"][0]["extra"] = serde_json::json!(true);
+        let error = SemanticIr::from_json_value(&tampered).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+
+        // Strictness: a non-boolean `set` discriminator is rejected.
+        let mut tampered = value.clone();
+        tampered["modules"][0]["declarations"][1]["kind"]["body"]["kind"]["statements"][2]
+            ["kind"]["expression"]["kind"]["set"] = serde_json::json!("yes");
+        let error = SemanticIr::from_json_value(&tampered).unwrap_err();
+        assert!(error.contains("must be a boolean"), "{error}");
+    }
+
+    #[test]
     fn round_trips_structured_ir_through_json() {
         let ir = valid_ir();
         let serialized = serde_json::to_string(&ir).unwrap();
@@ -3285,6 +4121,128 @@ mod tests {
         wrong_type["metadata"]["schema_version"] = serde_json::json!("one");
         let error = SemanticIr::from_json_value(&wrong_type).unwrap_err();
         assert!(error.contains("must be a non-negative integer"), "{error}");
+    }
+
+    #[test]
+    fn stored_ir_policy_accepts_only_the_current_schema() {
+        let value = serde_json::to_value(valid_ir()).unwrap();
+        assert_eq!(
+            SemanticIr::from_stored_json_value(&value).unwrap(),
+            valid_ir()
+        );
+        assert_eq!(
+            SemanticIr::from_stored_json_str(&value.to_string()).unwrap(),
+            valid_ir()
+        );
+
+        // An older document is invalidated explicitly - never reinterpreted -
+        // even when every node happens to match the current shape.
+        let mut outdated = value.clone();
+        outdated["metadata"]["schema_version"] = serde_json::json!(SEMANTIC_IR_SCHEMA_VERSION - 1);
+        assert_eq!(
+            SemanticIr::from_stored_json_value(&outdated),
+            Err(StoredIrError::OutdatedSchema {
+                found: SEMANTIC_IR_SCHEMA_VERSION - 1,
+                supported: SEMANTIC_IR_SCHEMA_VERSION,
+            })
+        );
+        // The serde path is the stored-IR path too: old documents are rejected there.
+        assert!(serde_json::from_value::<SemanticIr>(outdated).is_err());
+
+        let mut newer = value.clone();
+        newer["metadata"]["schema_version"] = serde_json::json!(SEMANTIC_IR_SCHEMA_VERSION + 1);
+        assert!(matches!(
+            SemanticIr::from_stored_json_value(&newer),
+            Err(StoredIrError::NewerSchema { .. })
+        ));
+
+        // A missing or non-numeric version is malformed, not "current".
+        let mut missing = value.clone();
+        missing["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("schema_version");
+        assert!(matches!(
+            SemanticIr::from_stored_json_value(&missing),
+            Err(StoredIrError::Malformed(_))
+        ));
+
+        // A current version does not relax the strict wire format.
+        let mut unknown = value;
+        unknown["modules"][0]["declarations"][0]["kind"]["surprise"] = serde_json::json!(1);
+        assert!(matches!(
+            SemanticIr::from_stored_json_value(&unknown),
+            Err(StoredIrError::Malformed(_))
+        ));
+        assert!(matches!(
+            SemanticIr::from_stored_json_str("not json"),
+            Err(StoredIrError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn source_map_lists_every_identified_node_with_its_span() {
+        let ir = valid_ir();
+        let map = ir.source_map();
+        let ids = map
+            .iter()
+            .map(|entry| entry.node_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "module",
+                "record",
+                "field",
+                "function",
+                "parameter",
+                "return",
+                "identifier"
+            ]
+        );
+        assert!(map
+            .iter()
+            .all(|entry| entry.span.start_byte <= entry.span.end_byte));
+        // Deterministic: the same IR always produces the same ordered mapping.
+        assert_eq!(map, ir.source_map());
+
+        // Anonymous type spans are visited too, so walk_spans sees more than the ID map.
+        let mut spans = 0;
+        ir.walk_spans(&mut |_, _| spans += 1);
+        assert!(spans > map.len());
+    }
+
+    #[test]
+    fn identifier_renaming_preserves_source_mapping() {
+        let ir = valid_ir();
+        let mut renamed = ir.clone();
+        rename_identifiers(&mut renamed, &|name| format!("renamed_{name}"));
+        assert_ne!(renamed, ir);
+        assert_eq!(renamed.source_map(), ir.source_map());
+    }
+
+    #[test]
+    fn line_and_column_positions_are_one_based_and_byte_counted() {
+        let source = "abc\ndef\n";
+        assert_eq!(
+            span(0, 3).start_position(source),
+            LineColumn { line: 1, column: 1 }
+        );
+        assert_eq!(
+            span(4, 6).start_position(source),
+            LineColumn { line: 2, column: 1 }
+        );
+        assert_eq!(
+            span(4, 6).end_position(source),
+            LineColumn { line: 2, column: 3 }
+        );
+        // CRLF: the `\r` belongs to the previous line.
+        assert_eq!(span(3, 3).start_position("a\r\nb").line, 2);
+        // Out-of-range offsets clamp instead of panicking.
+        assert_eq!(
+            span(999, 999).start_position(source),
+            LineColumn { line: 3, column: 1 }
+        );
     }
 
     proptest::proptest! {

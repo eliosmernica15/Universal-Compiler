@@ -10,11 +10,16 @@ fn fixture() -> PathBuf {
 }
 
 fn root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let r = std::env::temp_dir().join(format!(".universal-go-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::env::temp_dir().join(format!(
+        ".universal-go-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&r).unwrap();
     r
 }
@@ -65,6 +70,10 @@ fn calls() -> Vec<(&'static str, Vec<&'static str>)> {
         ("Mix", vec!["4.0", "true"]),
         ("Mix", vec!["4.0", "false"]),
         ("Mix", vec!["0.5", "true"]),
+        ("Mod", vec!["int64(7)", "int64(3)"]),
+        ("Mod", vec!["int64(-7)", "int64(3)"]),
+        ("Mod", vec!["int64(7)", "int64(-3)"]),
+        ("Mod", vec!["int64(-7)", "int64(-3)"]),
     ]
 }
 
@@ -241,6 +250,85 @@ fn go_source_matches_real_go_in_python_rust_and_go() {
 }
 
 #[test]
+fn go_tagless_switch_matches_real_go_in_python() {
+    if !go_available() {
+        eprintln!("skipping: no Go toolchain");
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.go"),
+        "package p\n\nfunc Classify(n int64) string {\n\tswitch {\n\tcase n > 10:\n\t\treturn \"big\"\n\tcase n > 0:\n\t\treturn \"small\"\n\tdefault:\n\t\treturn \"none\"\n\t}\n}\n\nfunc Bump(n int64) int64 {\n\ttotal := int64(0)\n\tswitch {\n\tcase n < 0:\n\t\ttotal = -n\n\tdefault:\n\t\ttotal = n\n\t}\n\treturn total\n}\n",
+    )
+    .unwrap();
+    let calls = [
+        ("Classify", "11"),
+        ("Classify", "5"),
+        ("Classify", "0"),
+        ("Classify", "-3"),
+        ("Bump", "-4"),
+        ("Bump", "7"),
+    ];
+
+    // Oracle: the original Go source.
+    let oracle_dir = root.join("oracle");
+    std::fs::create_dir(&oracle_dir).unwrap();
+    let original = std::fs::read_to_string(source.join("m.go")).unwrap();
+    std::fs::write(
+        oracle_dir.join("m.go"),
+        original.replace("package p", "package main"),
+    )
+    .unwrap();
+    let mut main = String::from("package main\n\nimport \"fmt\"\n\nfunc main() {\n");
+    for (name, argument) in &calls {
+        main.push_str(&format!("\tfmt.Println({name}(int64({argument})))\n"));
+    }
+    main.push_str("}\n");
+    std::fs::write(oracle_dir.join("main.go"), main).unwrap();
+    std::fs::write(oracle_dir.join("go.mod"), "module oracle\n\ngo 1.21\n").unwrap();
+    let run = Command::new("go")
+        .args(["run", "."])
+        .current_dir(&oracle_dir)
+        .env("GOCACHE", root.join("gocache"))
+        .output()
+        .unwrap();
+    let expected = lines(run, "go oracle");
+    assert_eq!(expected.len(), calls.len());
+
+    // Python target.
+    let out = root.join("py");
+    let result = convert(&source, "python", &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let module = std::fs::read_dir(out.join("backend"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "py"))
+        .filter(|path| path.file_name().is_some_and(|name| name != "__init__.py"))
+        .min()
+        .expect("generated Python module");
+    let module_name = module.file_stem().unwrap().to_string_lossy().to_string();
+    let mut driver = format!("from {module_name} import *\n");
+    for (name, argument) in &calls {
+        driver.push_str(&format!("print({name}({argument}))\n"));
+    }
+    std::fs::write(out.join("backend/driver.py"), driver).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg("driver.py")
+        .current_dir(out.join("backend"))
+        .output()
+        .unwrap();
+    assert_eq!(expected, lines(python, "python"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn go_constructs_with_different_meaning_are_refused_without_output() {
     let root = root();
     let cases = [
@@ -275,6 +363,18 @@ fn go_constructs_with_different_meaning_are_refused_without_output() {
         (
             "map",
             "package p\n\nfunc F(m map[string]int64) int64 {\n\treturn 1\n}\n",
+        ),
+        (
+            "tagless-multi-condition",
+            "package p\n\nfunc F(n int64) int64 {\n\tswitch {\n\tcase n > 0, n < -10:\n\t\treturn 1\n\t}\n\treturn 0\n}\n",
+        ),
+        (
+            "tagless-break",
+            "package p\n\nfunc F(n int64) int64 {\n\tswitch {\n\tcase n > 0:\n\t\tn = 1\n\t\tbreak\n\t}\n\treturn n\n}\n",
+        ),
+        (
+            "tagless-default-not-last",
+            "package p\n\nfunc F(n int64) int64 {\n\tswitch {\n\tdefault:\n\t\treturn 0\n\tcase n > 0:\n\t\treturn 1\n\t}\n}\n",
         ),
     ];
     for (label, source) in cases {

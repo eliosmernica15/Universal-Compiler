@@ -45,6 +45,7 @@ fn copy_fixture(name: &str, destination: &Path) {
 #[derive(Clone, Default)]
 struct AcceptanceClient {
     declare_tasks: bool,
+    without_elicitation: bool,
     progress: Arc<Mutex<Vec<ProgressNotificationParam>>>,
     elicitations: Arc<Mutex<Vec<String>>>,
 }
@@ -56,8 +57,10 @@ impl ClientHandler for AcceptanceClient {
         } else {
             ClientCapabilities::default()
         };
-        capabilities.elicitation =
-            Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
+        if !self.without_elicitation {
+            capabilities.elicitation =
+                Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
+        }
         let mut info = ClientConfig::default()
             .with_protocol_version(rmcp::model::ProtocolVersion::V_2026_07_28);
         info.capabilities = capabilities;
@@ -95,12 +98,14 @@ impl ClientHandler for AcceptanceClient {
 type AcceptanceService = RunningService<RoleClient, AcceptanceClient>;
 
 fn temporary_root() -> std::path::PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-mcp-client-test-{}-{nonce}",
+        ".universal-mcp-client-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
@@ -155,6 +160,24 @@ async fn spawn_discover_client(
         )
         .await
         .unwrap();
+    (service, handler)
+}
+
+async fn spawn_client_without_elicitation(
+    root: &Path,
+    state_root: &Path,
+) -> (AcceptanceService, AcceptanceClient) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_universal"));
+    command
+        .args(["mcp", "--stdio", "--allow-new-output"])
+        .current_dir(root)
+        .env(state_directory_name(), state_root);
+    let transport = TokioChildProcess::new(command).unwrap();
+    let handler = AcceptanceClient {
+        without_elicitation: true,
+        ..Default::default()
+    };
+    let service = handler.clone().serve(transport).await.unwrap();
     (service, handler)
 }
 
@@ -262,7 +285,7 @@ async fn external_client_runs_a_task_with_progress_and_recovers_it_after_restart
     let retrieved = client
         .call_tool(tool(
             "universal_get_plan",
-            serde_json::json!({"plan_id":plan_id}),
+            serde_json::json!({"plan_id":plan_id,"path":"source"}),
         ))
         .await
         .unwrap();
@@ -550,7 +573,7 @@ async fn external_client_runs_the_python_to_rust_acceptance_workflow() {
     let retrieved = call_tool_json(
         &client,
         "universal_get_plan",
-        serde_json::json!({"plan_id":plan_id}),
+        serde_json::json!({"plan_id":plan_id,"path":"source"}),
     )
     .await;
     assert_eq!(retrieved["data"]["plan_id"], plan_id.as_str());
@@ -587,6 +610,15 @@ async fn external_client_runs_the_python_to_rust_acceptance_workflow() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    // A plan ID cannot be used to read a plan from an unrelated source tree.
+    let mismatched = call_tool_json(
+        &client,
+        "universal_get_plan",
+        serde_json::json!({"plan_id":plan_id,"path":"python-generated"}),
+    )
+    .await;
+    assert_eq!(mismatched["code"], "plan_source_mismatch", "{mismatched}");
+
     // 11: retrieve manifest, diagnostics, provenance and report artifacts.
     let report = call_tool_json(
         &client,
@@ -609,6 +641,21 @@ async fn external_client_runs_the_python_to_rust_acceptance_workflow() {
     )
     .await;
     assert_eq!(diagnostics["ok"], true, "{diagnostics}");
+    let validated = call_tool_json(
+        &client,
+        "universal_validate_output",
+        serde_json::json!({"path":"python-generated"}),
+    )
+    .await;
+    assert_eq!(validated["rust_backend_present"], true, "{validated}");
+    let recorded = call_tool_json(
+        &client,
+        "universal_get_validation_results",
+        serde_json::json!({"path":"python-generated"}),
+    )
+    .await;
+    assert_eq!(recorded["ok"], true, "{recorded}");
+    assert_eq!(recorded["build_status"], "not-run");
 
     // 12: the generated Rust is real and compiles with the local toolchain.
     let generated = root.join("python-generated/backend/models.rs");
@@ -777,5 +824,123 @@ async fn external_client_runs_the_python_to_rust_acceptance_workflow() {
     if plan_cache.exists() {
         std::fs::remove_dir_all(plan_cache).unwrap();
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn external_client_without_elicitation_capability_gets_an_explicit_argument_error() {
+    let root = temporary_root();
+    let state_root = root.join("state");
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("models.ts"),
+        "export interface NoElicit { id: string; }",
+    )
+    .unwrap();
+    let (client, handler) = spawn_client_without_elicitation(&root, &state_root).await;
+
+    let response = call_tool_json(
+        &client,
+        "universal_start_conversion",
+        serde_json::json!({"source":"source"}),
+    )
+    .await;
+    assert_eq!(response["code"], "invalid_arguments", "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not support form elicitation"),
+        "{response}"
+    );
+    assert!(
+        handler.elicitations.lock().unwrap().is_empty(),
+        "the server must not elicit from a client that did not advertise form elicitation"
+    );
+    assert!(!root.join("elicited-output").exists());
+
+    client.cancel().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn external_client_previews_plans_and_reads_validation_evidence_without_writing() {
+    let root = temporary_root();
+    let state_root = root.join("state");
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("models.ts"),
+        "export interface PreviewModel { id: string; }",
+    )
+    .unwrap();
+    let output = root.join("output");
+    std::fs::create_dir(&output).unwrap();
+    std::fs::write(
+        output.join("universal.manifest.json"),
+        r#"{"schema_version":1,"status":"converted","operation":"typescript-interface-to-rust-struct","target":"rust-struct","build_status":"passed","test_status":"not-run"}"#,
+    )
+    .unwrap();
+    std::fs::write(output.join("diagnostics.json"), "[]").unwrap();
+    std::fs::write(
+        output.join("provenance.json"),
+        r#"{"schema_version":1,"operation":"typescript-interface-to-rust-struct"}"#,
+    )
+    .unwrap();
+    std::fs::write(output.join("universal-report.md"), "# Report").unwrap();
+    let (client, _handler) = spawn_client(&root, &state_root, false).await;
+
+    let preview = call_tool_json(
+        &client,
+        "universal_preview_changes",
+        serde_json::json!({"path":"source","toml":CONVERSION_SPEC}),
+    )
+    .await;
+    assert_eq!(preview["status"], "previewed", "{preview}");
+    assert_eq!(preview["compatibility"], "partial");
+    assert!(preview["operations"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
+    assert!(preview["diagnostics"].is_array());
+    assert!(preview["dependency_mappings"].is_array());
+
+    let dependencies = call_tool_json(
+        &client,
+        "universal_list_dependency_actions",
+        serde_json::json!({"path":"source","toml":CONVERSION_SPEC}),
+    )
+    .await;
+    assert_eq!(
+        dependencies["dependency_actions"],
+        serde_json::json!([]),
+        "no dependency installation action exists"
+    );
+    assert!(dependencies["dependency_mappings"].is_array());
+
+    let validation = call_tool_json(
+        &client,
+        "universal_get_validation_results",
+        serde_json::json!({"path":"output"}),
+    )
+    .await;
+    assert_eq!(validation["ok"], true, "{validation}");
+    assert_eq!(validation["build_status"], "passed");
+    assert_eq!(validation["test_status"], "not-run");
+    assert_eq!(validation["target"], "rust-struct");
+
+    let provenance = call_tool_json(
+        &client,
+        "universal_get_provenance",
+        serde_json::json!({"path":"output"}),
+    )
+    .await;
+    assert_eq!(provenance["ok"], true, "{provenance}");
+    assert_eq!(
+        provenance["provenance"]["operation"],
+        "typescript-interface-to-rust-struct"
+    );
+
+    client.cancel().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

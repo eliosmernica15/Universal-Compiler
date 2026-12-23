@@ -5,4 +5,5 @@ exploitable details in public issues. Use GitHub's private vulnerability reporti
 repository when available. If private reporting is unavailable, contact the repository
 maintainers through a private channel before publishing details.
 
-See [`docs/SECURITY.md`](docs/SECURITY.md) for the current threat model and safety boundaries.
+See [`docs/SECURITY.md`](docs/SECURITY.md) for the safety boundaries and
+[`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) for the threat model and review record.

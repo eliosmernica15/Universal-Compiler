@@ -10,11 +10,16 @@ fn go_available() -> bool {
 }
 
 fn root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let r = std::env::temp_dir().join(format!(".universal-go-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::env::temp_dir().join(format!(
+        ".universal-go-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&r).unwrap();
     r
 }
@@ -144,10 +149,77 @@ fn python_app_converted_to_go_matches_python() {
         "{}",
         String::from_utf8_lossy(&golang.stderr)
     );
-    assert_eq!(
-        String::from_utf8_lossy(&python.stdout),
-        String::from_utf8_lossy(&golang.stdout)
+    // Compare logical lines: the Windows Python oracle prints CRLF while the
+    // generated Go program prints LF.
+    let python_text = String::from_utf8_lossy(&python.stdout);
+    let go_text = String::from_utf8_lossy(&golang.stdout);
+    let python_lines: Vec<&str> = python_text.lines().collect();
+    let go_lines: Vec<&str> = go_text.lines().collect();
+    assert_eq!(python_lines, go_lines);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn python_floor_division_matches_go() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(
+        src.join("m.py"),
+        "def floor_div(a: int, b: int) -> int:\n    return a // b\n\ndef floor_div_float(a: float, b: float) -> float:\n    return a // b\n",
+    )
+    .unwrap();
+    let out = root.join("go");
+    let result = convert(&src, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
+
+    let cases = [(-7, 2), (7, -2), (-7, -2), (7, 2), (0, 5), (-1, 8)];
+    let mut body = String::new();
+    let mut py = String::from("exec(open('m.py').read())\n");
+    for (a, b) in cases {
+        body.push_str(&format!(
+            "\tfmt.Println(floor_div(int64({a}), int64({b})))\n"
+        ));
+        py.push_str(&format!("print(floor_div({a}, {b}))\n"));
+    }
+    body.push_str("\tif floor_div_float(-7.5, 2.0) != -4.0 { panic(\"float floor division\") }\n\tif floor_div_float(7.5, -2.0) != -4.0 { panic(\"float floor division\") }\n");
+    std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
+    std::fs::write(root.join("driver.py"), py).unwrap();
+    let python = Command::new("python3")
+        .arg("-B")
+        .arg("driver.py")
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "{}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+    let binary = build_driver(&root, &out, &body);
+    let golang = Command::new(binary).output().unwrap();
+    assert!(
+        golang.status.success(),
+        "{}",
+        String::from_utf8_lossy(&golang.stderr)
+    );
+    let python_lines = String::from_utf8_lossy(&python.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let go_lines = String::from_utf8_lossy(&golang.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(python_lines, go_lines);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -186,6 +258,42 @@ fn go_integer_overflow_panics_instead_of_wrapping() {
         String::from_utf8_lossy(&ok.stdout),
         "9223372030926249001\n9223372036854775807\n"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_floor_modulo_matches_python_for_both_operand_signs() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.py"),
+        "def imod(a: int, b: int) -> int:\n    return a % b\n\ndef fmod(a: float, b: float) -> float:\n    return a % b\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let binary = build_driver(
+        &root,
+        &out,
+        "\tfmt.Println(imod(int64(7), int64(3)), imod(int64(-7), int64(3)), imod(int64(7), int64(-3)), imod(int64(-7), int64(-3)))\n\tfmt.Println(fmod(float64(7.5), float64(2.0)), fmod(float64(-7.5), float64(2.0)))\n",
+    );
+    let run = Command::new(binary).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // Python: 7%3=1, -7%3=2, 7%-3=-2, -7%-3=-1, 7.5%2=1.5, -7.5%2=0.5.
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "1 2 -2 -1\n1.5 0.5\n");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -337,7 +445,8 @@ fn go_try_catch_finally_matches_node() {
     std::fs::write(root.join("oracle.ts"), ts).unwrap();
     let node = Command::new("node")
         .args(["--experimental-transform-types", "--no-warnings"])
-        .arg(root.join("oracle.ts"))
+        .current_dir(&root)
+        .arg("oracle.ts")
         .output()
         .unwrap();
     assert!(
@@ -529,5 +638,197 @@ fn rust_refuses_return_inside_try_body() {
         .unwrap();
     assert!(!result.status.success());
     assert!(!out.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_ternary_matches_node_and_refuses_mixed_branch_types() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    let typescript = "export function sign(n: number): number {\n  return n > 0 ? n : -n;\n}\n\nexport function label(n: number): string {\n  return n > 0 ? \"positive\" : \"other\";\n}\n";
+    std::fs::write(source.join("m.ts"), typescript).unwrap();
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let binary = build_driver(
+        &root,
+        &out,
+        "\tfmt.Println(sign(float64(3)), sign(float64(-4)), label(float64(1)), label(float64(0)))\n",
+    );
+    let run = Command::new(binary).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "3 4 positive other\n");
+
+    std::fs::write(
+        root.join("oracle.ts"),
+        format!("{typescript}\nconsole.log(sign(3), sign(-4), label(1), label(0));"),
+    )
+    .unwrap();
+    let node = Command::new("node")
+        .args(["--experimental-transform-types", "--no-warnings"])
+        .arg(root.join("oracle.ts"))
+        .output()
+        .unwrap();
+    assert!(
+        node.status.success(),
+        "{}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&node.stdout),
+        "3 4 positive other\n"
+    );
+
+    // Branches without a common Go type are refused, not approximated.
+    let source2 = root.join("src2");
+    std::fs::create_dir(&source2).unwrap();
+    std::fs::write(
+        source2.join("m.ts"),
+        "export function f(n: number): number {\n  return n > 0 ? n : \"x\";\n}\n",
+    )
+    .unwrap();
+    let out2 = root.join("out2");
+    let refused = convert(&source2, &out2);
+    assert!(!refused.status.success());
+    assert!(!out2.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_renames_reserved_and_predeclared_identifiers() {
+    if !go_available() {
+        return;
+    }
+    let root = root();
+    let source = root.join("src");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.ts"),
+        "export function real(n: number): number { return n + 1; }\nexport function init(n: number): number { return n * 2; }\nexport function len(n: number): number { return n - 1; }\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = convert(&source, &out);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let generated = std::fs::read_to_string(out.join("backend/m.go")).unwrap();
+    for original in ["func real(", "func init(", "func len("] {
+        assert!(!generated.contains(original), "{original} in {generated}");
+    }
+    let binary = build_driver(
+        &root,
+        &out,
+        "\tfmt.Println(real_(float64(4)), init_(float64(5)), len_(float64(9)))\n",
+    );
+    let run = Command::new(binary).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "5 10 8\n");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn project_inventory_fixture_reports_conversion_boundaries() {
+    let root = root();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project_inventory");
+    let out = root.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .arg("convert")
+        .arg(fixture.join("source"))
+        .arg("--spec")
+        .arg(fixture.join("specs/go.toml"))
+        .arg("--output")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let inventory: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("project-inventory.json")).unwrap())
+            .unwrap();
+    let files = inventory["files"].as_array().unwrap();
+    let find = |path: &str| {
+        files
+            .iter()
+            .find(|file| file["path"] == path)
+            .unwrap_or_else(|| panic!("missing classified file {path}"))
+    };
+    assert_eq!(find("models.ts")["disposition"], "convertible-source");
+    assert_eq!(find("models.ts")["handled"], true);
+    assert_eq!(find("main.ts")["handled"], true);
+    assert_eq!(find("assets/logo.svg")["disposition"], "copyable-resource");
+    assert_eq!(find("assets/logo.svg")["handled"], false);
+    assert_eq!(find(".env.local")["disposition"], "manual-migration");
+    assert_eq!(find(".env.local")["handled"], false);
+    assert_eq!(
+        find("package.json")["disposition"],
+        "mappable-configuration"
+    );
+    assert_eq!(find("README.md")["disposition"], "manual-migration");
+
+    let graph = inventory["module_graph"].as_array().unwrap();
+    assert!(graph.iter().any(|node| {
+        node["module"] == "main.ts"
+            && node["imports"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("models.ts"))
+    }));
+    assert_eq!(inventory["project_kind"], "package");
+    assert!(inventory["application_roles"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("web-frontend")));
+
+    // The report must state what was not done and never claim it was.
+    let not_handled = inventory["not_handled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| claim.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for claim in [
+        "secret files were not read",
+        "asset/resource files were not copied",
+        "configuration files were not rewritten",
+        "runtime configuration and environment values",
+        "dependencies were not installed",
+        "source lockfiles were not reused",
+    ] {
+        assert!(not_handled.contains(claim), "missing `{claim}`");
+    }
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(out.join("universal.manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        manifest["project_inventory"]["artifact"],
+        "project-inventory.json"
+    );
+    let report = std::fs::read_to_string(out.join("universal-report.md")).unwrap();
+    assert!(report.contains("Not handled by this conversion"));
     std::fs::remove_dir_all(root).unwrap();
 }

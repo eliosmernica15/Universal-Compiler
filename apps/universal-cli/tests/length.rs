@@ -10,12 +10,16 @@ fn spec(target: &str) -> PathBuf {
 }
 
 fn tmp(label: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!(".universal-{label}-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-{label}-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&root).unwrap();
     root
 }
@@ -145,16 +149,14 @@ fn typescript_array_length_matches_node_everywhere() {
     .unwrap();
     std::fs::write(
         root.join("oracle.ts"),
-        format!(
-            "import {{ count, lastIndex }} from {:?};\nconsole.log(count([4, 5, 6]));\nconsole.log(lastIndex([4, 5, 6]));\nconsole.log(count([]));\n",
-            src.join("m.ts").display().to_string()
-        ),
+        "import { count, lastIndex } from \"./src/m.ts\";\nconsole.log(count([4, 5, 6]));\nconsole.log(lastIndex([4, 5, 6]));\nconsole.log(count([]));\n",
     )
     .unwrap();
     let expected = lines(
         Command::new("node")
             .args(["--experimental-transform-types", "--no-warnings"])
-            .arg(root.join("oracle.ts"))
+            .current_dir(&root)
+            .arg("oracle.ts")
             .output()
             .unwrap(),
         "node",
@@ -415,16 +417,14 @@ fn typescript_for_loops_and_compound_assignment_match_node() {
     .unwrap();
     std::fs::write(
         root.join("oracle.ts"),
-        format!(
-            "import {{ loop, down, prod }} from {:?};\nconsole.log(loop(10));\nconsole.log(loop(0));\nconsole.log(down(7));\nconsole.log(down(0));\nconsole.log(prod(5));\n",
-            src.join("m.ts").display().to_string()
-        ),
+        "import { loop, down, prod } from \"./src/m.ts\";\nconsole.log(loop(10));\nconsole.log(loop(0));\nconsole.log(down(7));\nconsole.log(down(0));\nconsole.log(prod(5));\n",
     )
     .unwrap();
     let expected = lines(
         Command::new("node")
             .args(["--experimental-transform-types", "--no-warnings"])
-            .arg(root.join("oracle.ts"))
+            .current_dir(&root)
+            .arg("oracle.ts")
             .output()
             .unwrap(),
         "node",
@@ -465,16 +465,14 @@ fn identifiers_that_are_reserved_in_a_target_still_convert() {
     .unwrap();
     std::fs::write(
         root.join("oracle.ts"),
-        format!(
-            "import {{ pass, type }} from {:?};\nconsole.log(pass(4));\nconsole.log(type(4));\n",
-            src.join("m.ts").display().to_string()
-        ),
+        "import { pass, type } from \"./src/m.ts\";\nconsole.log(pass(4));\nconsole.log(type(4));\n",
     )
     .unwrap();
     let expected = lines(
         Command::new("node")
             .args(["--experimental-transform-types", "--no-warnings"])
-            .arg(root.join("oracle.ts"))
+            .current_dir(&root)
+            .arg("oracle.ts")
             .output()
             .unwrap(),
         "node",

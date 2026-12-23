@@ -24,8 +24,9 @@ strategy = "new-directory"
 ```
 
 Supported `project.mode` values are `scaffold`, `convert`, and `re-architect`. Scaffold is
-implemented for the listed targets, and convert is implemented only for the narrow DTO pair
-described below. Re-architect and other conversion pairs fail closed. Unknown fields and target roles
+implemented for the listed targets. Convert is implemented for the bounded DTO pairs and the
+partial module pairs described below and in [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md).
+Re-architect and other conversion pairs fail closed. Unknown fields and target roles
 are rejected. Output strategies accepted in the schema are `new-directory` and
 `separate-destination`; scaffold execution requires `--output` with a new destination when that strategy is selected.
 
@@ -58,8 +59,9 @@ corresponding generated struct. Array-indirected recursion is supported; by-valu
 cycles block conversion. Rust keywords are emitted as raw identifiers when legal;
 identifiers such as `self`, `Self`, `super`, and `crate` block conversion. The shared extractor
 also requires Python-compatible identifiers, so this Rust target is intentionally narrower than
-Rust's full naming rules. It emits `backend/models.rs`, not a Cargo project, and compilation is
-not run automatically.
+Rust's full naming rules. It emits `backend/models.rs` (or `shared/models.rs` for the shared role), not a Cargo
+project. The product compiles
+it only through the explicit `validate --run` command; the test suite compiles it automatically.
 
 To generate both implementations in one operation and staged publish, keep the Pydantic
 target under `[targets.backend]` and add the Rust target under `[targets.shared]`. Each role gets
@@ -69,7 +71,11 @@ by the shared role; each must match one of the two target combinations above.
 
 ## Semantic module conversion
 
-A wider TypeScript subset is converted through the semantic IR to Python or Rust modules:
+A wider subset is converted through the semantic IR. The source project must contain exactly
+one of the supported source languages: TypeScript/TSX, Python, JSDoc-typed JavaScript or Go
+(`read_module_sources`; a project containing several source languages is refused unless the
+CLI `convert --source-language` option selects one). The MCP server exposes no
+source-language override. Module targets:
 
 - `[targets.backend]` with `language = "python"`, `framework = "dataclasses"`, optional
   `platform = "server"`: a multi-file Python package under `backend/` preserving the source
@@ -77,17 +83,21 @@ A wider TypeScript subset is converted through the semantic IR to Python or Rust
   classes, and typed functions plus relative cross-file imports.
 - `[targets.backend]` (or `[targets.shared]`) with `language = "rust"`, `framework = "module"`,
   optional `platform = "library"`: a Rust module tree under the role directory with `lib.rs`,
-  one file per TypeScript source, and `use crate::...` cross-module imports.
+  one file per source, cross-module `use` imports and a deterministic `Cargo.toml` for the
+  crate.
+- `[targets.backend]` with `language = "go"`, `framework = "module"`, `platform = "library"`:
+  one flat `package backend` with `go.mod` and a small generated runtime.
 - Both roles may be selected together; each target publishes in one staged operation.
 - A target with `framework = "plugin:<plugin-id>"` dispatches the semantic IR to an installed
   process-isolated plugin backend (see [`PLUGINS.md`](PLUGINS.md)). Only one external backend can
   participate in one conversion, and the plugin must be installed and declare the
   `target_backend` kind.
 
-The semantic frontend accepts exported interfaces, type aliases, enums without explicit values,
-and functions with typed parameters and return types. Supported function bodies contain blocks,
-typed `let`/`const` bindings, `return`, `if`, `while`, call expression statements, and
-expressions built from literals, identifiers, parentheses, binary operators, member access, and
-calls to known declarations. Named types resolve within the file or through named relative
-imports. Unsupported TypeScript statements, expressions, and types block conversion with a
-file, line, and reason; nothing is silently dropped.
+The exact per-construct subsets are in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md);
+the pair list is printed by `universal targets`. The TypeScript module frontend accepts exported
+interfaces, type aliases, enums without explicit values, and functions with typed parameters and
+return types; supported function bodies contain blocks, typed `let`/`const` bindings, `return`,
+`if`, `while`, call expression statements, and expressions built from literals, identifiers,
+parentheses, binary operators, member access, and calls to known declarations. Named types
+resolve within the file or through named relative imports. Unsupported statements, expressions,
+and types block conversion with a file, line, and reason; nothing is silently dropped.

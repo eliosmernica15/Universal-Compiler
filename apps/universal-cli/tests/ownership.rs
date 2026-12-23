@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let r = std::env::temp_dir().join(format!(".universal-own-{}-{nonce}", std::process::id()));
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let r = std::env::temp_dir().join(format!(
+        ".universal-own-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
     std::fs::create_dir(&r).unwrap();
     r
 }
@@ -59,6 +64,82 @@ fn reuse_inside_a_loop_is_refused() {
     let (result, out) = convert(&root, &source);
     assert!(!result.status.success());
     assert!(!out.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reassigning_a_const_binding_is_refused_but_let_stays_mutable() {
+    let const_root = root();
+    let source = "export function bad(n: number): number {\n  const x: number = n;\n  x = n + 1;\n  return x;\n}\n";
+    let (result, out) = convert(&const_root, source);
+    assert!(
+        !result.status.success(),
+        "reassigning a const must be refused, not compiled"
+    );
+    assert!(!out.exists());
+    std::fs::remove_dir_all(&const_root).unwrap();
+
+    let mutable_root = root();
+    let source = "export function good(n: number): number {\n  let x: number = n;\n  x = n + 1;\n  return x;\n}\n";
+    let (result, out) = convert(&mutable_root, source);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "--crate-type=lib", "-A", "warnings", "-o"])
+        .arg(mutable_root.join("lib.rlib"))
+        .arg(out.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    std::fs::remove_dir_all(mutable_root).unwrap();
+}
+
+#[test]
+fn reusing_an_iterated_non_copy_vec_is_refused() {
+    let root = root();
+    let source = format!(
+        "{PRELUDE}export function bad(cs: C[]): number {{\n  let t: number = 0;\n  for (const c of cs) {{\n    t = t + take(c);\n  }}\n  return t + cs.length;\n}}\n"
+    );
+    let (result, out) = convert(&root, &source);
+    assert!(
+        !result.status.success(),
+        "iterating a Vec by value and reusing it must be refused"
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("moved"));
+    assert!(!out.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn iterating_without_reuse_converts_and_compiles() {
+    let root = root();
+    let source = format!(
+        "{PRELUDE}export function sum_all(cs: C[]): number {{\n  let t: number = 0;\n  for (const c of cs) {{\n    t = t + take(c);\n  }}\n  return t;\n}}\n"
+    );
+    let (result, out) = convert(&root, &source);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "--crate-type=lib", "-A", "warnings", "-o"])
+        .arg(root.join("lib.rlib"))
+        .arg(out.join("backend/lib.rs"))
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

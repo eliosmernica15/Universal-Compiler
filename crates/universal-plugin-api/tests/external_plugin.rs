@@ -2,13 +2,15 @@ use universal_plugin_api::{
     validate_generated_files, validate_manifest, BuildProvider, CommandPlan, CommandPurpose,
     Dependency, DependencyMapper, DependencyResolution, FormatterProvider, FrameworkDetection,
     FrameworkFrontend, GeneratedFile, LanguageFrontend, Plugin, PluginError, PluginKind,
-    PluginManifest, PluginTrust, ProjectSnapshot, SourceFile, TargetBackend, PLUGIN_API_VERSION,
+    PluginManifest, PluginTrust, ProjectSnapshot, SourceFile, StagedFile, TargetBackend,
+    ValidationDiagnostic, ValidationReport, ValidationSeverity, ValidationStatus, Validator,
+    PLUGIN_API_VERSION,
 };
 use universal_plugin_conformance::{
     check_backend, check_build_provider, check_dependency_mapper, check_formatter_provider,
-    check_framework_frontend, check_frontend, BackendCase, BackendExpectation, BuildProviderCase,
-    DependencyCase, ExpectedOutput, ExpectedPluginError, FormatterProviderCase, FrameworkCase,
-    FrontendCase, FrontendExpectation,
+    check_framework_frontend, check_frontend, check_validator, BackendCase, BackendExpectation,
+    BuildProviderCase, DependencyCase, ExpectedOutput, ExpectedPluginError, FormatterProviderCase,
+    FrameworkCase, FrontendCase, FrontendExpectation, ValidatorCase,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -177,6 +179,51 @@ impl FormatterProvider for TestFormatterProvider {
             arguments: generated_paths.to_vec(),
             working_directory: ".".to_string(),
         }])
+    }
+}
+
+struct TestValidator {
+    manifest: PluginManifest,
+    spoof_path: Option<String>,
+}
+
+impl Plugin for TestValidator {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+}
+
+impl Validator for TestValidator {
+    fn validate(&self, staged: &[StagedFile]) -> Result<ValidationReport, PluginError> {
+        let mut diagnostics = Vec::new();
+        for file in staged {
+            if file.contents.contains("TODO") {
+                diagnostics.push(ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    code: "todo-marker".to_string(),
+                    path: file.path.clone(),
+                    line: Some(1),
+                    column: Some(1),
+                    message: "TODO marker found".to_string(),
+                    blocks_publication: false,
+                });
+            }
+        }
+        if let Some(path) = &self.spoof_path {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                code: "spoofed-path".to_string(),
+                path: path.clone(),
+                line: None,
+                column: None,
+                message: "reported a path the host never staged".to_string(),
+                blocks_publication: false,
+            });
+        }
+        Ok(ValidationReport {
+            status: ValidationStatus::Passed,
+            diagnostics,
+        })
     }
 }
 
@@ -395,6 +442,73 @@ fn independent_framework_dependency_and_command_providers_pass_contract() {
         }],
     )
     .unwrap();
+}
+
+#[test]
+fn independent_validator_passes_the_public_contract_and_rejects_spoofed_paths() {
+    let validator = TestValidator {
+        manifest: manifest("test-validator", PluginKind::Validator, None, None),
+        spoof_path: None,
+    };
+    assert!(check_validator(&validator, &[]).is_err());
+    check_validator(
+        &validator,
+        &[ValidatorCase {
+            name: "warns about a TODO marker".to_string(),
+            staged: vec![StagedFile {
+                path: "backend/models.py".to_string(),
+                contents: "class User:  # TODO\n".to_string(),
+            }],
+            expected: ExpectedOutput::Output(ValidationReport {
+                status: ValidationStatus::Passed,
+                diagnostics: vec![ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    code: "todo-marker".to_string(),
+                    path: "backend/models.py".to_string(),
+                    line: Some(1),
+                    column: Some(1),
+                    message: "TODO marker found".to_string(),
+                    blocks_publication: false,
+                }],
+            }),
+        }],
+    )
+    .unwrap();
+
+    let spoofing = TestValidator {
+        manifest: manifest("test-spoofing-validator", PluginKind::Validator, None, None),
+        spoof_path: Some("../outside.py".to_string()),
+    };
+    let failures = check_validator(
+        &spoofing,
+        &[ValidatorCase {
+            name: "reports an unstaged path".to_string(),
+            staged: vec![StagedFile {
+                path: "backend/models.py".to_string(),
+                contents: String::new(),
+            }],
+            expected: ExpectedOutput::Output(ValidationReport {
+                status: ValidationStatus::Passed,
+                diagnostics: Vec::new(),
+            }),
+        }],
+    )
+    .unwrap_err();
+    assert!(failures[0].message.contains("output contract"));
+
+    let report = ValidationReport {
+        status: ValidationStatus::Passed,
+        diagnostics: vec![ValidationDiagnostic {
+            severity: ValidationSeverity::Error,
+            code: "error".to_string(),
+            path: "backend/models.py".to_string(),
+            line: None,
+            column: None,
+            message: "error that claims not to block".to_string(),
+            blocks_publication: false,
+        }],
+    };
+    assert!(report.blocks_publication());
 }
 
 #[test]

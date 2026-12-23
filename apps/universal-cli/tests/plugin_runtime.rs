@@ -2,12 +2,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temporary_root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        ".universal-plugin-cli-test-{}-{nonce}",
+        ".universal-plugin-cli-test-{}-{nonce}-{unique}",
         std::process::id()
     ));
     std::fs::create_dir(&root).unwrap();
@@ -513,5 +515,403 @@ fn installs_lists_runs_and_removes_a_dynamic_plugin() {
         .iter()
         .any(|plugin| plugin["id"] == "fixture-plugin"));
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn install(root: &Path, state_name: &str, state_root: &Path, fixture: &Path, id: &str, kind: &str) {
+    let bundle = write_bundle(root, fixture, id, kind);
+    let installed = run(
+        root,
+        state_name,
+        state_root,
+        &["plugins", "install", bundle.to_str().unwrap(), "--json"],
+    );
+    assert!(
+        installed.status.success(),
+        "install {id} failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+}
+
+#[test]
+fn replacing_a_plugin_retains_the_previous_bundle_for_rollback() {
+    let Some(fixture) = fixture_executable() else {
+        eprintln!("skipping: the plugin fixture binary has not been built in this profile");
+        return;
+    };
+    let root = temporary_root();
+    let (state_name, state_root) = state_environment(&root);
+
+    let bundle = write_bundle(&root, &fixture, "fixture-plugin", "target_backend");
+    let installed = run(
+        &root,
+        state_name,
+        &state_root,
+        &["plugins", "install", bundle.to_str().unwrap(), "--json"],
+    );
+    assert!(
+        installed.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+
+    let bundle_v2 = write_bundle(&root, &fixture, "fixture-plugin", "target_backend");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle_v2.join("plugin.json")).unwrap()).unwrap();
+    manifest["version"] = serde_json::json!("0.2.0");
+    std::fs::write(
+        bundle_v2.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let replaced = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "install",
+            bundle_v2.to_str().unwrap(),
+            "--allow-destructive",
+            "--confirm",
+            "UNIVERSAL-PLUGIN-REPLACE-CONFIRMED",
+            "--json",
+        ],
+    );
+    assert!(
+        replaced.status.success(),
+        "replace failed: {}",
+        String::from_utf8_lossy(&replaced.stderr)
+    );
+
+    let info = run(
+        &root,
+        state_name,
+        &state_root,
+        &["plugins", "info", "fixture-plugin", "--json"],
+    );
+    assert!(info.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info["plugin"]["version"], "0.2.0");
+
+    // The previous bundle is retained in the hidden version history.
+    let history = state_root
+        .join("universal")
+        .join("plugins-v1")
+        .join(".versions")
+        .join("fixture-plugin");
+    assert!(history.is_dir(), "{}", history.display());
+    assert_eq!(std::fs::read_dir(&history).unwrap().count(), 1);
+
+    // Rollback is destructive and needs the exact typed confirmation.
+    let unconfirmed = run(
+        &root,
+        state_name,
+        &state_root,
+        &["plugins", "rollback", "fixture-plugin", "--json"],
+    );
+    assert_eq!(unconfirmed.status.code(), Some(2));
+
+    let rolled = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "rollback",
+            "fixture-plugin",
+            "--allow-destructive",
+            "--confirm",
+            "UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED",
+            "--json",
+        ],
+    );
+    assert!(
+        rolled.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rolled.stderr)
+    );
+    let rolled: serde_json::Value = serde_json::from_slice(&rolled.stdout).unwrap();
+    assert_eq!(rolled["status"], "rolled-back");
+    assert_eq!(rolled["plugin"]["version"], "0.1.0");
+
+    // The bundle we rolled back from was retained too: a second rollback is an undo.
+    let forward = run(
+        &root,
+        state_name,
+        &state_root,
+        &[
+            "plugins",
+            "rollback",
+            "fixture-plugin",
+            "--allow-destructive",
+            "--confirm",
+            "UNIVERSAL-PLUGIN-ROLLBACK-CONFIRMED",
+            "--json",
+        ],
+    );
+    assert!(
+        forward.status.success(),
+        "second rollback failed: {}",
+        String::from_utf8_lossy(&forward.stderr)
+    );
+    let forward: serde_json::Value = serde_json::from_slice(&forward.stdout).unwrap();
+    assert_eq!(forward["plugin"]["version"], "0.2.0");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn target_spec(
+    root: &Path,
+    name: &str,
+    language: &str,
+    framework: &str,
+    platform: Option<&str>,
+) -> PathBuf {
+    let spec = root.join(format!("{name}.toml"));
+    let platform = platform
+        .map(|platform| format!("platform = \"{platform}\"\n"))
+        .unwrap_or_default();
+    std::fs::write(
+        &spec,
+        format!(
+            "schema_version = 1\n\n[project]\nname = \"{name}\"\nmode = \"convert\"\n\n[targets.backend]\nlanguage = \"{language}\"\nframework = \"{framework}\"\n{platform}\n[output]\nstrategy = \"new-directory\"\n"
+        ),
+    )
+    .unwrap();
+    spec
+}
+
+fn source_with(root: &Path, name: &str, file: &str, contents: &str) -> PathBuf {
+    let source = root.join(name);
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join(file), contents).unwrap();
+    source
+}
+
+#[test]
+fn backend_plugin_output_is_validated_before_publication() {
+    let Some(fixture) = fixture_executable() else {
+        eprintln!("skipping: the plugin fixture binary has not been built in this profile");
+        return;
+    };
+    let root = temporary_root();
+    let (state_name, state_root) = state_environment(&root);
+    for id in [
+        "fixture-escape-backend",
+        "fixture-collision-backend",
+        "fixture-malformed-backend",
+    ] {
+        install(
+            &root,
+            state_name,
+            &state_root,
+            &fixture,
+            id,
+            "target_backend",
+        );
+        let source = source_with(
+            &root,
+            &format!("source-{id}"),
+            "models.ts",
+            "export interface Model { id: string; }\n",
+        );
+        let spec = target_spec(&root, id, "python", &format!("plugin:{id}"), None);
+        let output = root.join(format!("output-{id}"));
+        let converted = run(
+            &root,
+            state_name,
+            &state_root,
+            &[
+                "convert",
+                source.to_str().unwrap(),
+                "--spec",
+                spec.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            !converted.status.success(),
+            "{id} published output despite an invalid backend response: {}",
+            String::from_utf8_lossy(&converted.stdout)
+        );
+        assert!(!output.exists(), "{id} left output behind");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn frontend_plugin_ir_is_validated_before_backend_generation() {
+    let Some(fixture) = fixture_executable() else {
+        eprintln!("skipping: the plugin fixture binary has not been built in this profile");
+        return;
+    };
+    let root = temporary_root();
+    let (state_name, state_root) = state_environment(&root);
+    install(
+        &root,
+        state_name,
+        &state_root,
+        &fixture,
+        "fixture-frontend",
+        "language_frontend",
+    );
+    let source = root.join("frontend-source");
+    std::fs::create_dir(&source).unwrap();
+    let spec = target_spec(&root, "frontend", "rust", "module", Some("library"));
+
+    for marker in ["UNIVERSAL_BAD_IR", "UNIVERSAL_MALFORMED_IR"] {
+        std::fs::write(source.join("input.fixture"), marker).unwrap();
+        let output = root.join(format!("output-{marker}"));
+        let converted = run(
+            &root,
+            state_name,
+            &state_root,
+            &[
+                "convert",
+                source.to_str().unwrap(),
+                "--spec",
+                spec.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+                "--frontend-plugin",
+                "fixture-frontend",
+                "--json",
+            ],
+        );
+        assert!(
+            !converted.status.success(),
+            "{marker} was accepted: {}",
+            String::from_utf8_lossy(&converted.stdout)
+        );
+        assert!(!output.exists(), "{marker} left output behind");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resolver_identity_participates_in_plan_and_config_fingerprints() {
+    let Some(fixture) = fixture_executable() else {
+        eprintln!("skipping: the plugin fixture binary has not been built in this profile");
+        return;
+    };
+    let root = temporary_root();
+    let (state_name, state_root) = state_environment(&root);
+    install(
+        &root,
+        state_name,
+        &state_root,
+        &fixture,
+        "fixture-resolver",
+        "dependency_mapper",
+    );
+    install(
+        &root,
+        state_name,
+        &state_root,
+        &fixture,
+        "fixture-resolver-two",
+        "dependency_mapper",
+    );
+    let source = root.join("resolver-source");
+    std::fs::create_dir(&source).unwrap();
+    copy_fixture("plugin_resolver/valid/models.ts", &source.join("models.ts"));
+    copy_fixture(
+        "plugin_resolver/valid/package.json",
+        &source.join("package.json"),
+    );
+    let spec = root.join("resolver.toml");
+    std::fs::write(
+        &spec,
+        "schema_version = 1\n\n[project]\nname = \"resolver-fingerprints\"\nmode = \"convert\"\n\n[targets.backend]\nlanguage = \"python\"\nframework = \"dataclasses\"\nplatform = \"server\"\n\n[output]\nstrategy = \"new-directory\"\n",
+    )
+    .unwrap();
+    let plan = |plugin: Option<&str>, name: &str| -> serde_json::Value {
+        let output = root.join(format!("plan-{name}"));
+        let mut args = vec![
+            "plan",
+            source.to_str().unwrap(),
+            "--spec",
+            spec.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--json",
+        ];
+        if let Some(plugin) = plugin {
+            args.extend(["--dependency-plugin", plugin]);
+        }
+        let planned = run(&root, state_name, &state_root, &args);
+        assert!(
+            planned.status.success(),
+            "plan {name} failed: {}",
+            String::from_utf8_lossy(&planned.stderr)
+        );
+        serde_json::from_slice(&planned.stdout).unwrap()
+    };
+
+    let first = plan(Some("fixture-resolver"), "first");
+    let repeated = plan(Some("fixture-resolver"), "repeated");
+    assert_eq!(first["plan"]["plan_id"], repeated["plan"]["plan_id"]);
+    let other = plan(Some("fixture-resolver-two"), "other");
+    assert_ne!(first["plan"]["plan_id"], other["plan"]["plan_id"]);
+    let without = plan(None, "without");
+    assert_ne!(first["plan"]["plan_id"], without["plan"]["plan_id"]);
+    assert!(without["plan"]["dependency_mappings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let convert = |plugin: Option<&str>, name: &str| -> (PathBuf, serde_json::Value) {
+        let output = root.join(format!("convert-{name}"));
+        let mut args = vec![
+            "convert",
+            source.to_str().unwrap(),
+            "--spec",
+            spec.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--json",
+        ];
+        if let Some(plugin) = plugin {
+            args.extend(["--dependency-plugin", plugin]);
+        }
+        let converted = run(&root, state_name, &state_root, &args);
+        assert!(
+            converted.status.success(),
+            "convert {name} failed: {}",
+            String::from_utf8_lossy(&converted.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&converted.stdout).unwrap();
+        (output, value)
+    };
+
+    let (output, with_resolver) = convert(Some("fixture-resolver"), "with");
+    let (other_output, other_resolver) = convert(Some("fixture-resolver-two"), "other");
+    let (_, without_resolver) = convert(None, "without");
+    let config = |value: &serde_json::Value| {
+        value["data"]["config_fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(config(&with_resolver).len(), 64);
+    assert_ne!(config(&with_resolver), config(&without_resolver));
+    assert_ne!(config(&with_resolver), config(&other_resolver));
+    assert_eq!(
+        with_resolver["data"]["dependency_resolver"],
+        "fixture-resolver@0.1.0"
+    );
+    let provenance: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("provenance.json")).unwrap()).unwrap();
+    assert_eq!(provenance["dependency_resolver"], "fixture-resolver@0.1.0");
+    let other_provenance: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(other_output.join("provenance.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        other_provenance["dependency_resolver"],
+        "fixture-resolver-two@0.1.0"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

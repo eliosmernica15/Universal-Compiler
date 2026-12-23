@@ -1,5 +1,12 @@
 # Repository Audit
 
+> **Historical document.** This is the initial repository audit from the start of the
+> implementation. It records the state, architecture and dependency decisions of that
+> time and is not maintained. For the current architecture see
+> [`../ARCHITECTURE.md`](../ARCHITECTURE.md); for current support see
+> [`../SUPPORTED-MATRIX.md`](../SUPPORTED-MATRIX.md), and for the running log see
+> [`BUILD_PLAN.md`](BUILD_PLAN.md).
+
 ## Repository state
 
 - Repository: `eliosmernica15/Universal-Compiler`

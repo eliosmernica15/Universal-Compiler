@@ -7,17 +7,20 @@ stdio adapter (official `rmcp` SDK) call the same application service layer.
 
 1. The CLI parses a command and validates its arguments.
 2. `universal-config` validates versioned TOML architecture specs and target combinations.
-3. `universal-project` discovers local project evidence, fingerprints files, parses TypeScript
-   and TSX syntax and Python, and lowers the supported subsets of each to the versioned
-   semantic IR (partial TypeScript and Python semantic frontends; other languages are
-   identification-only).
-4. `universal-application` creates plans, emits scaffolds and converted multi-file projects (TypeScript→Python, TypeScript→Rust, Python→Rust, partial), writes reports, and
-   handles explicitly confirmed backup/restore operations.
+3. `universal-project` discovers local project evidence, fingerprints files, parses
+   TypeScript/TSX syntax and lowers the supported subsets of TypeScript, Python,
+   JSDoc-typed JavaScript and Go to the versioned semantic IR (all four frontends are
+   partial; other languages are identification-only).
+4. `universal-application` creates plans, emits scaffolds and converted multi-file projects
+   (TypeScript, Python, JavaScript or Go sources to Python, Rust or Go module targets, plus
+   the TypeScript DTO pairs), writes reports, and handles explicitly confirmed backup/restore
+   operations.
 5. Results use versioned envelopes and include diagnostics where the operation provides them.
 
 A versioned, typed semantic IR with source spans sits between frontends and backends; its
-remaining gaps (generic constraints, traits, pattern matching, ownership) are tracked in
-`implementation/BUILD_PLAN.md`. Tree-sitter syntax facts do not establish symbol resolution, type correctness, or behavioral
+remaining gaps (ownership metadata, richer pattern matching, Map/Set operations beyond
+`size`/`has`) are tracked in `implementation/BUILD_PLAN.md`. Tree-sitter syntax facts do
+not establish symbol resolution, type correctness, or behavioral
 equivalence. Conversion accepts only the documented subsets (see
 [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md) and [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md))
 and refuses unsafe constructs.
@@ -27,11 +30,12 @@ and refuses unsafe constructs.
 | Crate | Responsibility |
 |---|---|
 | `universal-core` | Shared serializable models, envelopes, reports, plans, diagnostics, and plugin registry records. |
-| `universal-project` | Local project scanning, manifest evidence, fingerprints, Tree-sitter parsing, and TypeScript DTO extraction. |
+| `universal-project` | Local project scanning, manifest evidence, fingerprints, Tree-sitter parsing, the TypeScript/Python/JavaScript/Go semantic frontends, and TypeScript DTO extraction. |
 | `universal-config` | Strict schema-versioned TOML parsing and supported target validation. |
-| `universal-application` | Scaffold and DTO generation, plan caching, reports, output staging, replacement, backup, and restore. |
+| `universal-application` | Scaffold, DTO and module generation, plan and output caching (in-memory plus the persistent on-disk module-output cache), reports, output staging, replacement, backup, and restore. |
 | `universal-plugin-api` | Experimental compile-time plugin traits, manifests, diagnostic errors, and relative output-path validation. |
-| `universal-plugin-runtime` | Process-isolated dynamic plugin store, manifest validation, install/remove, and the bounded stdio JSON protocol. |
+| `universal-plugin-runtime` | Process-isolated dynamic plugin store, manifest validation, install/replace/rollback/remove with retained version history, optional digest-pinning trust policy, and the bounded stdio JSON protocol. |
+| `universal-plugin-conformance` | Reusable fixture runners for frontend, backend, dependency, validator and provider plugin contracts. |
 | `universal-cli` | Command-line interface, interactive scaffold wizard, fixed-command validation, and MCP adapter. |
 
 ## Output and process boundaries

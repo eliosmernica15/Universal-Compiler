@@ -17,3 +17,10 @@ Use one Cargo workspace and one native `universal` executable. CLI and MCP adapt
 
 CLI behavior and MCP behavior use the same discovery and planning types. External dynamic plugin
 loading is excluded from the initial implementation.
+
+## Amendment (2026-12-23)
+
+Dynamic plugins were added later as process-isolated executables
+(`universal-plugin-runtime`), never linked into the UNIVERSAL process; the original
+exclusion applies only to the initial implementation. The one-workspace, one-executable
+decision is unchanged.

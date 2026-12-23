@@ -183,3 +183,11 @@ export function make_square(s: number): Square {
 export function via_factory(s: number): number {
   return make_square(s).area() + make_square(s + 1).scaled(2);
 }
+
+export function rem(a: number, b: number): number {
+  return a % b;
+}
+
+export function rem_mixed(a: number, b: number): number {
+  return (a % b) * 10 + ((a * 3) % (b + 1));
+}

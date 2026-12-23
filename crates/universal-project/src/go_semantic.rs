@@ -11,7 +11,7 @@
 //!   assignment and the IR's classes are references,
 //! * `var`, `:=` (types are inferred statically, never guessed), `=`, `op=`, `++`/`--`,
 //!   tuple assignment, `if`/`else`, `for` (condition, three-clause, `range` over a slice
-//!   without the index), tag `switch`, `break`, `continue`, `return` of one value,
+//!   without the index), tag and tagless `switch`, `break`, `continue`, `return` of one value,
 //! * arithmetic, comparison, `&&`, `||`, `!`, unary minus, calls, field access, indexing,
 //!   slice literals and the conversions `int64(..)`/`float64(..)` between same-typed or
 //!   literal operands.
@@ -683,6 +683,7 @@ impl<'a> Lowering<'a> {
             "-" => (BinaryOperator::Subtract, true, false),
             "*" => (BinaryOperator::Multiply, true, false),
             "/" => (BinaryOperator::Divide, true, false),
+            "%" => (BinaryOperator::Remainder, true, false),
             "==" => (BinaryOperator::Equal, false, false),
             "!=" => (BinaryOperator::NotEqual, false, false),
             "<" => (BinaryOperator::LessThan, false, false),
@@ -732,6 +733,11 @@ impl<'a> Lowering<'a> {
                     node,
                     "integer division truncates in Go but not in the targets; only float division is supported",
                 );
+            }
+            if operator == BinaryOperator::Remainder
+                && !matches!(left_ty.kind, TypeRefKind::Primitive(PrimitiveType::Integer))
+            {
+                return refuse(file, node, "Go's `%` requires integer operands");
             }
             left_ty.clone()
         } else {
@@ -1011,6 +1017,8 @@ impl<'a> Lowering<'a> {
                     name,
                     span: span_of(self.file, name_node),
                     ty: Some(ty),
+                    // `var` and `:=` bindings can be reassigned in Go.
+                    mutable: true,
                 },
                 initializer,
             },
@@ -1248,6 +1256,7 @@ impl<'a> Lowering<'a> {
             "+=" => Some(BinaryOperator::Add),
             "-=" => Some(BinaryOperator::Subtract),
             "*=" => Some(BinaryOperator::Multiply),
+            "%=" => Some(BinaryOperator::Remainder),
             other => return refuse(file, node, format!("operator `{other}` is unsupported")),
         };
         if binary.is_some() && targets.len() != 1 {
@@ -1328,6 +1337,8 @@ impl<'a> Lowering<'a> {
                         name,
                         span: span_of(file, node),
                         ty: Some(ty.clone()),
+                        // A compiler-generated temporary that is never reassigned.
+                        mutable: false,
                     },
                     initializer: Some(value),
                 },
@@ -1416,6 +1427,8 @@ impl<'a> Lowering<'a> {
                             name,
                             span: span_of(file, *value),
                             ty: Some(element),
+                            // A range variable is reassigned on every iteration.
+                            mutable: true,
                         },
                         iterable,
                         body,
@@ -1486,7 +1499,7 @@ impl<'a> Lowering<'a> {
             return refuse(file, node, "`switch` initializers are unsupported");
         }
         let Some(value) = node.child_by_field_name("value") else {
-            return refuse(file, node, "tagless `switch` is unsupported");
+            return self.lower_tagless_switch(node);
         };
         let (discriminant, discriminant_ty) = self.lower_expr(value, None)?;
         if !matches!(
@@ -1572,6 +1585,122 @@ impl<'a> Lowering<'a> {
             },
         )])
     }
+
+    /// `switch { case cond: ... }` is an ordered if/else-if chain, so it lowers
+    /// to nested `if` statements. `case a, b:` (an implicit `a || b`), a
+    /// non-final `default`, `fallthrough` and `break` are refused: they would
+    /// change meaning in an if chain.
+    fn lower_tagless_switch(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+    ) -> Result<Vec<Statement>, ProjectError> {
+        let file = self.file;
+        let mut cursor = node.walk();
+        let case_nodes = node
+            .named_children(&mut cursor)
+            .filter(|child| matches!(child.kind(), "expression_case" | "default_case"))
+            .collect::<Vec<_>>();
+        if case_nodes.is_empty() {
+            return refuse(file, node, "empty `switch`");
+        }
+        let mut branches = Vec::new();
+        for case in case_nodes {
+            self.scopes.push(BTreeMap::new());
+            let mut statements = Vec::new();
+            let mut outcome = Ok(());
+            let mut case_cursor = case.walk();
+            if let Some(list) = case
+                .named_children(&mut case_cursor)
+                .find(|child| child.kind() == "statement_list")
+            {
+                let mut list_cursor = list.walk();
+                for child in list.named_children(&mut list_cursor) {
+                    if child.kind() == "fallthrough_statement" {
+                        outcome = refuse(file, child, "`fallthrough` is unsupported");
+                        break;
+                    }
+                    // Go's `break` leaves the switch; in an if chain it would
+                    // leave an enclosing loop instead.
+                    if contains_kind(child, "break_statement") {
+                        outcome = refuse(
+                            file,
+                            child,
+                            "`break` inside a tagless `switch` is unsupported",
+                        );
+                        break;
+                    }
+                    match self.lower_statement(child) {
+                        Ok(lowered) => statements.extend(lowered),
+                        Err(error) => {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                }
+            }
+            self.scopes.pop();
+            outcome?;
+            let condition = if case.kind() == "default_case" {
+                None
+            } else {
+                let values = case
+                    .child_by_field_name("value")
+                    .ok_or_else(|| ProjectError::Scan("case has no value".to_string()))?;
+                let mut value_cursor = values.walk();
+                let tests = values.named_children(&mut value_cursor).collect::<Vec<_>>();
+                let [test] = tests.as_slice() else {
+                    return refuse(
+                        file,
+                        case,
+                        "tagless `switch` supports one condition per case",
+                    );
+                };
+                Some(self.lower_condition(*test)?)
+            };
+            branches.push((
+                condition,
+                self.stmt(case, StatementKind::Block { statements }),
+            ));
+        }
+        // Build the ordered chain from the last branch backwards.
+        let mut tail: Option<Statement> = None;
+        for (condition, body) in branches.into_iter().rev() {
+            match condition {
+                Some(condition) => {
+                    tail = Some(self.stmt(
+                        node,
+                        StatementKind::If {
+                            condition,
+                            then_branch: Box::new(body),
+                            else_branch: tail.map(Box::new),
+                        },
+                    ));
+                }
+                None => {
+                    if tail.is_some() {
+                        return refuse(
+                            file,
+                            node,
+                            "`default` must be the last case of a tagless `switch`",
+                        );
+                    }
+                    tail = Some(body);
+                }
+            }
+        }
+        Ok(tail.into_iter().collect())
+    }
+}
+
+fn contains_kind(node: tree_sitter::Node<'_>, kind: &str) -> bool {
+    if node.kind() == kind {
+        return true;
+    }
+    let mut cursor = node.walk();
+    let found = node
+        .children(&mut cursor)
+        .any(|child| contains_kind(child, kind));
+    found
 }
 
 fn parse_sources(sources: &[(String, Vec<u8>)]) -> Result<Vec<GoFile>, ProjectError> {
@@ -1589,8 +1718,8 @@ fn parse_sources(sources: &[(String, Vec<u8>)]) -> Result<Vec<GoFile>, ProjectEr
         parser
             .set_language(&tree_sitter_go::LANGUAGE.into())
             .map_err(|error| ProjectError::Scan(error.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        // Re-parse incrementally from this file's previous tree when cached.
+        let tree = crate::parse_with_cached_tree(&mut parser, "go", path, source)
             .ok_or_else(|| ProjectError::Scan("Tree-sitter produced no syntax tree".to_string()))?;
         if crate::syntax_depth_exceeded(tree.root_node()) {
             return Err(ProjectError::Unsupported(format!(

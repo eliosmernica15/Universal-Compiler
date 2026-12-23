@@ -312,7 +312,28 @@ fn collect(source: &str, node: tree_sitter::Node<'_>, edits: &mut Vec<Edit>) {
         }
         // Field declarations are replaced by the constructor's parameter properties.
         "field_definition" | "public_field_definition" => {
-            drop_redeclared_field(source, node, edits)
+            let before = edits.len();
+            drop_redeclared_field(source, node, edits);
+            // `/** @type {T} */ field;` gains an explicit annotation when the field
+            // survives (a field the constructor re-declares is dropped instead).
+            if edits.len() == before {
+                if let Some(doc) = doc_for(source, node) {
+                    if let Some(ty) = doc.ty {
+                        if node.child_by_field_name("type").is_none() {
+                            if let Some(name) = node
+                                .child_by_field_name("name")
+                                .or_else(|| node.child_by_field_name("property"))
+                            {
+                                edits.push(Edit {
+                                    start: name.end_byte(),
+                                    end: name.end_byte(),
+                                    text: format!(": {ty}"),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -414,12 +435,59 @@ fn parse_typescript(path: &str, text: &str) -> Result<tree_sitter::Tree, Project
     Ok(tree)
 }
 
+/// CommonJS has its own module semantics that the IR does not model, so it is
+/// refused explicitly instead of dropping its side effects.
+fn check_module_style(
+    path: &str,
+    source: &str,
+    node: tree_sitter::Node<'_>,
+) -> Result<(), ProjectError> {
+    let unsupported = |node: tree_sitter::Node<'_>, what: &str| {
+        let position = node.start_position();
+        ProjectError::Unsupported(format!(
+            "unsupported JavaScript construct in {path}:{}:{}: {what}",
+            position.row + 1,
+            position.column + 1
+        ))
+    };
+    match node.kind() {
+        "call_expression" => {
+            if let Some(function) = node.child_by_field_name("function") {
+                if node_text(source, function).trim() == "require" {
+                    return Err(unsupported(
+                        node,
+                        "CommonJS `require` is unsupported; use ESM imports",
+                    ));
+                }
+            }
+        }
+        "assignment_expression" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                let target = node_text(source, left).trim();
+                if target == "module.exports" || target.starts_with("exports.") {
+                    return Err(unsupported(
+                        node,
+                        "CommonJS `module.exports`/`exports` is unsupported; use ESM exports",
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        check_module_style(path, source, child)?;
+    }
+    Ok(())
+}
+
 /// Rewrites JSDoc-typed JavaScript into TypeScript text.
 pub(crate) fn jsdoc_to_typescript(path: &str, source: &[u8]) -> Result<Vec<u8>, ProjectError> {
     let text = std::str::from_utf8(source)
         .map_err(|_| ProjectError::Scan(format!("JavaScript source is not UTF-8: {path}")))?;
     // Pass 1: arrow-function declarations become function declarations.
     let tree = parse_typescript(path, text)?;
+    check_module_style(path, text, tree.root_node())?;
     let mut arrows = Vec::new();
     arrow_edits(text, tree.root_node(), &mut arrows);
     let text = apply(text, arrows);

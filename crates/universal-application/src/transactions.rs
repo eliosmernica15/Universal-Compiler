@@ -112,20 +112,48 @@ impl TransactionJournal {
         });
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        // Write a fresh private file and rename it over the journal instead of
+        // truncating whatever now sits at the journal path: a swapped symlink
+        // is replaced, never followed.
+        let parent = self.path.parent().ok_or_else(|| {
+            ApplicationError::UnsafeOutput(
+                "transaction journal has no parent directory".to_string(),
+            )
+        })?;
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "journal".to_string());
+        let temporary = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            JOURNAL_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let write = (|| -> Result<(), ApplicationError> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            use std::io::Write;
+            let mut file = options.open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &self.path)?;
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = fs::remove_file(&temporary);
         }
-        use std::io::Write;
-        let mut file = options.open(&self.path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
+        write
     }
 }
+
+static JOURNAL_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecoveryRecord {
@@ -220,15 +248,60 @@ fn parse_journal(path: &Path, parent: &Path) -> Result<ParsedJournal, Applicatio
     let destination = sibling("destination")?.ok_or_else(|| {
         ApplicationError::UnsafeOutput("transaction journal has no destination".to_string())
     })?;
+    let staging = sibling("staging")?;
+    let backup = sibling("backup")?;
+    let recorded = [
+        ("destination", Some(&destination)),
+        ("staging", staging.as_ref()),
+        ("backup", backup.as_ref()),
+    ];
+    for (field, candidate) in recorded {
+        let Some(candidate) = candidate else { continue };
+        if candidate == path {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "transaction journal `{field}` references the journal itself"
+            )));
+        }
+        if field != "destination"
+            && !candidate
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "transaction journal `{field}` is not a private sibling directory"
+            )));
+        }
+    }
+    if staging.is_some() && staging == backup
+        || staging.as_deref() == Some(destination.as_path())
+        || backup.as_deref() == Some(destination.as_path())
+    {
+        return Err(ApplicationError::UnsafeOutput(
+            "transaction journal records the same path for different roles".to_string(),
+        ));
+    }
     Ok(ParsedJournal {
         path: path.to_path_buf(),
         transaction_id: transaction_id.to_string(),
         operation: value["operation"].as_str().unwrap_or("unknown").to_string(),
         phase: value["phase"].as_str().unwrap_or("unknown").to_string(),
         destination,
-        staging: sibling("staging")?,
-        backup: sibling("backup")?,
+        staging,
+        backup,
     })
+}
+
+/// Refuse to delete or rename through a symlink, junction or other reparse
+/// point. Recovery paths come from a journal, which is data, not authority.
+fn require_real_directory(path: &Path) -> Result<(), ApplicationError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ApplicationError::UnsafeOutput(format!(
+            "transaction path is not a regular directory: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn scan_journals(root: &Path) -> Result<Vec<ParsedJournal>, ApplicationError> {
@@ -315,27 +388,30 @@ impl UniversalApplication {
             let (action, complete) = match journal.phase.as_str() {
                 "staged" => {
                     if run && staging_exists {
-                        fs::remove_dir_all(journal.staging.as_ref().expect("staging path"))?;
+                        let staging = journal.staging.as_ref().expect("staging path");
+                        require_real_directory(staging)?;
+                        fs::remove_dir_all(staging)?;
                     }
                     ("discarded-staging", true)
                 }
                 "destination-moved" | "published" => {
                     if !destination_exists && backup_exists {
                         if run {
-                            fs::rename(
-                                journal.backup.as_ref().expect("backup path"),
-                                &journal.destination,
-                            )?;
+                            let backup = journal.backup.as_ref().expect("backup path");
+                            require_real_directory(backup)?;
+                            fs::rename(backup, &journal.destination)?;
                             if staging_exists {
-                                fs::remove_dir_all(
-                                    journal.staging.as_ref().expect("staging path"),
-                                )?;
+                                let staging = journal.staging.as_ref().expect("staging path");
+                                require_real_directory(staging)?;
+                                fs::remove_dir_all(staging)?;
                             }
                         }
                         ("restored-backup", true)
                     } else if destination_exists {
                         if run && staging_exists {
-                            fs::remove_dir_all(journal.staging.as_ref().expect("staging path"))?;
+                            let staging = journal.staging.as_ref().expect("staging path");
+                            require_real_directory(staging)?;
+                            fs::remove_dir_all(staging)?;
                         }
                         ("kept-published-output", true)
                     } else {
@@ -373,12 +449,14 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_dir() -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "universal-transaction-test-{}-{nonce}",
+            "universal-transaction-test-{}-{nonce}-{unique}",
             std::process::id()
         ));
         fs::create_dir_all(&path).unwrap();
@@ -550,6 +628,154 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tampered_journal_metadata() {
+        let root = temp_dir();
+        let destination = root.join("output");
+        fs::create_dir(&destination).unwrap();
+
+        // Journal file name must match the recorded transaction ID.
+        let record = serde_json::json!({
+            "schema_version": 1,
+            "transaction_id": "tx-1",
+            "operation": "replace-scaffold",
+            "destination": destination,
+            "staging": null,
+            "backup": null,
+            "phase": "staged",
+            "process_id": 1,
+            "created_at_unix_ms": 1
+        });
+        let mismatch = root.join(journal_name("tx-other"));
+        fs::write(&mismatch, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(matches!(
+            UniversalApplication.recover_transactions(&root, false, None),
+            Err(ApplicationError::UnsafeOutput(_))
+        ));
+        fs::remove_file(&mismatch).unwrap();
+
+        // Unsupported schema versions are refused.
+        let mut unsupported = record.clone();
+        unsupported["schema_version"] = serde_json::json!(2);
+        let path = root.join(journal_name("tx-1"));
+        fs::write(&path, serde_json::to_vec(&unsupported).unwrap()).unwrap();
+        assert!(matches!(
+            UniversalApplication.recover_transactions(&root, false, None),
+            Err(ApplicationError::UnsafeOutput(_))
+        ));
+        fs::remove_file(&path).unwrap();
+
+        // Recorded paths must be private siblings, distinct, and not the journal.
+        for tampered in [
+            serde_json::json!({"staging": root.join("visible-staging")}),
+            serde_json::json!({"staging": root.join(".staging"), "backup": root.join(".staging")}),
+            serde_json::json!({"destination": path.clone()}),
+            serde_json::json!({"destination": "relative-output"}),
+        ] {
+            let mut record = record.clone();
+            for (key, value) in tampered.as_object().unwrap() {
+                record[key] = value.clone();
+            }
+            fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    UniversalApplication.recover_transactions(&root, false, None),
+                    Err(ApplicationError::UnsafeOutput(_))
+                ),
+                "accepted tampered journal {tampered}"
+            );
+            fs::remove_file(&path).unwrap();
+        }
+
+        // Oversized and non-file journals are refused.
+        fs::write(&path, vec![b' '; (MAX_JOURNAL_BYTES + 1) as usize]).unwrap();
+        assert!(matches!(
+            UniversalApplication.recover_transactions(&root, false, None),
+            Err(ApplicationError::UnsafeOutput(_))
+        ));
+        fs::remove_file(&path).unwrap();
+        // A directory that merely shares the journal name is not a journal and
+        // is ignored by the scanner instead of being read.
+        fs::create_dir(&path).unwrap();
+        let report = UniversalApplication
+            .recover_transactions(&root, false, None)
+            .unwrap();
+        assert_eq!(report.data.scanned_journals, 0);
+        fs::remove_dir(&path).unwrap();
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_refuses_symlinked_staging_directories() {
+        let root = temp_dir();
+        let destination = root.join("output");
+        fs::create_dir(&destination).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("victim.txt"), "victim").unwrap();
+        let staging = root.join(".universal-staging-linked");
+        std::os::unix::fs::symlink(&outside, &staging).unwrap();
+        write_journal(
+            &root,
+            "tx-linked",
+            "staged",
+            &destination,
+            Some(&staging),
+            None,
+        );
+
+        let error = UniversalApplication
+            .recover_transactions(&root, true, Some(RECOVERY_CONFIRMATION))
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::UnsafeOutput(_)));
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "victim"
+        );
+        fs::remove_file(&staging).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_refuses_junction_staging_directories() {
+        let root = temp_dir();
+        let destination = root.join("output");
+        fs::create_dir(&destination).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("victim.txt"), "victim").unwrap();
+        let staging = root.join(".universal-staging-junction");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&staging)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not create junction");
+        write_journal(
+            &root,
+            "tx-junction",
+            "staged",
+            &destination,
+            Some(&staging),
+            None,
+        );
+
+        let error = UniversalApplication
+            .recover_transactions(&root, true, Some(RECOVERY_CONFIRMATION))
+            .unwrap_err();
+        assert!(matches!(error, ApplicationError::UnsafeOutput(_)));
+        assert_eq!(
+            fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "victim"
+        );
+        let _ = fs::remove_dir(&staging);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn successful_replacement_leaves_no_journal_behind() {
         let root = temp_dir();
         let destination = root.join("existing");
@@ -587,6 +813,50 @@ mod tests {
             })
             .count();
         assert_eq!(journals, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn phase_writes_replace_a_swapped_journal_link_instead_of_truncating_its_target() {
+        let root = temp_dir();
+        let destination = root.join("output");
+        fs::create_dir(&destination).unwrap();
+        let staging = root.join(".staging");
+        fs::create_dir(&staging).unwrap();
+        let journal = TransactionJournal::begin(
+            &root,
+            "replace-scaffold",
+            &destination,
+            Some(&staging),
+            None,
+        )
+        .unwrap();
+        let victim = root.join("victim.json");
+        fs::write(&victim, "untouched").unwrap();
+        // A hard link shares the inode on every platform: an in-place truncate
+        // would destroy the victim, while an atomic replace only swaps the name.
+        fs::remove_file(&journal.path).unwrap();
+        fs::hard_link(&victim, &journal.path).unwrap();
+
+        journal.advance("published").unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal.path).unwrap()).unwrap();
+        assert_eq!(written["phase"], "published");
+        // The temporary sibling used for the atomic write is gone.
+        let temporaries = fs::read_dir(&root)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(temporaries, 0);
         fs::remove_dir_all(root).unwrap();
     }
 }

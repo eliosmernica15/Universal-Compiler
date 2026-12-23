@@ -13,7 +13,8 @@ start it with:
 universal mcp --stdio --allow-new-output
 ```
 
-This opt-in permits only supported TypeScript/Python DTO and module conversions to a new
+This opt-in permits only supported DTO and module conversions (TypeScript DTOs, and
+TypeScript, Python, JavaScript JSDoc or Go module sources) to a new
 destination inside the startup root. It does not permit replacement, backup restore, dependency installation, or
 arbitrary command execution. A job registry holds at most 64 recent jobs and runs at most two
 conversions concurrently. Jobs expose phase/progress through polling; cancellation is accepted
@@ -90,7 +91,7 @@ destructive operations. Unknown fields, absolute or escaping roots, symlinked fi
 oversized configurations are rejected; writes are then disabled (fail closed) and the error is
 reported in the capabilities output.
 
-Current tools (34):
+Current tools (36):
 
 - `universal_get_capabilities`
 - `universal_list_projects`
@@ -100,6 +101,7 @@ Current tools (34):
 - `universal_check_compatibility`
 - `universal_validate_spec`
 - `universal_create_plan`
+- `universal_create_conversion_plan` (stable alias of `universal_create_plan`)
 - `universal_get_plan`
 - `universal_get_ir_summary`
 - `universal_start_conversion` (new-directory DTO or module conversion; requires `--allow-new-output`)
@@ -111,6 +113,8 @@ Current tools (34):
 - `universal_get_conversion_report` (reads the four generated report artifacts, limits each to 1 MiB, and confines resolved paths to the requested output directory)
 - `universal_get_sbom` (returns the locked workspace CycloneDX 1.5 inventory)
 - `universal_get_diagnostics`
+- `universal_get_validation_results` (recorded build/test statuses and diagnostics; never runs a build)
+- `universal_get_provenance` (bounded provenance artifact of one output directory)
 - `universal_list_plugins`
 - `universal_get_plugin_info`
 - `universal_toolchains`
@@ -125,6 +129,17 @@ Current tools (34):
 - `universal_restore_backup` (requires a matching, unexpired, one-time local approval)
 - `universal_list_dependency_actions`
 - `universal_install_toolchain` (fail closed; installation unavailable)
+
+`universal_preview_changes` returns the plan ID, compatibility, file operations,
+diagnostics, dependency mappings, unsupported features and IR node count without writing
+anything. `universal_get_plan` reads the bounded per-user plan cache; when `path` is supplied it
+recomputes that tree's source fingerprint and rejects a plan belonging to another source tree
+(`plan_source_mismatch`), so a shared plan ID cannot cross workspace boundaries.
+`universal_list_dependency_actions` reports the plan's dependency mappings and
+diagnostics alongside an always-empty action list: no dependency is ever installed or
+changed. `universal_get_validation_results` and `universal_get_provenance` read the same
+bounded report bundle as `universal_get_conversion_report`, so a path outside the startup
+root or an oversized artifact is rejected rather than truncated.
 
 `universal_list_projects` includes manifest-backed candidates, resolved Cargo/npm/Yarn/pnpm
 workspace members, and local Cargo/JavaScript dependency edges. pnpm `packages` patterns support
@@ -161,14 +176,21 @@ minutes, is bound to the exact canonical backup and destination, and can be cons
 The MCP restore handler passes the application API's required restore confirmation only after this
 separate approval has been recorded.
 
-This is a partial MCP implementation, not the complete MCP workflow in the master plan. Jobs
-support the implemented DTO and module conversion subsets for TypeScript and Python sources,
-including Python-to-Rust module conversion. An independent rmcp client acceptance test drives
-the Python-to-Rust workflow end to end (discovery, analysis, compatibility, planning, task with
-progress, report retrieval, Rust compilation, unsupported-source refusal, cancellation, output
-confinement, approval rejection and restart recovery). SEP-2663 tasks, progress notifications,
-and form elicitation are implemented for conversion jobs; task status is also recoverable after
-restart from persisted job records. Approval challenges and approval-gated backup restore use a separate
-interactive local confirmation interface. Toolchain installation, in-place writes, and Git
-worktree operations remain unavailable. Resources are read-only catalogs (toolchain versions are
-probed locally); prompts are static templates. No shell or replacement tool is available.
+This is a partial MCP implementation, not the complete MCP workflow in master plan
+Phase G. Jobs support the implemented DTO and module conversion subsets: DTO conversion is
+TypeScript-only, while module conversion accepts TypeScript, Python, JavaScript
+(JSDoc-typed) and Go sources and targets Python dataclasses, a Rust module or a Go package.
+An independent rmcp client acceptance test drives the Python-to-Rust workflow end to end
+(discovery, analysis, compatibility, planning bound to its source tree, task with progress,
+report and validation-evidence retrieval, Rust compilation, unsupported-source refusal,
+cancellation, output confinement, approval rejection and restart recovery). SEP-2663 tasks, progress notifications, and form
+elicitation are implemented for conversion jobs; task status is also recoverable after
+restart from persisted job records. Approval challenges and approval-gated backup restore
+use a separate interactive local confirmation interface. Toolchain installation, in-place
+writes, and Git worktree operations remain unavailable. Conversion jobs do not dispatch
+dynamic plugins (frontend, backend, dependency resolver or validator): the cancellable module
+conversion API has no plugin-aware variant, so a `plugin:<id>` target is rejected with
+`plugin_dispatch_unavailable` instead of starting a job that cannot succeed; the local CLI
+`convert` command does dispatch those plugins. Resources are read-only catalogs
+(toolchain versions are probed locally); prompts are static templates. No shell or
+replacement tool is available.
