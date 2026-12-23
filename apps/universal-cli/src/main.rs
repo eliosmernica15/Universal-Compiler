@@ -4572,8 +4572,36 @@ fn resolve_executable_from_path(
     for directory in std::env::split_paths(search_path?) {
         for candidate in executable_candidates(program, &directory, path_ext) {
             if candidate.is_file() {
-                if let Ok(path) = candidate.canonicalize() {
-                    return Some(path);
+                if let Ok(canonical) = candidate.canonicalize() {
+                    // Toolchain shims (e.g. rustup's `rustc` symlink) dispatch on
+                    // argv[0], so if canonicalization renames the program we keep
+                    // the requested name inside the canonical directory. When the
+                    // name is unchanged (only case differs on Windows) the
+                    // canonical path is authoritative.
+                    let requested_name = candidate.file_name();
+                    let canonical_name = canonical.file_name();
+                    let same_name = match (requested_name, canonical_name) {
+                        (Some(requested), Some(resolved)) => {
+                            #[cfg(windows)]
+                            {
+                                requested
+                                    .to_string_lossy()
+                                    .eq_ignore_ascii_case(&resolved.to_string_lossy())
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                requested == resolved
+                            }
+                        }
+                        _ => false,
+                    };
+                    if same_name {
+                        return Some(canonical);
+                    }
+                    if let (Some(parent), Some(name)) = (canonical.parent(), requested_name) {
+                        return Some(parent.join(name));
+                    }
+                    return Some(canonical);
                 }
             }
         }
