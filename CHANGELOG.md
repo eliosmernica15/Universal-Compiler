@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2 (2026-12-23)
+
+- Published Windows, Linux and macOS release artifacts with CycloneDX SBOMs,
+  SHA-256 checksums and GitHub artifact/SBOM attestations.
+- Merged the consolidated productionization branch into `main` (PRs #1-#3) after
+  cross-platform CI (Windows, Ubuntu, macOS, supply-chain, bounded fuzz smoke).
+
 ## Unreleased
 
 ### Latest pass: semantic depth, plugin trust, product/CI

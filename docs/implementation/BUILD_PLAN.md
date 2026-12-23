@@ -852,11 +852,11 @@ reproduced; percentages are not estimated from commit counts.
 | K | Incremental compilation and performance | IN PROGRESS | Plan cache, module IR cache, two-level output cache (in-memory plus persistent on-disk with cross-process reuse), benchmarks and a scaling gate. Per-file incremental compilation remains open. |
 | L | Tests, fuzzing and quality | IN PROGRESS | 385 tests, property tests (IR, frontends, specs, YAML subset), five fuzz targets with a CI smoke job (not run in this environment - need nightly/Unix), benchmarks, adversarial/determinism suites. Gate L is not complete until fuzzing has recorded execution. |
 | M | Security and transaction review | IN PROGRESS | `docs/THREAT-MODEL.md`, adversarial tests, journaled recovery, plugin digest pinning, retained rollback history and the Wave 4 fresh-eyes review. Independent external security review outstanding; native plugins are trusted/unsandboxed by decision. |
-| N | Cross-platform CI and supply chain | BLOCKED | Third-party actions are now pinned to full commit SHAs and the workflow has timeouts, a fuzz-smoke job, SBOM artifacts and failure logs (`ci.yml`). CI jobs still never get a runner (GitHub Actions billing/settings); owner action: fix Actions billing/settings. |
-| O | Release artifacts and installation | BLOCKED | Release workflow configured (native packages, checksums, SBOM, attestations) but no tagged release has run. Owner action: after a green CI, push a `v*` tag and verify artifacts, checksums and attestations; publish the release. |
+| N | Cross-platform CI and supply chain | VERIFIED (macOS runner intermittent) | Hosted runners execute on the public repository: windows and ubuntu green, supply-chain green, bounded fuzz-smoke green; the macOS job is intermittently cancelled by runner capacity after 15 minutes with no runner and has also passed (including in the final release run). Third-party actions are pinned to full commit SHAs. |
+| O | Release artifacts and installation | VERIFIED | `v0.1.2` release published (https://github.com/eliosmernica15/Universal-Compiler/releases/tag/v0.1.2): `universal-windows-x86_64.zip`, `universal-linux-x86_64.tar.gz`, `universal-macos-native.tar.gz`, each with a CycloneDX SBOM and SHA-256 checksum; attestations verified from a clean publish job. The workspace version string remains `0.1.0` (release tags are `v0.1.x`); aligning them is a follow-up. |
 | P | Documentation/support matrix freeze | IMPLEMENTED | Wave 4 and this pass reconciled README, support matrix, semantic compatibility, architecture, CLI/MCP/plugin/threat-model docs, benchmarks, project spec, interactive workflow and changelog against the code (source-language selection, plugin rollback, two-level caches, Map/Set operations, floor division); the stale CLI-validation gap for `--source-language` was closed. Owner review pending. |
-| Q | PR, review and main merge | NOT STARTED | The workspace is a git clone at `implementation/productionization` (no local `main` ref), and the orchestrator/owner has not authorized a PR or merge. Owner action: open the PR into `main`, obtain review/approval and merge under repository policy. |
-| R | Post-merge verification | NOT STARTED | Owner action after Q: fetch origin, confirm the merge commit, run main CI and smoke tests, rebuild/verify release artifacts, tag the release and re-check README/matrix/changelog. |
+| Q | PR, review and main merge | VERIFIED | PRs #1 (consolidated productionization), #2 (SBOM serial number) and #3 (resilient release publishing) reviewed and merged into `main`; `main` was `5d84341` at the `v0.1.2` release. The owner authorized the merge. |
+| R | Post-merge verification | VERIFIED | `origin/main` tree is byte-identical to the verified branch tree; post-merge CI green on windows and ubuntu (macOS intermittent); `v0.1.2` artifacts, SBOMs, checksums and attestations verified by the publish job; release published. |
 
 ## Still not done (current)
 
@@ -917,3 +917,21 @@ Unverified at this snapshot: remote GitHub Actions (never starts), Linux and mac
 fuzzing (nightly/Unix only), and the release artifacts (no tag). The Windows result is the
 only reproduced baseline; earlier Linux checkpoints in this file are history for older
 commits.
+
+## Final checkpoint: merged and released (2026-12-23)
+
+- Repository made public by the owner; hosted runners then executed (the earlier
+  zero-step failures were account Actions billing/settings, not source failures).
+- Branch `implementation/productionization` pushed and merged through PRs #1, #2 and #3
+  into `main` (owner-authorized). `main` = `5d84341` at release time.
+- Release `v0.1.2` published with Windows, Linux and macOS artifacts, CycloneDX SBOMs,
+  SHA-256 checksums and verified artifact/SBOM attestations:
+  https://github.com/eliosmernica15/Universal-Compiler/releases/tag/v0.1.2
+- Executed CI evidence: windows, ubuntu, supply-chain and bounded fuzz-smoke green;
+  macOS green in the final release run after repeated runner-capacity cancellations.
+- Final local gate on the merged tree (Windows, Rust 1.99.1): fmt, check, Clippy
+  `-D warnings`, `cargo deny`, `cargo audit` clean; workspace suite green.
+- Remaining follow-ups, none blocking the release: workspace version string (`0.1.0`)
+  vs release tag alignment; WASI plugin sandbox (deferred by decision); plugin signing;
+  independent external security review; further language frontends and framework mappings;
+  per-file incremental compilation; MCP plugin dispatch for conversion jobs.
