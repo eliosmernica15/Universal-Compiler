@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.0 (2026-12-23)
+
+- New Java source frontend (classes, enums, fields, methods, constructors, control
+  flow, primitives and String) with JDK-oracle behavior tests for Java -> Python,
+  Rust and Go; packages, imports, generics, inheritance, interfaces, lambdas,
+  arrays, null and exceptions are refused with location diagnostics.
+- Ed25519 plugin bundle signing with a trust policy, verified at install and on
+  every load, independent of SHA-256 digest pinning.
+- Per-file incremental output reuse with dependency-aware invalidation and a
+  persistent two-level cache; partial runs are byte-identical to clean builds.
+- MCP conversion jobs accept the source language and all four plugin selectors.
+- Workspace version aligned to 0.2.0. Release `v0.2.0` published Windows and
+  Linux artifacts; the macOS artifact was blocked by repeated GitHub macOS
+  runner cancellations (the macOS job has passed in earlier runs).
+
 ## v0.1.2 (2026-12-23)
 
 - Published Windows, Linux and macOS release artifacts with CycloneDX SBOMs,
