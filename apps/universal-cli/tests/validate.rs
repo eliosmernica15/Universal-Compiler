@@ -201,8 +201,9 @@ fn validate_compiles_generated_rust_module_crate() {
         .unwrap();
     assert!(
         validated.status.success(),
-        "confirmed crate validation failed: {}",
-        String::from_utf8_lossy(&validated.stderr)
+        "confirmed crate validation failed: {}\nstdout: {}",
+        String::from_utf8_lossy(&validated.stderr),
+        String::from_utf8_lossy(&validated.stdout)
     );
     let result: serde_json::Value = serde_json::from_slice(&validated.stdout).unwrap();
     assert_eq!(result["build_status"], "passed");
