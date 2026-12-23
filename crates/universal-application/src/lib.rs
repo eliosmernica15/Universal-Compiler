@@ -290,12 +290,183 @@ pub(crate) fn generated_files_digest(files: &[GeneratedFile]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn plan_cache_root() -> PathBuf {
-    std::env::temp_dir().join(".universal-cache")
+/// Name of the persistent cache directory inside the platform temporary
+/// directory.
+const PERSISTENT_CACHE_DIRECTORY: &str = ".universal-cache";
+
+/// Path the persistent caches would use, whether or not it is trusted.
+fn plan_cache_candidate() -> PathBuf {
+    std::env::temp_dir().join(PERSISTENT_CACHE_DIRECTORY)
 }
 
-fn plan_cache_entries_root() -> PathBuf {
-    plan_cache_root().join("v1")
+/// Root of the persistent caches (plan, module output and per-file entries),
+/// or `None` when the shared directory cannot be trusted.
+///
+/// The directory lives under the platform temporary directory so that every
+/// process of the same user reuses the same entries, but it is used only when
+/// it is a real directory private to this user: no symlink or junction, no
+/// group/other access, and writable by this process. A local attacker who
+/// pre-creates the path makes the persistent caches unavailable instead of
+/// having their content trusted.
+pub fn persistent_cache_root() -> Option<PathBuf> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = plan_cache_candidate();
+        prepare_private_cache_directory(&root).then_some(root)
+    })
+    .clone()
+}
+
+/// Validates the shared cache directory, creating it when absent.
+///
+/// Returns false when the path is a link (or any non-directory), is accessible
+/// by other users, or is not writable by this process, in which case callers
+/// must bypass the persistent caches instead of reading or writing there.
+fn prepare_private_cache_directory(root: &Path) -> bool {
+    // `symlink_metadata` never follows the final component: a link planted at
+    // the cache root is seen as a link, not as its target.
+    match fs::symlink_metadata(root) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return false;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // `create_dir`, not `create_dir_all`: the temporary directory is
+            // the only parent and must already exist. On Unix the directory is
+            // created private from the start.
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(root)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(root);
+            if created.is_err() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    let Ok(metadata) = fs::symlink_metadata(root) else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Tightening to 0700 succeeds only for the owner (or root), so this
+        // also refuses a directory another user created.
+        if metadata.permissions().mode() & 0o077 != 0
+            && fs::set_permissions(root, fs::Permissions::from_mode(0o700)).is_err()
+        {
+            return false;
+        }
+        let Ok(metadata) = fs::symlink_metadata(root) else {
+            return false;
+        };
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // `is_symlink` does not report every reparse point (a junction is a
+        // directory reparse point), so also require the path to resolve to
+        // itself.
+        let Ok(canonical) = root.canonicalize() else {
+            return false;
+        };
+        if !same_windows_path(&canonical, root) {
+            return false;
+        }
+    }
+    // Ownership probe: a directory owned by another user refuses the write
+    // even when its mode claims otherwise, so this distinguishes "ours" from
+    // "pre-created by someone else" without needing the current uid.
+    let probe = root.join(format!(
+        ".ownership-probe-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest.to_string(),
+            None => text,
+        }
+    }
+    normalize(left) == normalize(right)
+}
+
+/// Writes cache metadata atomically without following a link at the
+/// destination: the bytes go to a fresh `create_new` temporary file in the
+/// same directory and are renamed over the destination. A symlink planted at
+/// the destination is replaced, never followed.
+pub(crate) fn write_cache_file_atomically(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache metadata path has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temporary = parent.join(format!(".cache-write-{}-{nonce}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match fs::rename(&temporary, destination) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::remove_file(destination)?;
+                fs::rename(&temporary, destination)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn plan_cache_root() -> Option<PathBuf> {
+    persistent_cache_root()
+}
+
+fn plan_cache_entries_root() -> Option<PathBuf> {
+    plan_cache_root().map(|root| root.join("v1"))
 }
 
 fn plan_cache_schema_path(root: &Path) -> PathBuf {
@@ -392,7 +563,7 @@ fn write_plan_cache_schema(root: &Path) -> std::io::Result<()> {
         "description": "UNIVERSAL persistent plan cache schema"
     }))
     .map_err(std::io::Error::other)?;
-    fs::write(plan_cache_schema_path(root), bytes)
+    write_cache_file_atomically(&plan_cache_schema_path(root), &bytes)
 }
 
 fn write_plan_cache_entry(cache_root: &Path, value: &serde_json::Value) -> std::io::Result<()> {
@@ -446,7 +617,18 @@ fn enforce_plan_cache_bounds(entries_root: &Path, max_entries: usize, max_bytes:
 
 /// Current state of the persistent plan cache.
 pub fn plan_cache_snapshot() -> PlanCacheSnapshot {
-    plan_cache_snapshot_at(&plan_cache_root())
+    match plan_cache_root() {
+        Some(root) => plan_cache_snapshot_at(&root),
+        None => PlanCacheSnapshot {
+            root: plan_cache_candidate().to_string_lossy().into_owned(),
+            schema_version: PLAN_CACHE_SCHEMA_VERSION,
+            schema_status: "unavailable".to_string(),
+            entries: 0,
+            bytes: 0,
+            max_entries: MAX_PLAN_CACHE_ENTRIES,
+            max_bytes: MAX_PLAN_CACHE_BYTES,
+        },
+    }
 }
 
 fn plan_cache_snapshot_at(root: &Path) -> PlanCacheSnapshot {
@@ -464,7 +646,10 @@ fn plan_cache_snapshot_at(root: &Path) -> PlanCacheSnapshot {
 
 /// Plan-cache entries in eviction order (oldest first), bounded by the scan limit.
 pub fn plan_cache_entries() -> Vec<PlanCacheEntryInfo> {
-    scan_plan_cache_entries(&plan_cache_entries_root())
+    let Some(entries_root) = plan_cache_entries_root() else {
+        return Vec::new();
+    };
+    scan_plan_cache_entries(&entries_root)
         .into_iter()
         .map(|(path, bytes, modified_unix_seconds)| PlanCacheEntryInfo {
             plan_id: path
@@ -479,7 +664,13 @@ pub fn plan_cache_entries() -> Vec<PlanCacheEntryInfo> {
 
 /// Removes the persistent plan cache. Returns the number of entries removed.
 pub fn clear_plan_cache() -> Result<usize, ApplicationError> {
-    clear_plan_cache_at(&plan_cache_root())
+    match plan_cache_root() {
+        Some(root) => clear_plan_cache_at(&root),
+        None => Err(ApplicationError::UnsafeOutput(
+            "refusing to clear a cache directory that is not private to the current user"
+                .to_string(),
+        )),
+    }
 }
 
 fn clear_plan_cache_at(root: &Path) -> Result<usize, ApplicationError> {
@@ -2739,12 +2930,30 @@ impl UniversalApplication {
             dependency_mappings,
         };
         let persistent_root = plan_cache_root();
-        let schema_status = migrate_plan_cache_schema(&persistent_root);
-        let cache_root = plan_cache_entries_root().join(&plan.plan_id);
-        let cache_file = cache_root.join("plan.json");
         let mut plan = plan;
         let expected_cache_value = serde_json::to_value(&plan)
             .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?;
+        let Some(persistent_root) = persistent_root else {
+            // The shared cache path is a link, is not private to this user, or
+            // is not writable: bypass every persistent cache level instead of
+            // trusting pre-created state.
+            plan.cache_status = "unavailable".to_string();
+            plan.diagnostics.push(Diagnostic {
+                code: "cache-untrusted".to_string(),
+                severity: Severity::Warning,
+                stage: "planning".to_string(),
+                message: "The persistent cache directory is not private to the current user; the cache was bypassed.".to_string(),
+                remediation: Some(
+                    "Remove the shared cache directory or restrict it to the current user."
+                        .to_string(),
+                ),
+            });
+            CacheCounters::record(&PLAN_CACHE_COUNTERS.bypassed);
+            return Ok(Envelope::success("planned", plan));
+        };
+        let schema_status = migrate_plan_cache_schema(&persistent_root);
+        let cache_root = persistent_root.join("v1").join(&plan.plan_id);
+        let cache_file = cache_root.join("plan.json");
         let (cached, invalid_cache) = if schema_status == "future" {
             plan.cache_status = "unavailable".to_string();
             plan.diagnostics.push(Diagnostic {
@@ -2799,7 +3008,7 @@ impl UniversalApplication {
                     plan.cache_status = "miss".to_string();
                     CacheCounters::record(&PLAN_CACHE_COUNTERS.misses);
                     let evicted = enforce_plan_cache_bounds(
-                        &plan_cache_entries_root(),
+                        &persistent_root.join("v1"),
                         MAX_PLAN_CACHE_ENTRIES,
                         MAX_PLAN_CACHE_BYTES,
                     );
@@ -5032,5 +5241,75 @@ mod tests {
         assert_eq!(clear_plan_cache_at(&root).unwrap(), 3);
         assert_eq!(plan_cache_snapshot_at(&root).entries, 0);
         assert_eq!(clear_plan_cache_at(&root).unwrap(), 0);
+    }
+
+    #[test]
+    fn shared_cache_directory_must_be_private_and_unlinked() {
+        let root = temp_dir();
+        let cache = root.join("cache");
+
+        // Absent: created and accepted. Existing: reused, so separate
+        // processes share entries.
+        assert!(prepare_private_cache_directory(&cache));
+        assert!(cache.is_dir());
+        assert!(prepare_private_cache_directory(&cache));
+
+        // A non-directory is refused instead of being replaced.
+        let file = root.join("file-cache");
+        fs::write(&file, b"not a directory").unwrap();
+        assert!(!prepare_private_cache_directory(&file));
+        assert_eq!(fs::read(&file).unwrap(), b"not a directory");
+
+        // A link is refused even when its target is a valid private directory.
+        let link = root.join("linked-cache");
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&cache, &link).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_dir(&cache, &link).is_ok();
+        if created {
+            assert!(!prepare_private_cache_directory(&link));
+        }
+
+        // Group/other access is tightened when the directory is ours.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(prepare_private_cache_directory(&cache));
+            assert_eq!(
+                fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_metadata_writes_never_follow_a_planted_link() {
+        let root = temp_dir();
+        let cache = root.join("cache");
+        fs::create_dir(&cache).unwrap();
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"precious").unwrap();
+        let metadata = cache.join("schema.json");
+        #[cfg(unix)]
+        let planted = std::os::unix::fs::symlink(&victim, &metadata).is_ok();
+        #[cfg(windows)]
+        let planted = std::os::windows::fs::symlink_file(&victim, &metadata).is_ok();
+        if planted {
+            write_cache_file_atomically(&metadata, b"{\"schema_version\":1}").unwrap();
+            // The link was replaced; its target was never written through.
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+            assert_eq!(
+                fs::read_to_string(&metadata).unwrap(),
+                "{\"schema_version\":1}"
+            );
+            assert!(!fs::symlink_metadata(&metadata)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

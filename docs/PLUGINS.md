@@ -19,7 +19,12 @@ The API is pre-1.0 and may change. The compile-time API remains the in-process e
 
 ## Dynamic plugins
 
-`universal-plugin-runtime` implements process-isolated dynamic plugins. A plugin is a directory bundle containing `plugin.json` and an executable entrypoint. The host never links plugin code into the UNIVERSAL process: it spawns the entrypoint as a child process, speaks a bounded newline-delimited JSON protocol (1 MiB messages, 30 s default request timeout), clears the inherited environment except a minimal platform set, runs the child in an empty sandbox directory, validates every manifest and output path, and terminates the child on timeout or protocol violation. This is process isolation, not an OS-level security sandbox: an installed executable runs with the permissions of the user who launched UNIVERSAL, so installation is explicit and manifests declare `third_party` trust.
+`universal-plugin-runtime` implements dynamic plugins as directory bundles containing `plugin.json` and an entrypoint. Two bundle shapes are supported and share the same manifest, path, protocol and identity validation:
+
+- **Native executable** (the default): the host never links plugin code into the UNIVERSAL process. It spawns the entrypoint as a child process, speaks a bounded newline-delimited JSON protocol over stdio (1 MiB messages, 30 s default request timeout), clears the inherited environment except a minimal platform set, runs the child in an empty sandbox directory, validates every manifest and output path, and terminates the child on timeout or protocol violation. This is process isolation, not an OS-level security sandbox: an installed executable runs with the permissions of the user who launched UNIVERSAL. Native plugins are **TRUSTED/UNSANDBOXED**.
+- **WASI module**: an entrypoint ending in `.wasm` is hosted in-process by wasmtime with WASI p1 instead of being spawned. Only the plugin's own bundle directory is preopened, read-only, at guest path `/`; the environment and argument list are empty; TCP, UDP and IP name lookup are disabled; and the only linked host functions are WASI p1, which has no process-spawning interface. Each request runs in a fresh instance bounded by fuel (default 10 billion instruction units), linear memory (default 256 MiB), a wall-clock timeout (default 30 s) and the same 1 MiB message limit. WASI plugins are **SANDBOXED** while they actually run under wasmtime.
+
+The entrypoint path decides the shape: a `.wasm` entrypoint is the WASI shape (its WebAssembly header is validated at install and discovery time), every other entrypoint stays a native process plugin. `universal_plugin_runtime::PluginRunner` opens either shape from an installed bundle and reports its trust level through `PluginTrust`; `PluginProcess` remains the native path and always reports `TRUSTED/UNSANDBOXED`.
 
 Manifests may name seven kinds, but only four are dispatched by the product pipeline: language frontends, target backends, dependency mappers and validators. Framework frontends, build providers and formatter providers are accepted for installation/introspection and supported by the compile-time API/conformance crate only; see the provider deferral below. Manifests may request only `filesystem = "none"` and no network or process permissions; anything else is rejected. Bundles are capped at 64 MiB and 4096 files, may not contain symlinks or junctions, and are installed atomically into the user-scoped plugin store (`universal/plugins-v1` under the platform state directory). A manifest may carry an optional Ed25519 `signature`; when present it is verified at install and load time, and a `.trust.json` policy can require one (see the trust model below).
 
@@ -83,12 +88,12 @@ Both policies are enforced by the optional `.trust.json` file in the plugin stor
 - With no policy file, installation is permissive (the default, and a recorded residual risk): unsigned bundles are accepted, and a present signature is still verified cryptographically but its key is not authenticated.
 - `plugins` entries pin bundle digests. Once the object is non-empty, every install or replace must name a listed plugin and match one of its pinned digests. Unlisted plugins and mismatched digests are refused before staging.
 - `require_signatures = true` refuses any bundle without a valid signature by a trusted key. A policy that requires signatures but lists no `trusted_keys` is rejected when the store opens, rather than silently accepting nothing.
-- `trusted_keys` maps a key id to its public key; the key id must equal the SHA-256 of the public key. When the list is non-empty, a signature by an unlisted key is refused.
+- `trusted_keys` maps a key id to its public key; the key id must equal the SHA-256 of the public key. A non-empty list is a signature requirement by itself: an unsigned bundle is refused even without `require_signatures`, and a signature by an unlisted key is refused.
 - `plugins.<id>.keys` narrows one plugin to specific trusted keys and makes a signature mandatory for that plugin even without the global flag.
 - `PluginStore::verify_installed` recomputes an installed bundle's digest and re-checks the policy, so post-install substitution is detectable.
 - `PluginStore::discover`, which every load and dispatch path uses, enforces the policy again. A bundle tampered with after installation is therefore refused when it is loaded, not only when it was installed.
 - A rollback target is checked against the current policy before it is restored.
-- The policy file is read when the plugin store is opened; a long-running process keeps the policy it loaded until it reopens the store.
+- The policy file is read when the plugin store is opened; a long-running process keeps the policy it loaded until it reopens the store. Only a truly absent policy file is permissive: a link (including a dangling one), a directory or unreadable JSON at `.trust.json` makes opening the store fail closed.
 - Pin a digest and a key only after reviewing them. Multiple digests allow a deliberate upgrade window; remove old pins afterwards.
 
 What a signature proves: the signature was produced by the private key matching `public_key` over the exact signing digest, and `key_id` names that public key. What it does not prove: that the key belongs to the publisher you intended (that is the policy's `trusted_keys` decision), that the bundle is safe or sandboxed, that the plugin process is confined, or that the key was never stolen. There is no revocation or transparency log; removing a key from the policy is the only revocation, and it affects future loads only. The permissive default remains the main residual risk: without a policy, authenticity is not established.
@@ -142,13 +147,17 @@ with the filesystem, network and process rights of the invoking user.
 Manifest permission fields are declarations checked by the host, not kernel
 restrictions.
 
-WASI/WASM sandboxing (for example Wasmtime with preopened directories, no
-network, no process spawning, and fuel/memory/time limits) was evaluated and is
-deferred. It needs new dependencies (`wasmtime`, `wasmtime-wasi`), a new bundle
-format and host functions, and changes to CLI dispatch. The exact dependency
-request and the risk decision are recorded in
-[`THREAT-MODEL.md`](THREAT-MODEL.md). Do not claim that plugins are sandboxed
-until OS-enforced isolation is actually configured and tested.
+WASI plugins (`.wasm` entrypoints) are **SANDBOXED** while hosted by
+`WasiPlugin`/`PluginRunner`: wasmtime executes the module in-process under WASI
+p1 with only the plugin's own bundle directory preopened read-only, an empty
+environment and argument list, TCP/UDP/IP-name-lookup disabled, and a host-call
+surface that has no process-spawning interface. Fuel, linear memory, wall-clock
+time and the 1 MiB protocol limit bound every request. This is a strong
+capability sandbox, not a formal proof: it relies on wasmtime's correctness, so
+a runtime vulnerability could still escape it. Installing a `.wasm` bundle does
+not sandbox anything by itself; the guarantee applies when the plugin actually
+runs through the WASI runner, which is what `PluginTrust::Sandboxed` reports.
+The native process path is unchanged and is never described as sandboxed.
 
 Bundle integrity: `universal_plugin_runtime::bundle_fingerprint` (and
 `InstalledPlugin::fingerprint`) computes a SHA-256 identity over the installed

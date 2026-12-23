@@ -1,19 +1,27 @@
-//! Process-isolated dynamic plugin runtime.
+//! Dynamic plugin runtime: process-isolated native plugins and in-process WASI
+//! sandboxed plugins.
 //!
-//! Plugins are separate executables speaking a bounded newline-delimited JSON
-//! protocol over stdio. The host never links plugin code into its own process,
-//! validates every manifest and generated path, clears the plugin environment,
-//! runs the plugin in an empty sandbox directory, and enforces message-size and
-//! request-time limits. This is process isolation, not an OS-level security
-//! sandbox: installed plugin executables still run with the permissions of the
-//! user who launched UNIVERSAL, which is why installation is explicit and
-//! trust is recorded in the manifest.
+//! Every plugin speaks the same bounded newline-delimited JSON protocol over
+//! stdio, and the host validates every manifest and generated path for both
+//! shapes. A bundle whose entrypoint is a `.wasm` module runs inside wasmtime
+//! with WASI: only the plugin's own bundle directory is preopened (read-only),
+//! the environment is empty, network and process spawning are unavailable, and
+//! fuel, memory and wall-clock limits bound each request. Those WASI plugins
+//! are marked [`PluginTrust::Sandboxed`].
+//!
+//! Any other entrypoint is a native executable spawned as a separate process.
+//! The host never links native plugin code into its own process, clears the
+//! plugin environment, runs it in an empty sandbox directory, and enforces
+//! message-size and request-time limits. That is process isolation, not an
+//! OS-level security sandbox: native plugins still run with the permissions of
+//! the user who launched UNIVERSAL and are marked
+//! [`PluginTrust::TrustedUnsandboxed`].
 
 use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +29,10 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use universal_plugin_api::PluginSignature;
+use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::preview1::{self, WasiP1Ctx};
+use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
 
 pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -49,10 +61,16 @@ pub enum PluginRuntimeError {
     Unsupported(String),
     Protocol(String),
     Timeout(Duration),
-    Plugin { kind: String, message: String },
+    Plugin {
+        kind: String,
+        message: String,
+    },
     AlreadyInstalled(String),
     NotFound(String),
     Untrusted(String),
+    /// The WASI sandbox could not be configured, or the plugin exceeded one of
+    /// its enforced sandbox limits (CPU fuel or memory).
+    Sandbox(String),
 }
 
 impl std::fmt::Display for PluginRuntimeError {
@@ -79,6 +97,7 @@ impl std::fmt::Display for PluginRuntimeError {
             }
             Self::NotFound(id) => write!(formatter, "plugin `{id}` is not installed"),
             Self::Untrusted(message) => write!(formatter, "untrusted plugin: {message}"),
+            Self::Sandbox(message) => write!(formatter, "WASI plugin sandbox: {message}"),
         }
     }
 }
@@ -367,6 +386,58 @@ fn checked_directory(path: &Path) -> Result<bool, PluginRuntimeError> {
     }
 }
 
+/// Magic bytes and version of a WebAssembly 1.0 binary module (`\0asm` + 1).
+pub const WASM_MODULE_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+/// How a plugin bundle's entrypoint is executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginEntrypointKind {
+    /// A native executable run as a child process (TRUSTED/UNSANDBOXED).
+    Native,
+    /// A WebAssembly module hosted in-process by wasmtime under WASI
+    /// (SANDBOXED).
+    Wasi,
+}
+
+impl PluginEntrypointKind {
+    pub fn is_wasi(self) -> bool {
+        matches!(self, Self::Wasi)
+    }
+}
+
+/// Classify a bundle entrypoint by its bundle-relative path. A `.wasm`
+/// entrypoint is the only sandboxed bundle shape; every other entrypoint stays
+/// a native process plugin.
+pub fn classify_entrypoint(entrypoint: &str) -> PluginEntrypointKind {
+    if entrypoint.to_ascii_lowercase().ends_with(".wasm") {
+        PluginEntrypointKind::Wasi
+    } else {
+        PluginEntrypointKind::Native
+    }
+}
+
+/// A `.wasm` entrypoint must actually be a WebAssembly binary module. The
+/// check is cheap (header only), runs at install and discovery time, and
+/// refuses a native executable that merely has a `.wasm` name.
+fn validate_entrypoint_module(entrypoint: &Path, relative: &str) -> Result<(), PluginRuntimeError> {
+    if classify_entrypoint(relative) != PluginEntrypointKind::Wasi {
+        return Ok(());
+    }
+    let mut header = [0u8; WASM_MODULE_HEADER.len()];
+    let mut file = std::fs::File::open(entrypoint)?;
+    file.read_exact(&mut header).map_err(|_| {
+        PluginRuntimeError::InvalidManifest(format!(
+            "WASI entrypoint `{relative}` is too short to be a WebAssembly module"
+        ))
+    })?;
+    if header != WASM_MODULE_HEADER {
+        return Err(PluginRuntimeError::InvalidManifest(format!(
+            "WASI entrypoint `{relative}` is not a WebAssembly binary module"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledPlugin {
     pub manifest: DynamicPluginManifest,
@@ -377,6 +448,16 @@ impl InstalledPlugin {
     pub fn entrypoint(&self) -> PathBuf {
         self.directory
             .join(self.manifest.entrypoint.replace('\\', "/"))
+    }
+
+    /// Execution shape declared by the entrypoint path: a `.wasm` entrypoint is
+    /// a WASI plugin, everything else is a native process plugin.
+    ///
+    /// This is a shape discriminator, not a trust claim by itself: a WASI
+    /// plugin is only marked sandboxed while it actually runs through
+    /// [`WasiPlugin`]/[`PluginRunner`].
+    pub fn entrypoint_kind(&self) -> PluginEntrypointKind {
+        classify_entrypoint(&self.manifest.entrypoint)
     }
 }
 
@@ -519,7 +600,9 @@ struct PluginTrustEntry {
 ///
 /// An empty policy is permissive (the default) and is a recorded residual
 /// risk. `require_signatures` makes missing signatures fail closed, and any
-/// listed `trusted_keys` make a signature by an unlisted key fail closed.
+/// listed `trusted_keys` require a valid signature from one of them (a
+/// non-empty key list is a signature requirement even without the flag) and
+/// make a signature by an unlisted key fail closed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginTrustPolicy {
     entries: BTreeMap<String, PluginTrustEntry>,
@@ -822,7 +905,9 @@ impl PluginTrustPolicy {
     /// A signature is always cryptographically verified when present, even
     /// under a permissive policy. It additionally has to be made by a trusted
     /// key when the policy lists keys, and it is mandatory when
-    /// `require_signatures` is set or the plugin entry restricts `keys`.
+    /// `require_signatures` is set, the plugin entry restricts `keys`, or the
+    /// policy lists any `trusted_keys` (listing a key expresses trust in
+    /// signed bundles, so an unsigned bundle is refused).
     pub fn verify_bundle(
         &self,
         id: &str,
@@ -833,7 +918,8 @@ impl PluginTrustPolicy {
         self.verify_digest(id, fingerprint)?;
         let entry = self.entries.get(id);
         let restricted_keys = entry.and_then(|entry| entry.keys.as_deref());
-        let signature_required = self.require_signatures || restricted_keys.is_some();
+        let signature_required =
+            self.require_signatures || restricted_keys.is_some() || !self.trusted_keys.is_empty();
         let Some(signature) = signature else {
             return if signature_required {
                 Err(PluginRuntimeError::Untrusted(format!(
@@ -890,10 +976,17 @@ impl PluginStore {
         }
         let root = root.canonicalize()?;
         let policy_path = root.join(TRUST_POLICY_FILE);
-        let trust = if policy_path.exists() {
-            PluginTrustPolicy::load(&policy_path)?
-        } else {
-            PluginTrustPolicy::default()
+        // Inspect the policy entry itself instead of `exists()`: `exists()`
+        // follows links and reports a dangling link as absent, which would
+        // silently fall back to the permissive default. Only a truly absent
+        // policy is permissive; anything present must load (and a link or
+        // directory is refused by `load`).
+        let trust = match std::fs::symlink_metadata(&policy_path) {
+            Ok(_) => PluginTrustPolicy::load(&policy_path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                PluginTrustPolicy::default()
+            }
+            Err(error) => return Err(error.into()),
         };
         Ok(Self { root, trust })
     }
@@ -933,6 +1026,7 @@ impl PluginStore {
                     manifest.id
                 )));
             }
+            validate_entrypoint_module(&entrypoint, &manifest.entrypoint)?;
             if plugins
                 .iter()
                 .any(|existing: &InstalledPlugin| existing.manifest.id == manifest.id)
@@ -987,6 +1081,7 @@ impl PluginStore {
                 manifest.entrypoint
             )));
         }
+        validate_entrypoint_module(&entrypoint, &manifest.entrypoint)?;
         let files = collect_bundle_files(&bundle)?;
         let source_identity = BundleIdentity::compute(&files, &manifest)?;
         self.trust.verify_bundle(
@@ -1304,7 +1399,58 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> std::io::Resul
     }
 }
 
+/// Encode one bounded protocol request line. Both the native process path and
+/// the WASI sandbox path use this, so the wire format cannot diverge.
+fn encode_request(
+    id: u64,
+    method: &str,
+    params: Option<&serde_json::Value>,
+) -> Result<Vec<u8>, PluginRuntimeError> {
+    let mut message = serde_json::json!({"id": id, "method": method});
+    if let Some(params) = params {
+        message["params"] = params.clone();
+    }
+    let mut line = serde_json::to_vec(&message)?;
+    line.push(b'\n');
+    if line.len() > MAX_PLUGIN_MESSAGE_BYTES {
+        return Err(PluginRuntimeError::Unsupported(format!(
+            "request exceeds the {MAX_PLUGIN_MESSAGE_BYTES}-byte message limit"
+        )));
+    }
+    Ok(line)
+}
+
+/// Interpret one parsed response object: `Ok(None)` for a response to another
+/// request id (ignored, as the protocol specifies), `Ok(Some(result))` for the
+/// matching response, and an error for plugin-reported errors or frames
+/// without a result.
+fn interpret_response(
+    value: serde_json::Value,
+    id: u64,
+) -> Result<Option<serde_json::Value>, PluginRuntimeError> {
+    if value["id"].as_u64() != Some(id) {
+        return Ok(None);
+    }
+    if let Some(error) = value.get("error") {
+        return Err(PluginRuntimeError::Plugin {
+            kind: error["kind"].as_str().unwrap_or("failed").to_string(),
+            message: error["message"]
+                .as_str()
+                .unwrap_or("plugin reported an error")
+                .to_string(),
+        });
+    }
+    value
+        .get("result")
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| PluginRuntimeError::Protocol("response has no result".to_string()))
+}
+
 /// A running plugin subprocess speaking the bounded JSON protocol.
+///
+/// Native entrypoints always run through this type. It is explicitly
+/// TRUSTED/UNSANDBOXED: see [`PluginProcess::trust`].
 pub struct PluginProcess {
     child: Arc<Mutex<Child>>,
     writer: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
@@ -1474,17 +1620,7 @@ impl PluginProcess {
     ) -> Result<serde_json::Value, PluginRuntimeError> {
         let id = self.next_id;
         self.next_id += 1;
-        let mut message = serde_json::json!({"id": id, "method": method});
-        if let Some(params) = params {
-            message["params"] = params.clone();
-        }
-        let mut line = serde_json::to_vec(&message)?;
-        line.push(b'\n');
-        if line.len() > MAX_PLUGIN_MESSAGE_BYTES {
-            return Err(PluginRuntimeError::Unsupported(format!(
-                "request exceeds the {MAX_PLUGIN_MESSAGE_BYTES}-byte message limit"
-            )));
-        }
+        let line = encode_request(id, method, params)?;
         let deadline = Instant::now() + self.timeout;
 
         // Discard write results left over from an earlier timed-out request so
@@ -1543,22 +1679,19 @@ impl PluginProcess {
                             )));
                         }
                     };
-                    if value["id"].as_u64() != Some(id) {
-                        continue;
+                    match interpret_response(value, id) {
+                        Ok(Some(result)) => return Ok(result),
+                        // A response to another id is ignored while waiting.
+                        Ok(None) => continue,
+                        Err(error) => {
+                            // A desynchronized stream cannot answer again; a
+                            // plugin-reported error leaves the process usable.
+                            if matches!(error, PluginRuntimeError::Protocol(_)) {
+                                self.kill();
+                            }
+                            return Err(error);
+                        }
                     }
-                    if let Some(error) = value.get("error") {
-                        return Err(PluginRuntimeError::Plugin {
-                            kind: error["kind"].as_str().unwrap_or("failed").to_string(),
-                            message: error["message"]
-                                .as_str()
-                                .unwrap_or("plugin reported an error")
-                                .to_string(),
-                        });
-                    }
-                    return value.get("result").cloned().ok_or_else(|| {
-                        self.kill();
-                        PluginRuntimeError::Protocol("response has no result".to_string())
-                    });
                 }
                 Ok(Err(error)) => {
                     // The reader stopped: the stream is desynchronized or the
@@ -1577,6 +1710,12 @@ impl PluginProcess {
                 }
             }
         }
+    }
+
+    /// Native plugins are trusted, explicitly installed code: the host
+    /// enforces process isolation, not an OS sandbox.
+    pub fn trust(&self) -> PluginTrust {
+        PluginTrust::TrustedUnsandboxed
     }
 
     pub fn shutdown(self) -> Result<(), PluginRuntimeError> {
@@ -1600,6 +1739,439 @@ impl Drop for PluginProcess {
             let _ = reader.join();
         }
         let _ = std::fs::remove_dir_all(&self.sandbox);
+    }
+}
+
+/// Trust level of a running plugin. Only a WASI plugin executed by
+/// [`WasiPlugin`] is ever reported as sandboxed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginTrust {
+    /// Native executable: process isolation and host-side validation only.
+    /// The plugin runs with the invoking user's filesystem, network and
+    /// process rights.
+    TrustedUnsandboxed,
+    /// WebAssembly module hosted in-process by wasmtime under WASI with a
+    /// read-only bundle preopen, no network, no process spawning and enforced
+    /// resource limits.
+    Sandboxed,
+}
+
+impl PluginTrust {
+    pub fn is_sandboxed(self) -> bool {
+        matches!(self, Self::Sandboxed)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrustedUnsandboxed => "TRUSTED/UNSANDBOXED",
+            Self::Sandboxed => "SANDBOXED (WASI)",
+        }
+    }
+}
+
+/// Default linear-memory limit for one WASI plugin request: 256 MiB.
+pub const DEFAULT_WASI_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Default CPU budget for one WASI plugin request, in wasmtime fuel units.
+/// Fuel is a deterministic instruction count, so the bound does not depend on
+/// machine speed; the wall-clock timeout is an independent second bound.
+pub const DEFAULT_WASI_FUEL: u64 = 10_000_000_000;
+
+/// Guest path where a WASI plugin's own bundle directory is preopened. The
+/// preopen is read-only, so the guest sees its bundle at `/` and nothing else.
+pub const WASI_BUNDLE_GUEST_PATH: &str = "/";
+
+/// Enforced resource limits for one WASI plugin request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasiSandboxLimits {
+    /// Maximum linear memory in bytes for one request.
+    pub memory_bytes: usize,
+    /// Maximum wasmtime fuel (roughly one unit per wasm instruction) for one
+    /// request.
+    pub fuel: u64,
+    /// Maximum wall-clock time for one request, covering instantiation and
+    /// execution.
+    pub timeout: Duration,
+}
+
+impl Default for WasiSandboxLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: DEFAULT_WASI_MEMORY_LIMIT,
+            fuel: DEFAULT_WASI_FUEL,
+            timeout: DEFAULT_PLUGIN_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+impl WasiSandboxLimits {
+    /// Zero limits would disable enforcement, so they are refused instead.
+    pub fn validate(&self) -> Result<(), PluginRuntimeError> {
+        if self.memory_bytes == 0 {
+            return Err(PluginRuntimeError::Sandbox(
+                "memory limit must be greater than zero".to_string(),
+            ));
+        }
+        if self.fuel == 0 {
+            return Err(PluginRuntimeError::Sandbox(
+                "fuel limit must be greater than zero".to_string(),
+            ));
+        }
+        if self.timeout.is_zero() {
+            return Err(PluginRuntimeError::Sandbox(
+                "timeout must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Store data for one WASI plugin instance: the WASI context plus the memory
+/// limiter the store enforces on it.
+struct WasiStore {
+    wasi: WasiP1Ctx,
+    limits: StoreLimits,
+}
+
+/// One request's worth of WASI output is bounded like a native response line,
+/// plus one byte so an over-limit write is always detectable.
+const WASI_OUTPUT_LIMIT: usize = MAX_PLUGIN_LINE_BYTES + 1;
+
+fn map_wasi_error(
+    error: wasmtime::Error,
+    limits: &WasiSandboxLimits,
+    context: &str,
+) -> PluginRuntimeError {
+    if let Some(trap) = error.downcast_ref::<Trap>() {
+        match trap {
+            Trap::Interrupt => return PluginRuntimeError::Timeout(limits.timeout),
+            Trap::OutOfFuel => {
+                return PluginRuntimeError::Sandbox(format!(
+                    "plugin exceeded its {}-fuel CPU limit",
+                    limits.fuel
+                ))
+            }
+            _ => {}
+        }
+    }
+    let message = error.to_string();
+    if message.contains("MemoryOutputPipe") {
+        return PluginRuntimeError::Protocol(format!(
+            "response exceeds the {MAX_PLUGIN_MESSAGE_BYTES}-byte message limit"
+        ));
+    }
+    if message.contains("forcing trap when growing memory")
+        || message.contains("memory minimum size")
+    {
+        return PluginRuntimeError::Sandbox(format!(
+            "plugin exceeded its {}-byte memory limit",
+            limits.memory_bytes
+        ));
+    }
+    PluginRuntimeError::Sandbox(format!("{context}: {message}"))
+}
+
+/// In-process WASI plugin hosted by wasmtime.
+///
+/// Every [`WasiPlugin::request`] instantiates a fresh WASI context and module
+/// instance: the guest reads exactly one bounded request from stdin (then
+/// EOF), its stdout is bounded, stderr is discarded, and it can reach only the
+/// preopened bundle directory, read-only. The environment and argument list
+/// are empty, TCP/UDP/name lookup are disabled, and no process-spawning host
+/// function exists. CPU is bounded by fuel, memory by a store limit and
+/// wall-clock time by an epoch-interrupting watchdog thread.
+///
+/// Because each request is a fresh instance, a WASI plugin must not rely on
+/// in-memory state persisting across requests; all state has to travel in the
+/// request/response protocol.
+pub struct WasiPlugin {
+    engine: Engine,
+    module: Module,
+    bundle: PathBuf,
+    limits: WasiSandboxLimits,
+    linker: Linker<WasiStore>,
+    next_id: u64,
+}
+
+impl std::fmt::Debug for WasiPlugin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WasiPlugin")
+            .field("bundle", &self.bundle)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WasiPlugin {
+    /// Compile a WASI plugin module. `bundle` is the plugin's bundle
+    /// directory; it is the only directory the guest can ever see, read-only.
+    pub fn load(
+        module: &Path,
+        bundle: &Path,
+        limits: WasiSandboxLimits,
+    ) -> Result<Self, PluginRuntimeError> {
+        limits.validate()?;
+        let module_path = module.canonicalize()?;
+        if !module_path.is_file() {
+            return Err(PluginRuntimeError::InvalidManifest(format!(
+                "WASI plugin module is not a regular file: {}",
+                module_path.display()
+            )));
+        }
+        let bundle = bundle.canonicalize()?;
+        if !bundle.is_dir() {
+            return Err(PluginRuntimeError::InvalidManifest(format!(
+                "WASI plugin bundle is not a directory: {}",
+                bundle.display()
+            )));
+        }
+        if !module_path.starts_with(&bundle) {
+            return Err(PluginRuntimeError::InvalidManifest(format!(
+                "WASI plugin module {} is outside its bundle {}",
+                module_path.display(),
+                bundle.display()
+            )));
+        }
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        config.epoch_interruption(true);
+        config.wasm_backtrace(false);
+        let engine = Engine::new(&config).map_err(|error| {
+            PluginRuntimeError::Sandbox(format!("could not configure the WASI engine: {error}"))
+        })?;
+        let module = Module::from_file(&engine, &module_path).map_err(|error| {
+            PluginRuntimeError::Sandbox(format!("WASI plugin module is invalid: {error}"))
+        })?;
+        match module.get_export("_start") {
+            Some(wasmtime::ExternType::Func(function))
+                if function.params().count() == 0 && function.results().count() == 0 => {}
+            _ => {
+                return Err(PluginRuntimeError::Sandbox(
+                    "WASI plugin must export `_start` with no parameters and no results"
+                        .to_string(),
+                ))
+            }
+        }
+        let mut linker: Linker<WasiStore> = Linker::new(&engine);
+        preview1::add_to_linker_sync(&mut linker, |store| &mut store.wasi).map_err(|error| {
+            PluginRuntimeError::Sandbox(format!("could not link WASI functions: {error}"))
+        })?;
+        Ok(Self {
+            engine,
+            module,
+            bundle,
+            limits,
+            linker,
+            next_id: 1,
+        })
+    }
+
+    pub fn limits(&self) -> &WasiSandboxLimits {
+        &self.limits
+    }
+
+    /// The only host directory the guest can see, read-only.
+    pub fn bundle(&self) -> &Path {
+        &self.bundle
+    }
+
+    /// A WASI plugin executing here is sandboxed by construction; this value is
+    /// never reported for a native process plugin.
+    pub fn trust(&self) -> PluginTrust {
+        PluginTrust::Sandboxed
+    }
+
+    pub fn request(
+        &mut self,
+        method: &str,
+        params: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, PluginRuntimeError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = encode_request(id, method, params)?;
+
+        let stdin = MemoryInputPipe::new(request);
+        let stdout = MemoryOutputPipe::new(WASI_OUTPUT_LIMIT);
+        let mut wasi = WasiCtxBuilder::new();
+        wasi.stdin(stdin);
+        wasi.stdout(stdout.clone());
+        // stderr keeps the default empty sink, matching the native path's
+        // Stdio::null(). No inherit_env/inherit_args/inherit_network call is
+        // ever made: the guest starts with an empty environment and argument
+        // list, and network access is explicitly disabled.
+        wasi.allow_ip_name_lookup(false)
+            .allow_tcp(false)
+            .allow_udp(false);
+        wasi.preopened_dir(
+            &self.bundle,
+            WASI_BUNDLE_GUEST_PATH,
+            DirPerms::READ,
+            FilePerms::READ,
+        )
+        .map_err(|error| {
+            PluginRuntimeError::Sandbox(format!("could not preopen the plugin bundle: {error}"))
+        })?;
+
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.limits.memory_bytes)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = Store::new(
+            &self.engine,
+            WasiStore {
+                wasi: wasi.build_p1(),
+                limits,
+            },
+        );
+        store.limiter(|state| &mut state.limits);
+        store.set_fuel(self.limits.fuel).map_err(|error| {
+            PluginRuntimeError::Sandbox(format!("could not set the fuel limit: {error}"))
+        })?;
+        store.set_epoch_deadline(1);
+
+        // The watchdog increments the engine epoch once the deadline passes,
+        // which traps the guest at its next epoch check. It starts before
+        // instantiation so a module start section is covered by the timeout.
+        let engine = self.engine.clone();
+        let timeout = self.limits.timeout;
+        let (cancelled, cancel) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::Builder::new()
+            .name("universal-wasi-watchdog".to_string())
+            .spawn(move || {
+                if cancel.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+                    engine.increment_epoch();
+                }
+            })?;
+
+        let outcome = (|| -> Result<(), PluginRuntimeError> {
+            let instance = self
+                .linker
+                .instantiate(&mut store, &self.module)
+                .map_err(|error| {
+                    map_wasi_error(error, &self.limits, "could not instantiate the WASI plugin")
+                })?;
+            let start = instance
+                .get_typed_func::<(), ()>(&mut store, "_start")
+                .map_err(|error| {
+                    PluginRuntimeError::Sandbox(format!(
+                        "WASI plugin has no valid `_start` export: {error}"
+                    ))
+                })?;
+            match start.call(&mut store, ()) {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if error
+                        .downcast_ref::<I32Exit>()
+                        .is_some_and(|exit| exit.0 == 0) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(map_wasi_error(error, &self.limits, "plugin trapped")),
+            }
+        })();
+        let _ = cancelled.send(());
+        let _ = watchdog.join();
+        outcome?;
+
+        parse_wasi_response(&stdout.contents(), id)
+    }
+}
+
+/// Interpret the bounded stdout of one WASI plugin instance with exactly the
+/// framing rules of the native process path.
+fn parse_wasi_response(output: &[u8], id: u64) -> Result<serde_json::Value, PluginRuntimeError> {
+    let mut reader = BufReader::new(output);
+    loop {
+        match read_bounded_line(&mut reader, MAX_PLUGIN_LINE_BYTES) {
+            Ok(None) => {
+                return Err(PluginRuntimeError::Protocol(
+                    "plugin closed its output".to_string(),
+                ))
+            }
+            Ok(Some(line)) => {
+                let line = String::from_utf8(line).map_err(|_| {
+                    PluginRuntimeError::Protocol("plugin output is not valid UTF-8".to_string())
+                })?;
+                let value: serde_json::Value = serde_json::from_str(&line).map_err(|error| {
+                    PluginRuntimeError::Protocol(format!("plugin sent malformed JSON: {error}"))
+                })?;
+                if let Some(result) = interpret_response(value, id)? {
+                    return Ok(result);
+                }
+            }
+            Err(error) => return Err(PluginRuntimeError::Protocol(error.to_string())),
+        }
+    }
+}
+
+/// One running plugin of either bundle shape, dispatched from an installed
+/// bundle's entrypoint.
+pub enum PluginRunner {
+    /// Native executable in a child process: TRUSTED/UNSANDBOXED.
+    Native(PluginProcess),
+    /// WebAssembly module in the WASI sandbox: SANDBOXED.
+    Wasi(WasiPlugin),
+}
+
+impl PluginRunner {
+    /// Open an installed plugin using the execution path its bundle shape
+    /// declares, with default sandbox limits.
+    pub fn open(plugin: &InstalledPlugin, timeout: Duration) -> Result<Self, PluginRuntimeError> {
+        Self::open_with_limits(
+            plugin,
+            WasiSandboxLimits {
+                timeout,
+                ..WasiSandboxLimits::default()
+            },
+        )
+    }
+
+    /// Open an installed plugin with explicit WASI sandbox limits. Native
+    /// plugins use only the timeout; they are never sandboxed.
+    pub fn open_with_limits(
+        plugin: &InstalledPlugin,
+        limits: WasiSandboxLimits,
+    ) -> Result<Self, PluginRuntimeError> {
+        match plugin.entrypoint_kind() {
+            PluginEntrypointKind::Native => Ok(Self::Native(PluginProcess::spawn(
+                &plugin.entrypoint(),
+                limits.timeout,
+            )?)),
+            PluginEntrypointKind::Wasi => Ok(Self::Wasi(WasiPlugin::load(
+                &plugin.entrypoint(),
+                &plugin.directory,
+                limits,
+            )?)),
+        }
+    }
+
+    pub fn request(
+        &mut self,
+        method: &str,
+        params: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, PluginRuntimeError> {
+        match self {
+            Self::Native(process) => process.request(method, params),
+            Self::Wasi(plugin) => plugin.request(method, params),
+        }
+    }
+
+    /// The trust level of the execution path actually in use.
+    pub fn trust(&self) -> PluginTrust {
+        match self {
+            Self::Native(_) => PluginTrust::TrustedUnsandboxed,
+            Self::Wasi(_) => PluginTrust::Sandboxed,
+        }
+    }
+
+    pub fn shutdown(self) -> Result<(), PluginRuntimeError> {
+        match self {
+            Self::Native(process) => process.shutdown(),
+            // A WASI plugin owns no child process or worker thread between
+            // requests; dropping it releases the compiled module.
+            Self::Wasi(_) => Ok(()),
+        }
     }
 }
 
