@@ -1003,7 +1003,7 @@ fn generate_sbom() -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
-        "serialNumber": sbom_serial_number(&lock_text),
+        "serialNumber": sbom_serial_number(lock_text),
         "version": 1,
         "metadata": {
             "component": {
