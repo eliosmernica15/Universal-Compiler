@@ -2,9 +2,11 @@ use ed25519_dalek::{Signer, SigningKey};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use universal_plugin_runtime::{
-    bundle_fingerprint, bundle_signing_digest, plugin_signature_payload, signature_key_id,
-    verify_plugin_signature, DynamicPluginManifest, PluginProcess, PluginRuntimeError,
-    PluginSignature, PluginStore, DEFAULT_PLUGIN_REQUEST_TIMEOUT, MAX_PLUGIN_MESSAGE_BYTES,
+    bundle_fingerprint, bundle_signing_digest, classify_entrypoint, plugin_signature_payload,
+    signature_key_id, verify_plugin_signature, DynamicPluginManifest, PluginEntrypointKind,
+    PluginProcess, PluginRunner, PluginRuntimeError, PluginSignature, PluginStore, PluginTrust,
+    WasiPlugin, WasiSandboxLimits, DEFAULT_PLUGIN_REQUEST_TIMEOUT, DEFAULT_WASI_FUEL,
+    DEFAULT_WASI_MEMORY_LIMIT, MAX_PLUGIN_MESSAGE_BYTES, WASM_MODULE_HEADER,
 };
 
 fn temporary_root() -> PathBuf {
@@ -880,6 +882,41 @@ fn missing_signature_is_rejected_under_a_strict_policy_and_accepted_by_default()
 }
 
 #[test]
+fn trusted_keys_without_require_signatures_still_require_a_signature() {
+    let root = temporary_root();
+    let key = signing_key(7);
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    write_policy(
+        &store_root,
+        &serde_json::json!({
+            "schema_version": 1,
+            "trusted_keys": { key_id(&key): trusted_key_json(&key) }
+        }),
+    );
+    let store = PluginStore::open(store_root).unwrap();
+    assert!(!store.trust_policy().require_signatures());
+    assert!(store.trust_policy().trusted_key(&key_id(&key)).is_some());
+
+    // Listing a trusted key is a signature requirement on its own: an
+    // operator who names trusted publishers does not silently accept unsigned
+    // bundles.
+    let unsigned = write_bundle(&root, &manifest());
+    let error = store.install(&unsigned, false).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Untrusted(_)), "{error}");
+    assert!(error.to_string().contains("no signature"), "{error}");
+
+    // A valid signature by the trusted key is accepted.
+    let mut manifest = manifest();
+    let signed = write_named_bundle(&root, "signed", &manifest);
+    sign_bundle(&signed, &mut manifest, &key);
+    store.install(&signed, false).unwrap();
+    assert_eq!(store.discover().unwrap().len(), 1);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn per_plugin_key_restriction_requires_a_signature_without_a_global_strict_policy() {
     let root = temporary_root();
     let key = signing_key(7);
@@ -1129,6 +1166,61 @@ fn trust_policy_junctions_are_refused() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn dangling_trust_policy_link_fails_closed() {
+    let root = temporary_root();
+    let store_root = root.join("plugins");
+    let _store = PluginStore::open(store_root.clone()).unwrap();
+    let policy = store_root.join(".trust.json");
+
+    #[cfg(unix)]
+    let created = {
+        let moved_away = root.join("moved-away.json");
+        std::os::unix::fs::symlink(&moved_away, &policy).is_ok()
+    };
+    #[cfg(windows)]
+    let created = {
+        // A junction can be made without privileges; removing its target
+        // leaves the policy path dangling, like a moved configuration file.
+        let target = root.join("policy-target");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&policy)
+            .arg(&target)
+            .status()
+            .unwrap();
+        status.success() && std::fs::remove_dir(&target).is_ok()
+    };
+
+    if created {
+        // A policy that exists but cannot be read is an error, never the
+        // permissive default.
+        let error = PluginStore::open(store_root.clone()).unwrap_err();
+        assert!(
+            matches!(error, PluginRuntimeError::InvalidManifest(_)),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("must be a regular file"),
+            "{error}"
+        );
+
+        // Removing the dangling entry restores the documented default.
+        if cfg!(windows) {
+            std::fs::remove_dir(&policy).unwrap();
+        } else {
+            std::fs::remove_file(&policy).unwrap();
+        }
+        assert!(PluginStore::open(store_root)
+            .unwrap()
+            .trust_policy()
+            .is_empty());
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn version_history_junctions_are_refused_and_never_redirect_retention() {
@@ -1169,5 +1261,538 @@ fn version_history_junctions_are_refused_and_never_redirect_retention() {
     assert_eq!(store.discover().unwrap()[0].manifest.version, "0.2.0");
     assert_eq!(store.history("fixture-plugin").unwrap().len(), 1);
 
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// ---- WASI sandbox ----
+
+/// Source of a minimal WASI plugin. The test harness compiles it with plain
+/// `rustc --target wasm32-wasip1`, so it may only use the standard library.
+const WASI_FIXTURE_SOURCE: &str = r####"
+use std::io::{BufRead, Write};
+
+fn escape(value: &str) -> String {
+    let mut escaped = String::new();
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                escaped.push_str(&format!("\\u{:04x}", control as u32))
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn field(line: &str, name: &str) -> String {
+    let marker = format!("\"{name}\":");
+    let Some(start) = line.find(&marker) else {
+        return String::new();
+    };
+    let rest = &line[start + marker.len()..];
+    if let Some(rest) = rest.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("").to_string();
+    }
+    rest.chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect()
+}
+
+fn string_array(values: impl Iterator<Item = String>) -> String {
+    values
+        .map(|value| format!("\"{}\"", escape(&value)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn main() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let id = field(&line, "id");
+        let method = field(&line, "method");
+        let response = match method.as_str() {
+            "manifest" => format!(
+                r#"{{"id":{id},"result":{{"schema_version":1,"id":"wasi-fixture-plugin","protocol_version":1}}}}"#
+            ),
+            "probe" => {
+                let inside = std::fs::read_to_string("inside.txt").unwrap_or_default();
+                let outside_relative = std::fs::read_to_string("../outside.txt").is_err();
+                let outside_dotdot = std::fs::read_to_string("../../../../outside.txt").is_err();
+                let write_denied = std::fs::write("written.txt", b"x").is_err();
+                let listing = std::fs::read_dir("/")
+                    .map(|entries| {
+                        entries
+                            .filter_map(|entry| entry.ok())
+                            .map(|entry| entry.file_name().to_string_lossy().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let spawn_error = match std::process::Command::new("cmd").spawn() {
+                    Ok(_) => "spawned".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                let environment = std::env::vars().map(|(key, _)| key).collect::<Vec<_>>();
+                let arguments = std::env::args().collect::<Vec<_>>();
+                format!(
+                    r#"{{"id":{id},"result":{{"inside":"{}","outside_relative":{},"outside_dotdot":{},"write_denied":{},"listing":[{}],"spawn_error":"{}","environment":[{}],"arguments":[{}]}}}}"#,
+                    escape(&inside),
+                    outside_relative,
+                    outside_dotdot,
+                    write_denied,
+                    string_array(listing.into_iter()),
+                    escape(&spawn_error),
+                    string_array(environment.into_iter()),
+                    string_array(arguments.into_iter()),
+                )
+            }
+            "stress-memory" => {
+                let mut blocks: Vec<Vec<u8>> = Vec::new();
+                loop {
+                    blocks.push(vec![0u8; 1024 * 1024]);
+                }
+            }
+            "stress-cpu" => {
+                let mut counter: u64 = 0;
+                loop {
+                    counter = counter.wrapping_add(1);
+                    std::hint::black_box(counter);
+                }
+            }
+            other => format!(
+                r#"{{"id":{id},"error":{{"kind":"unsupported","message":"unknown method `{}`"}}}}"#,
+                escape(other)
+            ),
+        };
+        let _ = writeln!(stdout, "{response}");
+        let _ = stdout.flush();
+    }
+}
+"####;
+
+/// True when the optional `wasm32-wasip1` standard library is installed.
+fn wasi_target_installed() -> bool {
+    let Ok(output) = std::process::Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", "wasm32-wasip1"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let libdir = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Path::new(&libdir).is_dir()
+}
+
+/// Compile the embedded WASI fixture with plain rustc. Returns `None` when the
+/// optional target is not installed, keeping the suite green on hosts without
+/// it; install it with `rustup target add wasm32-wasip1`.
+fn compile_wasi_fixture(root: &Path) -> Option<PathBuf> {
+    if !wasi_target_installed() {
+        return None;
+    }
+    let source = root.join("wasi_fixture.rs");
+    std::fs::write(&source, WASI_FIXTURE_SOURCE).unwrap();
+    let wasm = root.join("wasi_fixture.wasm");
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--target",
+            "wasm32-wasip1",
+            "--edition",
+            "2021",
+            "-O",
+            "-C",
+            "panic=abort",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&wasm)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not compile the WASI fixture");
+    Some(wasm)
+}
+
+fn write_wasi_bundle(root: &Path, wasm: &Path) -> PathBuf {
+    let bundle = root.join("wasi-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let mut manifest = manifest();
+    manifest["id"] = serde_json::json!("wasi-fixture-plugin");
+    manifest["entrypoint"] = serde_json::json!("plugin.wasm");
+    std::fs::write(
+        bundle.join("plugin.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(wasm, bundle.join("plugin.wasm")).unwrap();
+    std::fs::write(bundle.join("inside.txt"), "bundle-visible").unwrap();
+    bundle
+}
+
+#[test]
+fn classifies_bundle_shapes_and_validates_sandbox_limits() {
+    assert_eq!(
+        classify_entrypoint("bin/fixture"),
+        PluginEntrypointKind::Native
+    );
+    assert_eq!(
+        classify_entrypoint("plugin.wasm"),
+        PluginEntrypointKind::Wasi
+    );
+    assert_eq!(
+        classify_entrypoint("bin/PLUGIN.WASM"),
+        PluginEntrypointKind::Wasi
+    );
+    assert_eq!(
+        classify_entrypoint("plugin.wasm.txt"),
+        PluginEntrypointKind::Native
+    );
+    assert!(!PluginEntrypointKind::Native.is_wasi());
+    assert!(PluginEntrypointKind::Wasi.is_wasi());
+
+    let limits = WasiSandboxLimits::default();
+    assert_eq!(limits.timeout, DEFAULT_PLUGIN_REQUEST_TIMEOUT);
+    assert_eq!(limits.memory_bytes, DEFAULT_WASI_MEMORY_LIMIT);
+    assert_eq!(limits.fuel, DEFAULT_WASI_FUEL);
+    limits.validate().unwrap();
+    // Zero limits would silently disable enforcement.
+    assert!(WasiSandboxLimits {
+        memory_bytes: 0,
+        ..limits.clone()
+    }
+    .validate()
+    .is_err());
+    assert!(WasiSandboxLimits {
+        fuel: 0,
+        ..limits.clone()
+    }
+    .validate()
+    .is_err());
+    assert!(WasiSandboxLimits {
+        timeout: Duration::ZERO,
+        ..limits
+    }
+    .validate()
+    .is_err());
+
+    assert!(!PluginTrust::TrustedUnsandboxed.is_sandboxed());
+    assert_eq!(
+        PluginTrust::TrustedUnsandboxed.label(),
+        "TRUSTED/UNSANDBOXED"
+    );
+    assert!(PluginTrust::Sandboxed.is_sandboxed());
+    assert_eq!(PluginTrust::Sandboxed.label(), "SANDBOXED (WASI)");
+}
+
+#[test]
+fn install_and_discovery_recognize_both_bundle_shapes() {
+    let root = temporary_root();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+
+    // A `.wasm` entrypoint is the WASI shape. The empty module is enough for
+    // install/discovery, which validate the module header only.
+    let mut wasi = manifest();
+    wasi["id"] = serde_json::json!("wasi-shape");
+    wasi["entrypoint"] = serde_json::json!("plugin.wasm");
+    let bundle = root.join("wasi-shape");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("plugin.json"),
+        serde_json::to_vec_pretty(&wasi).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(bundle.join("plugin.wasm"), WASM_MODULE_HEADER).unwrap();
+    let installed = store.install(&bundle, false).unwrap();
+    assert_eq!(installed.entrypoint_kind(), PluginEntrypointKind::Wasi);
+
+    // A native executable merely named `.wasm` is refused at install.
+    let mut mislabeled = manifest();
+    mislabeled["id"] = serde_json::json!("mislabeled");
+    mislabeled["entrypoint"] = serde_json::json!("plugin.wasm");
+    let bundle = root.join("mislabeled");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("plugin.json"),
+        serde_json::to_vec_pretty(&mislabeled).unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(fixture_executable(), bundle.join("plugin.wasm")).unwrap();
+    let error = store.install(&bundle, false).unwrap_err();
+    assert!(
+        matches!(error, PluginRuntimeError::InvalidManifest(_)),
+        "{error}"
+    );
+
+    // The native shape still installs and is never reported as sandboxed.
+    let bundle = write_named_bundle(&root, "native-shape", &manifest());
+    let installed = store.install(&bundle, false).unwrap();
+    assert_eq!(installed.entrypoint_kind(), PluginEntrypointKind::Native);
+    let mut runner = PluginRunner::open(&installed, DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+    assert_eq!(runner.trust(), PluginTrust::TrustedUnsandboxed);
+    assert_eq!(
+        runner.request("manifest", None).unwrap()["id"],
+        "fixture-plugin"
+    );
+    runner.shutdown().unwrap();
+
+    let discovered = store.discover().unwrap();
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(
+        discovered
+            .iter()
+            .find(|plugin| plugin.manifest.id == "wasi-shape")
+            .unwrap()
+            .entrypoint_kind(),
+        PluginEntrypointKind::Wasi
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wasi_loader_validates_bundle_membership_exports_and_limits() {
+    let root = temporary_root();
+    let bundle = root.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+
+    // The module must live inside the bundle it will be hosted with.
+    let outside = root.join("outside.wasm");
+    std::fs::write(&outside, WASM_MODULE_HEADER).unwrap();
+    let error = WasiPlugin::load(&outside, &bundle, WasiSandboxLimits::default()).unwrap_err();
+    assert!(
+        matches!(error, PluginRuntimeError::InvalidManifest(_)),
+        "{error}"
+    );
+
+    // A valid module without a `_start` command export is not a plugin.
+    let empty = bundle.join("empty.wasm");
+    std::fs::write(&empty, WASM_MODULE_HEADER).unwrap();
+    let error = WasiPlugin::load(&empty, &bundle, WasiSandboxLimits::default()).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Sandbox(message) if message.contains("_start")),
+        "{error}"
+    );
+
+    // Zero limits are refused instead of disabling enforcement.
+    let spin = bundle.join("spin.wat");
+    std::fs::write(&spin, r#"(module (func (export "_start")))"#).unwrap();
+    let error = WasiPlugin::load(
+        &spin,
+        &bundle,
+        WasiSandboxLimits {
+            fuel: 0,
+            ..WasiSandboxLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Sandbox(_)), "{error}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wasi_sandbox_enforces_fuel_memory_and_wall_clock_limits() {
+    let root = temporary_root();
+    let bundle = root.join("limits");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let spin = bundle.join("spin.wat");
+    std::fs::write(
+        &spin,
+        r#"(module (func (export "_start") (local $i i64)
+             (loop $spin
+               (local.set $i (i64.add (local.get $i) (i64.const 1)))
+               (br $spin))))"#,
+    )
+    .unwrap();
+
+    // Wall-clock timeout interrupts the guest through the epoch watchdog.
+    let mut plugin = WasiPlugin::load(
+        &spin,
+        &bundle,
+        WasiSandboxLimits {
+            timeout: Duration::from_millis(250),
+            ..WasiSandboxLimits::default()
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    let error = plugin.request("probe", None).unwrap_err();
+    assert!(matches!(error, PluginRuntimeError::Timeout(_)), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Fuel bounds CPU deterministically even with a generous timeout.
+    let mut plugin = WasiPlugin::load(
+        &spin,
+        &bundle,
+        WasiSandboxLimits {
+            fuel: 100_000,
+            timeout: Duration::from_secs(30),
+            ..WasiSandboxLimits::default()
+        },
+    )
+    .unwrap();
+    let error = plugin.request("probe", None).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Sandbox(message) if message.contains("fuel")),
+        "{error}"
+    );
+
+    // Memory growth is capped by the store limiter.
+    let grow = bundle.join("grow.wat");
+    std::fs::write(
+        &grow,
+        r#"(module (memory 1) (func (export "_start")
+             (loop $spin (drop (memory.grow (i32.const 16))) (br $spin))))"#,
+    )
+    .unwrap();
+    let mut plugin = WasiPlugin::load(
+        &grow,
+        &bundle,
+        WasiSandboxLimits {
+            memory_bytes: 2 * 1024 * 1024,
+            ..WasiSandboxLimits::default()
+        },
+    )
+    .unwrap();
+    let error = plugin.request("probe", None).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Sandbox(message) if message.contains("memory limit")),
+        "{error}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wasi_sandbox_exposes_no_process_spawning_or_foreign_host_functions() {
+    let root = temporary_root();
+    let bundle = root.join("imports");
+    std::fs::create_dir_all(&bundle).unwrap();
+    // WASI p1 has no process-spawning function; a module that imports one
+    // cannot even be instantiated.
+    let spawn = bundle.join("spawn.wat");
+    std::fs::write(
+        &spawn,
+        r#"(module
+             (import "wasi_snapshot_preview1" "proc_spawn" (func (param i32) (result i32)))
+             (func (export "_start")))"#,
+    )
+    .unwrap();
+    let mut plugin = WasiPlugin::load(&spawn, &bundle, WasiSandboxLimits::default()).unwrap();
+    let error = plugin.request("probe", None).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Sandbox(message)
+            if message.contains("could not instantiate") && message.contains("proc_spawn")),
+        "{error}"
+    );
+
+    // Only WASI is linked: an arbitrary host import is not available either.
+    let foreign = bundle.join("foreign.wat");
+    std::fs::write(
+        &foreign,
+        r#"(module
+             (import "env" "run_command" (func (param i32) (result i32)))
+             (func (export "_start")))"#,
+    )
+    .unwrap();
+    let mut plugin = WasiPlugin::load(&foreign, &bundle, WasiSandboxLimits::default()).unwrap();
+    let error = plugin.request("probe", None).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Sandbox(message)
+            if message.contains("could not instantiate") && message.contains("run_command")),
+        "{error}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wasi_plugin_runs_under_wasmtime_and_speaks_the_bounded_protocol() {
+    let root = temporary_root();
+    let Some(wasm) = compile_wasi_fixture(&root) else {
+        eprintln!(
+            "skipping: run `rustup target add wasm32-wasip1` to run the WASI execution tests"
+        );
+        return;
+    };
+    let bundle = write_wasi_bundle(&root, &wasm);
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    let installed = store.install(&bundle, false).unwrap();
+    assert_eq!(installed.entrypoint_kind(), PluginEntrypointKind::Wasi);
+
+    let mut runner = PluginRunner::open(&installed, DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+    assert_eq!(runner.trust(), PluginTrust::Sandboxed);
+    assert!(runner.trust().is_sandboxed());
+
+    let manifest = runner.request("manifest", None).unwrap();
+    assert_eq!(manifest["id"], "wasi-fixture-plugin");
+    assert_eq!(manifest["protocol_version"], 1);
+
+    // Unknown methods produce the same plugin-reported error shape as native.
+    let error = runner.request("unknown-method", None).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Plugin { kind, .. } if kind == "unsupported"),
+        "{error}"
+    );
+    // A plugin-reported error does not poison the sandbox.
+    assert_eq!(
+        runner.request("manifest", None).unwrap()["id"],
+        "wasi-fixture-plugin"
+    );
+
+    // Oversized requests are refused before entering the sandbox.
+    let params = serde_json::json!({"padding": "x".repeat(MAX_PLUGIN_MESSAGE_BYTES)});
+    let error = runner.request("manifest", Some(&params)).unwrap_err();
+    assert!(
+        matches!(error, PluginRuntimeError::Unsupported(_)),
+        "{error}"
+    );
+
+    runner.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wasi_plugin_is_confined_to_its_bundle_cannot_spawn_and_has_no_environment() {
+    let root = temporary_root();
+    let Some(wasm) = compile_wasi_fixture(&root) else {
+        eprintln!(
+            "skipping: run `rustup target add wasm32-wasip1` to run the WASI execution tests"
+        );
+        return;
+    };
+    let bundle = write_wasi_bundle(&root, &wasm);
+    // A secret next to the bundle: only reachable if the preopen could escape.
+    std::fs::write(root.join("outside.txt"), "host-secret").unwrap();
+    let store = PluginStore::open(root.join("plugins")).unwrap();
+    let installed = store.install(&bundle, false).unwrap();
+    let mut runner = PluginRunner::open(&installed, DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+
+    let probe = runner.request("probe", None).unwrap();
+    assert_eq!(probe["inside"], "bundle-visible");
+    assert_eq!(probe["outside_relative"], true, "{probe}");
+    assert_eq!(probe["outside_dotdot"], true, "{probe}");
+    assert_eq!(probe["write_denied"], true, "{probe}");
+
+    let listing = probe["listing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert!(listing.contains(&"inside.txt".to_string()), "{listing:?}");
+    assert!(!listing.contains(&"outside.txt".to_string()), "{listing:?}");
+
+    assert_ne!(probe["spawn_error"], "spawned", "{probe}");
+    assert!(
+        probe["environment"].as_array().unwrap().is_empty(),
+        "{probe}"
+    );
+    assert!(probe["arguments"].as_array().unwrap().is_empty(), "{probe}");
+
+    runner.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

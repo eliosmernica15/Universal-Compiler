@@ -809,10 +809,12 @@ fn module_conversion_targets() -> serde_json::Value {
     ])
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LockedPackage {
     name: String,
     version: String,
+    /// `source` from the lockfile; `None` for workspace members.
+    source: Option<String>,
     checksum: Option<String>,
     source_kind: &'static str,
     dependencies: Vec<String>,
@@ -842,6 +844,57 @@ fn sbom_serial_number(lock_text: &str) -> String {
     )
 }
 
+/// Percent-encodes one purl path segment as the purl specification requires.
+/// Unreserved characters (`A-Z a-z 0-9 . - _ ~`) stay literal; `:` is kept in a
+/// version segment because the spec allows it there. Every other byte (including
+/// each byte of a non-ASCII UTF-8 sequence) becomes `%XX`, so a package name
+/// containing `@`, `#`, `?`, `/` or `%` cannot change the purl's meaning.
+fn purl_encode_segment(value: &str, allow_colon: bool) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let literal = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b'-' | b'_' | b'~')
+            || (allow_colon && byte == b':');
+        if literal {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// purl of one locked Cargo package: `pkg:cargo/<name>@<version>` with each
+/// component encoded separately.
+fn cargo_purl(name: &str, version: &str) -> String {
+    format!(
+        "pkg:cargo/{}@{}",
+        purl_encode_segment(name, false),
+        purl_encode_segment(version, true)
+    )
+}
+
+/// Index of the SBOM root: the workspace `universal-cli` package at this
+/// build's version. An entry with the same name and version but a lockfile
+/// `source` is a different package (registry or git), and duplicate workspace
+/// entries are ambiguous, so both cases are refused instead of picked.
+fn select_sbom_root(packages: &[LockedPackage]) -> Result<usize, String> {
+    let mut candidates = packages.iter().enumerate().filter(|(_, package)| {
+        package.name == "universal-cli"
+            && package.version == env!("CARGO_PKG_VERSION")
+            && package.source.is_none()
+    });
+    match (candidates.next(), candidates.next()) {
+        (Some((index, _)), None) => Ok(index),
+        (None, _) => {
+            Err("Cargo.lock does not contain this universal-cli workspace package".to_string())
+        }
+        (Some(_), Some(_)) => {
+            Err("Cargo.lock contains more than one universal-cli workspace package".to_string())
+        }
+    }
+}
+
 fn generate_sbom() -> Result<serde_json::Value, String> {
     let lock_text = include_str!("../../../Cargo.lock");
     let lock: toml::Value = toml::from_str(lock_text)
@@ -866,6 +919,10 @@ fn generate_sbom() -> Result<serde_json::Value, String> {
             .get("source")
             .and_then(toml::Value::as_str)
             .unwrap_or("");
+        let source_field = package
+            .get("source")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
         let source_kind = if source.starts_with("registry+") {
             "registry"
         } else if source.starts_with("git+") {
@@ -911,18 +968,18 @@ fn generate_sbom() -> Result<serde_json::Value, String> {
             bom_ref: format!("urn:universal:cargo:{digest_hex}"),
             name,
             version,
+            source: source_field,
             checksum,
             source_kind,
             dependencies,
         });
     }
 
-    let root_index = packages
-        .iter()
-        .position(|package| {
-            package.name == "universal-cli" && package.version == env!("CARGO_PKG_VERSION")
-        })
-        .ok_or_else(|| "Cargo.lock does not contain this universal-cli version".to_string())?;
+    // The root must be the workspace package, not merely a package that
+    // happens to share its name and version: a lockfile entry with the same
+    // identity but a registry/git source is a different package. Duplicate
+    // workspace entries are ambiguous and refused rather than picked.
+    let root_index = select_sbom_root(&packages)?;
     let mut packages_by_name = BTreeMap::<&str, Vec<usize>>::new();
     for (index, package) in packages.iter().enumerate() {
         packages_by_name
@@ -960,7 +1017,7 @@ fn generate_sbom() -> Result<serde_json::Value, String> {
             "bom-ref": package.bom_ref,
             "name": package.name,
             "version": package.version,
-            "purl": format!("pkg:cargo/{}@{}", package.name, package.version),
+            "purl": cargo_purl(&package.name, &package.version),
             "properties": [
                 {"name":"universal:cargo-source-kind","value":package.source_kind}
             ]
@@ -1021,7 +1078,7 @@ fn generate_sbom() -> Result<serde_json::Value, String> {
                 "name": "universal",
                 "version": env!("CARGO_PKG_VERSION"),
                 "licenses": [{"license":{"id":env!("CARGO_PKG_LICENSE")}}],
-                "purl": format!("pkg:cargo/universal-cli@{}", env!("CARGO_PKG_VERSION"))
+                "purl": cargo_purl("universal-cli", env!("CARGO_PKG_VERSION"))
             },
             "properties": [
                 {"name":"universal:lockfile-version","value":lock.get("version").and_then(toml::Value::as_integer).unwrap_or_default().to_string()},
@@ -1278,8 +1335,8 @@ async fn run() -> Result<(), (i32, String)> {
                     EXIT_UNSUPPORTED,
                     format!("plugin `{plugin_id}` is not installed"),
                 ))?;
-            let mut process = universal_plugin_runtime::PluginProcess::spawn(
-                &plugin.entrypoint(),
+            let mut process = universal_plugin_runtime::PluginRunner::open(
+                &plugin,
                 universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
             )
             .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
@@ -2221,6 +2278,11 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
                 universal_application::ApplicationError::Unsupported(_) => {
                     (EXIT_UNSUPPORTED, error.to_string())
                 }
+                // Source input that cannot be read or is over an input bound
+                // is a preflight refusal, not an internal failure.
+                universal_application::ApplicationError::Project(_) => {
+                    (EXIT_FAILED_PREFLIGHT, error.to_string())
+                }
                 _ => (EXIT_INTERNAL_ERROR, error.to_string()),
             };
             if source_language.is_some() && external_module_plugin_id(&spec).is_some() {
@@ -2336,6 +2398,9 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
                 }
                 universal_application::ApplicationError::Unsupported(_) => {
                     (EXIT_UNSUPPORTED, error.to_string())
+                }
+                universal_application::ApplicationError::Project(_) => {
+                    (EXIT_FAILED_PREFLIGHT, error.to_string())
                 }
                 _ => (EXIT_INTERNAL_ERROR, error.to_string()),
             })?;
@@ -8146,7 +8211,7 @@ struct PluginBackend {
     plugin_id: String,
     version: String,
     bundle_digest: String,
-    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginRunner>,
 }
 
 impl universal_application::ExternalBackend for PluginBackend {
@@ -8219,8 +8284,8 @@ fn dynamic_backend(plugin_id: &str) -> Result<PluginBackend, String> {
     if plugin.manifest.kind != "target_backend" {
         return Err(format!("plugin `{plugin_id}` is not a target backend"));
     }
-    let process = universal_plugin_runtime::PluginProcess::spawn(
-        &plugin.entrypoint(),
+    let process = universal_plugin_runtime::PluginRunner::open(
+        &plugin,
         universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
     )
     .map_err(|error| error.to_string())?;
@@ -8238,7 +8303,7 @@ struct PluginFrontend {
     plugin_id: String,
     version: String,
     bundle_digest: String,
-    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginRunner>,
 }
 
 impl universal_application::ExternalFrontend for PluginFrontend {
@@ -8338,8 +8403,8 @@ fn dynamic_frontend(plugin_id: &str) -> Result<PluginFrontend, String> {
     if plugin.manifest.kind != "language_frontend" {
         return Err(format!("plugin `{plugin_id}` is not a language frontend"));
     }
-    let process = universal_plugin_runtime::PluginProcess::spawn(
-        &plugin.entrypoint(),
+    let process = universal_plugin_runtime::PluginRunner::open(
+        &plugin,
         universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
     )
     .map_err(|error| error.to_string())?;
@@ -8357,7 +8422,7 @@ struct PluginDependencyResolver {
     plugin_id: String,
     version: String,
     bundle_digest: String,
-    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginRunner>,
 }
 
 impl universal_application::ExternalDependencyResolver for PluginDependencyResolver {
@@ -8392,8 +8457,8 @@ fn dynamic_dependency_resolver(plugin_id: &str) -> Result<PluginDependencyResolv
     if plugin.manifest.kind != "dependency_mapper" {
         return Err(format!("plugin `{plugin_id}` is not a dependency mapper"));
     }
-    let process = universal_plugin_runtime::PluginProcess::spawn(
-        &plugin.entrypoint(),
+    let process = universal_plugin_runtime::PluginRunner::open(
+        &plugin,
         universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
     )
     .map_err(|error| error.to_string())?;
@@ -8411,7 +8476,7 @@ struct PluginValidator {
     plugin_id: String,
     version: String,
     bundle_digest: String,
-    process: std::cell::RefCell<universal_plugin_runtime::PluginProcess>,
+    process: std::cell::RefCell<universal_plugin_runtime::PluginRunner>,
 }
 
 impl universal_application::ExternalValidator for PluginValidator {
@@ -8446,8 +8511,8 @@ fn dynamic_validator(plugin_id: &str) -> Result<PluginValidator, String> {
     if plugin.manifest.kind != "validator" {
         return Err(format!("plugin `{plugin_id}` is not a validator"));
     }
-    let process = universal_plugin_runtime::PluginProcess::spawn(
-        &plugin.entrypoint(),
+    let process = universal_plugin_runtime::PluginRunner::open(
+        &plugin,
         universal_plugin_runtime::DEFAULT_PLUGIN_REQUEST_TIMEOUT,
     )
     .map_err(|error| error.to_string())?;
@@ -8847,7 +8912,12 @@ fn read_cached_plan(plan_id: &str) -> Result<serde_json::Value, String> {
         return Err("plan_id must be 64 lowercase hexadecimal characters".to_string());
     }
 
-    let cache_root = std::env::temp_dir().join(".universal-cache").join("v1");
+    let cache_root = universal_application::persistent_cache_root()
+        .map(|root| root.join("v1"))
+        .ok_or_else(|| {
+            "plan cache is unavailable: the shared cache directory is not private to the current user"
+                .to_string()
+        })?;
     let canonical_root = cache_root
         .canonicalize()
         .map_err(|error| format!("plan cache is unavailable: {error}"))?;
@@ -9913,6 +9983,61 @@ mod tests {
         if state.exists() {
             std::fs::remove_dir_all(state).unwrap();
         }
+    }
+
+    fn locked(name: &str, version: &str, source: Option<&str>) -> LockedPackage {
+        LockedPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            source: source.map(str::to_string),
+            checksum: None,
+            source_kind: if source.is_some() {
+                "registry"
+            } else {
+                "workspace"
+            },
+            dependencies: Vec::new(),
+            bom_ref: format!("urn:universal:cargo:{name}-{version}"),
+        }
+    }
+
+    #[test]
+    fn sbom_purl_components_are_percent_encoded() {
+        assert_eq!(purl_encode_segment("serde", false), "serde");
+        assert_eq!(purl_encode_segment("serde_json", false), "serde_json");
+        assert_eq!(
+            purl_encode_segment("evil@name#frag?query/path%", false),
+            "evil%40name%23frag%3Fquery%2Fpath%25"
+        );
+        assert_eq!(purl_encode_segment("1.2.3", true), "1.2.3");
+        assert_eq!(purl_encode_segment("1.2.3:beta", true), "1.2.3:beta");
+        assert_eq!(purl_encode_segment("1.2.3:beta", false), "1.2.3%3Abeta");
+        assert_eq!(purl_encode_segment("naïve", false), "na%C3%AFve");
+        assert_eq!(cargo_purl("a b", "1.0"), "pkg:cargo/a%20b@1.0");
+    }
+
+    #[test]
+    fn sbom_root_is_the_workspace_package_not_a_name_version_duplicate() {
+        let version = env!("CARGO_PKG_VERSION");
+        let workspace = locked("universal-cli", version, None);
+        let registry = locked(
+            "universal-cli",
+            version,
+            Some("registry+https://github.com/rust-lang/crates.io-index"),
+        );
+        // A same-name/version registry entry never becomes the root, whatever
+        // its position.
+        let packages = vec![registry.clone(), workspace.clone()];
+        assert_eq!(select_sbom_root(&packages).unwrap(), 1);
+        assert_eq!(
+            select_sbom_root(std::slice::from_ref(&workspace)).unwrap(),
+            0
+        );
+        // Two workspace entries are ambiguous and refused.
+        let duplicates = vec![workspace; 2];
+        assert!(select_sbom_root(&duplicates).is_err());
+        // No workspace package is an error.
+        assert!(select_sbom_root(&[registry]).is_err());
     }
 
     #[test]

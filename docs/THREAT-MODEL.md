@@ -62,9 +62,17 @@ the claim, and `open` means no test or decision exists yet.
 | Generated source execution boundaries | Generated code is only executed by explicit fixed-command checks behind `--allow-execution` and typed confirmation | `docs/SUPPORTED-MATRIX.md`, CLI tests | mitigated (by policy) |
 | Dependency resolver package confusion | Host rejects unknown sources, duplicates, mismatched ecosystems, invalid package identities and versions; provenance is host-assigned | `universal-application` resolver tests, `plugin_runtime.rs` resolver tests | mitigated |
 | Validator path spoofing / diagnostic downgrade | Paths must be in the staged set; error severity blocks even when the plugin clears the flag | `universal-application` validator tests, `plugin_runtime.rs` escape/downgrade cases | mitigated |
-| Supply-chain substitution | `cargo deny`/`cargo audit`; plugin bundle SHA-256 fingerprint detects file substitution; optional `.trust.json` pins allowed digests and refuses unpinned installs; post-install `verify_installed` re-checks | `runtime.rs::installed_bundle_digest_detects_substitution_and_staging_is_not_discovered`, `trust_policy_pins_bundle_digests_and_refuses_unknown_plugins`; digest surfaced in plugin records and conversion provenance | partially mitigated (no publisher signature) |
+| Supply-chain substitution | `cargo deny`/`cargo audit`; plugin bundle SHA-256 fingerprint detects file substitution; optional `.trust.json` pins allowed digests and refuses unpinned installs; optional Ed25519 publisher signatures are verified whenever present and enforced by the trust policy; post-install `verify_installed` re-checks | `runtime.rs::installed_bundle_digest_detects_substitution_and_staging_is_not_discovered`, `trust_policy_pins_bundle_digests_and_refuses_unknown_plugins`, `valid_signature_is_accepted_at_install_and_at_load`; digest surfaced in plugin records and conversion provenance | partially mitigated (publisher identity only when the policy lists trusted keys) |
 | Plugin upgrade/rollback history redirected outside the store | Version history is a hidden store directory; symlinks/junctions at `.versions` or per-plugin history are refused before any rename; retained entries must be real directories | `runtime.rs::version_history_junctions_are_refused_and_never_redirect_retention` (Windows), `retains_replaced_bundles_and_rolls_back_and_forward` | mitigated |
 | Case-folded output collision (Windows) | Existing destination is checked through the case-insensitive filesystem, so a differently cased path is refused | `adversarial.rs::case_folded_existing_output_is_never_overwritten` (Windows) | mitigated |
+| Plugin signature forgery or publisher key substitution | Ed25519 `verify_strict` over a domain-separated signing digest; `key_id` must equal SHA-256 of the embedded public key (checked at manifest validation and at trust-policy parse); a signature is always verified when present, even with no policy; trusted keys and per-plugin key restrictions come from the policy; checked at install, load and rollback | `universal-plugin-runtime/tests/runtime.rs` signature tests (`valid_signature_is_accepted_at_install_and_at_load`, `tampered_signed_bundle_is_rejected_at_install_and_at_load`, `signature_from_an_untrusted_key_is_rejected_even_when_the_digest_is_pinned`), `adversarial.rs::forged_or_untrusted_signatures_are_never_accepted` | mitigated |
+| Digest confused with a signature (or the reverse) | Pinning and signature verification are independent: a matching digest never exempts a bundle from signature checks, and a valid signature never exempts it from a pinned digest | `runtime.rs::signature_from_an_untrusted_key_is_rejected_even_when_the_digest_is_pinned`, `adversarial.rs::plugin_trust_policy_pins_digests_and_blocks_substituted_bundles` | mitigated |
+| Redirected or malformed plugin trust policy | Policy must be a regular file (symlinks, junctions and directories refused; a dangling link is an error, not an absent policy), strict JSON schema with unknown fields rejected, trusted key ids must hash their public key, `require_signatures` without keys is refused, and a non-empty `trusted_keys` list requires a valid signature by a listed key; a malformed policy makes every plugin command fail closed | `adversarial.rs::malformed_or_redirected_trust_policies_fail_closed`, `runtime.rs::trust_policy_pins_bundle_digests_and_refuses_unknown_plugins`, `dangling_trust_policy_link_fails_closed`, `trusted_keys_without_require_signatures_still_require_a_signature` | mitigated |
+| Persistent output-cache poisoning | Every entry re-verifies its key, relative path, IR digest, per-file content digests, payload digest and generated-path safety before reuse; corrupt entries are deleted and regenerated; per-file keys are dependency-aware; the shared cache root is used only when it is a real directory private to the current user (a hostile pre-created path bypasses every persistent cache) and schema metadata is written through `create_new` + rename, never followed | `adversarial.rs::persistent_output_cache_is_verified_before_reuse`, `forged_cache_entries_with_traversal_paths_are_discarded`, `pre_created_shared_cache_directory_is_never_trusted`; `module_conversion.rs` unit tests `corrupted_module_file_cache_entries_are_never_reused`, `corrupted_output_cache_entries_are_never_reused`; `universal-application` unit tests `shared_cache_directory_must_be_private_and_unlinked`, `cache_metadata_writes_never_follow_a_planted_link` | mitigated |
+| Stale cache reuse across configurations, plugins or toolchains | Keys bind schema version, compiler/IR/plugin-API environment, project name, output strategy, IR schema/version, target role and configuration, and every plugin's id/version/bundle digest; source and IR digests are bound per target or per file | `adversarial.rs::per_file_cache_invalidates_dependents_only` (unchanged module hit, dependent invalidated), `persistent_output_cache_is_verified_before_reuse` (renamed project misses); `module_conversion.rs::per_file_cache_invalidates_changed_module_and_dependents_only` | mitigated |
+| MCP plugin selector smuggling, workspace escape or approval bypass | Selector ids are only looked up in the installed plugin set with the expected kind (never joined to a path), dispatch re-discovers under the trust policy, and a conversion job has no approval authority; workspace confinement is unchanged | `adversarial.rs::mcp_plugin_dispatch_rejects_wrong_kinds_and_path_like_ids`, `mcp_jobs.rs` selector tests, `adversarial.rs::approval_challenges_are_action_bound_expiring_and_consumed_once` | mitigated |
+| Java frontend on hostile input (deep nesting, oversized file, invalid UTF-8, panic) | Iterative syntax-depth guard at 200 levels before lowering, 2 MiB per-source cap, 500 000-file cap, checked numeric parsing, refusals publish no output and are reported as preflight errors (exit 4), not internal errors | `adversarial.rs::deeply_nested_and_oversized_java_sources_are_refused_without_output` | mitigated |
+| SBOM/attestation input injection from a malicious lockfile | Lockfile parsed as TOML; all package-derived strings are emitted through `serde_json` (escaped), purl components are percent-encoded per the purl specification, the root is the workspace package identified by name, version and absence of a `source` (duplicates refused), checksums must be 64 hex characters, and the serial number is deterministic; the SBOM is attested together with the binary it was produced from | `apps/universal-cli/tests/sbom.rs`, `adversarial.rs::sbom_output_is_deterministic_with_a_stable_serial_number`, `main.rs` unit tests `sbom_purl_components_are_percent_encoded`, `sbom_root_is_the_workspace_package_not_a_name_version_duplicate` | mitigated |
 
 ## Plugin sandboxing decision (Phase F)
 
@@ -76,36 +84,36 @@ declare `filesystem = "none"` and no network/process permissions, but for a
 native executable those fields are declarations validated by the host, not
 enforced restrictions. Do not describe native plugins as sandboxed.
 
-A WASI/WASM route was evaluated but is **deferred** in this bundle:
+A WASI/WASM route is now **implemented** for untrusted plugins:
 
-- Wasmtime is the natural Rust-embedded runtime, but it is not a workspace
-  dependency and `Cargo.toml` is outside this bundle's ownership. Exact
-  request: `wasmtime` and `wasmtime-wasi` (both Apache-2.0 WITH
-  LLVM-exception; Cranelift is pulled in), pinned to the current stable major
-  at implementation time. This bundle cannot add dependencies, so no version
-  was resolved here; the version must be chosen and license-checked
-  (`cargo deny`) when the owner approves the change.
-- A WASI plugin model needs a new bundle format (`.wasm` entrypoint), a new
-  manifest discriminator, host functions for the JSON protocol, fuel/epoch
-  limits and preopened directory policy. None of that can be added without
-  changing `Cargo.toml` and the CLI dispatch in `apps/universal-cli/src/main.rs`.
-- Without OS-enforced proof (WASI or a platform sandbox) the honest claim is
-  process isolation only, which is what the product and docs say.
+- A `.wasm` bundle entrypoint runs in-process under `wasmtime` (36 LTS) with
+  `wasmtime-wasi` (preview1). The guest receives exactly one bounded JSON
+  request on stdin, writes to a bounded stdout pipe and has stderr discarded.
+  Only its own bundle directory is preopened (read-only) at guest `/`; the
+  environment and argument list are empty; TCP/UDP and name lookup are
+  disabled and no process-spawning host function is exposed. Fuel,
+  linear-memory and wall-clock limits are enforced (defaults 10^10 fuel,
+  256 MiB and 30 s). The trust level is reported as SANDBOXED only on this
+  path, and the tests prove directory escapes, writes and process spawns are
+  refused.
+- Native executable plugins remain the default and are TRUSTED/UNSANDBOXED:
+  process isolation with a cleared environment, an empty working directory,
+  bounded messages and deadlines, but no OS-level sandbox. Manifests may only
+  declare `filesystem = "none"` and no network/process permissions, but for a
+  native executable those are host-validated declarations, not enforced
+  restrictions. Do not describe native plugins as sandboxed.
+- Licenses: the wasmtime tree additionally requires Unicode-3.0 and Zlib,
+  both OSI-approved permissive licenses. This was approved explicitly in
+  ADR 0006 and added to `deny.toml`; `cargo deny` and `cargo audit` are clean.
 
-Risk decision: trusted, explicitly installed native plugins remain the only
-runtime option. Owner acceptance is required for this residual risk. Mitigations
-that do apply: install/remove require typed confirmations, bundles are validated
-and capped, optional digest pinning enforces reviewed bundle identities, the
-environment is cleared, protocol messages are bounded, and every path/value
-returned by a plugin is re-validated by the host.
-
-Concrete WASI implementation request (not started): add `wasmtime` and
-`wasmtime-wasi` (Apache-2.0 WITH LLVM-exception) at the current stable major,
-introduce a `.wasm` bundle discriminator in `plugin.json`, run the JSON protocol
-over WASI stdio with no inherited directories, no network, no process spawning,
-and fuel/epoch plus memory limits. This changes `Cargo.toml`,
-`universal-plugin-runtime` and the CLI dispatch; only the documentation and risk
-decision are in this bundle.
+Risk decision: native, explicitly installed plugins remain the default runtime
+and are trusted code; owner acceptance is required for that residual risk.
+Mitigations that do apply: install/remove require typed confirmations, bundles
+are validated and capped, optional digest pinning and Ed25519 signatures
+enforce reviewed bundle identities, the environment is cleared, protocol
+messages are bounded, and every path/value returned by a plugin is
+re-validated by the host. Untrusted third-party plugins should be shipped as
+`.wasm` bundles so the WASI limits and confinement apply.
 
 ## Fresh-eyes review (Wave 4)
 
@@ -151,6 +159,57 @@ Findings and disposition:
 No critical or high issue was found in the reviewed areas. The review is
 independent of the original implementation but is not an external audit.
 
+## Fresh-eyes review (2026-12-23): newest surfaces
+
+Full report: [`SECURITY-REVIEW-2026-12-23.md`](SECURITY-REVIEW-2026-12-23.md). Scope:
+plugin bundle signing and trust-policy parsing, the persistent per-file output cache, MCP plugin
+dispatch, the Java source frontend, and SBOM/attestation inputs. Method: read-only code review,
+manual probes, and nine new black-box tests in `apps/universal-cli/tests/adversarial.rs`.
+
+Findings (remediated 2026-12-23; see the review for test evidence):
+
+1. **Medium (fixed) - shared temporary directory is trusted for cache state.** The plan, module
+   output and per-file caches live under `std::env::temp_dir()/.universal-cache`
+   (`universal-application/src/lib.rs` `persistent_cache_root`; `module_conversion.rs`
+   `module_output_disk_root`). The root is now used only when it is a real directory (no symlink
+   or junction), private to the user (Unix 0700 enforced and verified; Windows canonical identity)
+   and writable by this process; otherwise every persistent cache level is bypassed. Schema
+   metadata is written through `create_new` + rename, so a planted `schema.json` symlink is
+   replaced, never followed. Tests: `adversarial.rs::pre_created_shared_cache_directory_is_never_trusted`,
+   `universal-application` `shared_cache_directory_must_be_private_and_unlinked`,
+   `cache_metadata_writes_never_follow_a_planted_link`.
+2. **Low (fixed) - SBOM purl is not encoded.** `cargo_purl` percent-encodes each component
+   (`purl_encode_segment`); test `sbom_purl_components_are_percent_encoded`.
+3. **Low (fixed) - SBOM root selection.** The root now requires name, version and the absence of a
+   lockfile `source`, and duplicate matches are refused; test
+   `sbom_root_is_the_workspace_package_not_a_name_version_duplicate`.
+4. **Low (fixed) - oversized source reports an internal error.** `ApplicationError::Project` now
+   maps to exit `4` (preflight) in conversion; the Java adversarial test asserts it.
+5. **Low (fixed) - a dangling trust-policy link silently disables the policy.**
+   `PluginStore::open` uses `symlink_metadata`: only a truly absent policy is permissive; a
+   dangling link fails closed. Test `runtime.rs::dangling_trust_policy_link_fails_closed`.
+6. **Low (fixed) - trusted keys without `require_signatures`.** A non-empty `trusted_keys` list is
+   now itself a signature requirement. Test
+   `runtime.rs::trusted_keys_without_require_signatures_still_require_a_signature`.
+7. **Informational - load-to-spawn TOCTOU.** The bundle is verified at discovery but the
+   executable is spawned later by path; a same-user attacker can replace it in between.
+8. **Informational - one tampered plugin blocks all discovery.** `discover` returns the first
+   error, so a single corrupted installed bundle disables every plugin command until removed.
+9. **Informational - MCP plugin selectors share the user's trust.** Any MCP client can dispatch
+   any installed, trusted plugin; there is no per-plugin MCP allowlist. This is consistent with
+   the trusted/unsandboxed plugin decision but should be part of the acceptance.
+
+Verified sound in the reviewed code: strict signature field parsing, key-id binding, domain
+separation, signature-always-verified, pin/signature independence, policy file type checks,
+cache entry re-validation and dependency-aware per-file keys, MCP selector validation, Java depth
+and size bounds, and serde-based SBOM construction. `cargo audit` is clean at this snapshot
+(339 crates). `cargo deny check licenses` initially flagged Zlib (`foldhash`) and Unicode-3.0
+(`icu_*`) from the new wasmtime/WASI dependencies; both are OSI-approved permissive licenses and
+were explicitly approved in ADR 0006 and added to `deny.toml`, so the check is now clean.
+
+This is an internal review by an agent working inside the repository, not an independent
+external audit.
+
 
 ## `unsafe` review (read-only)
 
@@ -181,24 +240,40 @@ independent review.
 
 ## Residual risks and open work
 
-- Native plugin code is not sandboxed (owner acceptance required).
+- Native plugin code is not sandboxed (owner acceptance required); untrusted
+  plugins should be shipped as `.wasm` bundles, which run under the WASI
+  sandbox with enforced limits and confinement.
+- Cache state (plan, module output, per-file) now validates the shared
+  temporary-directory root before use: a hostile pre-created path (link,
+  non-directory, foreign owner, non-private mode) disables every persistent
+  cache level instead of being trusted, and schema metadata is written through
+  `create_new` + rename. Residual: a racing attacker who can swap the directory
+  between validation and a later write is not fully excluded without
+  handle-relative cache I/O; same-user attackers remain out of scope.
 - Install-time TOCTOU cannot be eliminated portably with path-based APIs; the
   staged copy is re-fingerprinted but a racing writer can still change the
   source after the comparison. Handle-based file APIs are the next step.
+- Load-to-spawn TOCTOU: a bundle is signature-verified at discovery but its
+  executable is spawned later by path, so a same-user attacker can replace it
+  in between.
 - Recovery has a TOCTOU window between `symlink_metadata` and
   `remove_dir_all`/`rename`; recovery requires an explicit typed confirmation.
   The same window remains for the version-history and journal checks.
-- Approval replay/expiry/action binding are now covered black-box, but
-  persistent job-database tampering, MCP job races and cache staleness across
-  processes still lack dedicated adversarial tests.
-- Bundle digests are integrity metadata, not signatures. Digest pinning now
-  enforces a reviewed identity when `.trust.json` exists, but no publisher
-  identity is verified and the default policy is permissive.
+- Approval replay/expiry/action binding are covered black-box; persistent
+  job-database tampering and MCP job races still lack dedicated adversarial
+  tests. Cross-process cache reuse/corruption and dependent invalidation now
+  have CLI-level adversarial tests.
+- Bundle digests are integrity metadata; Ed25519 signatures are supported and
+  always verified when present, but publisher identity is only enforced when
+  the trust policy lists trusted keys. The default policy is permissive.
 - The plugin trust policy is opt-in: a store without `.trust.json` accepts any
-  well-formed bundle, so operator discipline is part of the control.
-- No independent security review has been completed; the Wave 4 fresh-eyes pass
-  is an internal second review.
-- `cargo deny`/`cargo audit` were last clean locally; remote CI has not run.
+  well-formed bundle, so operator discipline is part of the control. When it
+  exists, a non-empty `trusted_keys` list now requires a valid signature by a
+  listed key, and a dangling or unreadable policy fails closed.
+- `cargo audit` is clean at the 2026-12-23 snapshot (339 crates); `cargo deny
+  check` passes after the WASI runtime license decision.
+- No independent security review has been completed; the Wave 4 and 2026-12-23
+  fresh-eyes passes are internal reviews.
 
 ## Security response policy
 

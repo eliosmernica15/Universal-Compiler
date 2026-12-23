@@ -36,3 +36,7 @@ tree-sitter-python = "0.25"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
 ed25519-dalek = "3"
+# wasmtime 36 is the current LTS line: it is patched against RUSTSEC advisories
+# and keeps MSRV 1.90 (newer lines require Rust >= 1.95).
+wasmtime = { version = "36", default-features = false, features = ["cranelift", "runtime", "std", "wat"] }
+wasmtime-wasi = "36"

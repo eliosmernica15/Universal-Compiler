@@ -6,21 +6,31 @@ not code, and they have different trust models.
 | Surface | Runs | Stability | Use when |
 |---|---|---|---|
 | Compile-time API (`universal-plugin-api`) | Inside the host process | Experimental, pre-1.0 | You are building UNIVERSAL itself or an in-process conformance fixture. |
-| Dynamic plugin runtime (`universal-plugin-runtime`) | Separate executable over stdio | Protocol/API version 1 | You want to install, replace and run a plugin without rebuilding UNIVERSAL. |
+| Dynamic plugin runtime (`universal-plugin-runtime`) | Native executable over stdio, or WASI module hosted in-process by wasmtime | Protocol/API version 1 | You want to install, replace and run a plugin without rebuilding UNIVERSAL. |
 
 This guide covers both. Everything here is implemented in this repository; the
 conformance instructions use real commands.
 
 ## 1. Dynamic plugin quick start
 
-A dynamic plugin is a directory bundle:
+A dynamic plugin is a directory bundle with one of two entrypoint shapes:
 
 ```text
-my-plugin/
+my-plugin/                # native executable (default, TRUSTED/UNSANDBOXED)
   plugin.json
   bin/
-    my-plugin          # executable entrypoint
+    my-plugin
+
+my-plugin-wasi/           # WASI module (SANDBOXED in wasmtime)
+  plugin.json
+  plugin.wasm
 ```
+
+The entrypoint path decides the shape: a `.wasm` entrypoint runs in the WASI
+sandbox and must be a WebAssembly binary module (checked at install and
+discovery); anything else is treated as a native executable and spawned as a
+process. Everything else about the bundle - manifest validation, path rules,
+protocol, bundle identity, signatures and trust policy - is identical.
 
 `plugin.json`:
 
@@ -50,7 +60,9 @@ Rules enforced by the host:
 - Frontends declare `source`; backends declare `target`; dependency mappers
   declare both. Validators, build providers and formatter providers need
   neither.
-- `entrypoint` is a safe relative path inside the bundle.
+- `entrypoint` is a safe relative path inside the bundle. A `.wasm`
+  entrypoint selects the WASI sandbox; any other entrypoint is a native
+  executable.
 - `permissions.filesystem` must be `"none"`; `network` and `process` must be
   false or absent. The manifest cannot grant capabilities the runtime does not
   implement.
@@ -169,12 +181,26 @@ does not bypass digest pinning.
 
 ## 2. Wire protocol
 
-The host spawns the entrypoint with:
+The protocol is identical for both bundle shapes. For a native entrypoint the
+host spawns it with:
 
 - A cleared environment, except the minimal platform keys `SYSTEMROOT`,
   `WINDIR`, `TEMP`, `TMP` and `TMPDIR` when present.
 - An empty temporary sandbox directory as the working directory.
 - stdout connected to the protocol and stderr discarded.
+
+For a WASI entrypoint the host hosts the module in-process with wasmtime and:
+
+- Starts it with an empty environment and an empty argument list.
+- Preopens only the plugin's own bundle directory, read-only, at guest path
+  `/`.
+- Feeds stdin exactly one bounded request line and then EOF; stdout is the
+  protocol, bounded at 1 MiB, and stderr is discarded.
+- Disables TCP, UDP and IP name lookup. Only WASI p1 host functions are
+  linked, and WASI p1 has no process-spawning interface.
+- Instantiates a fresh instance per request, so a WASI plugin must not rely on
+  in-memory state persisting across requests; state has to travel in the
+  request/response protocol.
 
 Messages are one JSON object per line. The host writes:
 
@@ -374,6 +400,32 @@ Any case whose `passed` is not true, a missing `cases` array, or a plugin error
 fails the command with exit code 6. The fixture in this repository implements a
 deterministic passing suite.
 
+### 2.7 WASI sandbox limits and trust levels
+
+`WasiPlugin::load` and `PluginRunner::open` enforce these limits for every
+request (all configurable through `WasiSandboxLimits` except the message cap):
+
+| Limit | Default | Enforced by |
+|---|---|---|
+| Linear memory | 256 MiB | wasmtime `StoreLimits` (growth traps) |
+| CPU fuel | 10,000,000,000 units | wasmtime fuel (exhaustion traps) |
+| Wall-clock time | 30 s | epoch-interruption watchdog thread |
+| Protocol message | 1 MiB | bounded stdin buffer and bounded stdout pipe |
+
+Trust levels are reported per execution path, never per file extension:
+`PluginTrust::TrustedUnsandboxed` for a native process plugin and
+`PluginTrust::Sandboxed` for a WASI plugin that actually runs under wasmtime.
+`InstalledPlugin::entrypoint_kind()` reports only the bundle shape
+(`PluginEntrypointKind::Native`/`Wasi`).
+
+What the WASI sandbox guarantees: the guest cannot open paths outside the
+read-only bundle preopen, cannot write anywhere, cannot inherit host
+environment variables or arguments, cannot resolve network addresses or use
+TCP/UDP, and cannot spawn processes because no such host function exists. What
+it does not guarantee: protection from bugs in wasmtime itself, an independent
+security review (none has been done), or persistence of in-memory state across
+requests. Native plugins are not sandboxed at all.
+
 ## 3. Compile-time API
 
 Add the crate as a path dependency in this workspace:
@@ -506,14 +558,20 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
 
 - Treat the source project as read-only. Plugin output is untrusted input to the
   host.
-- Dynamic plugins run as the invoking user. Process isolation, a cleared
-  environment, an empty working directory and bounded messages are enforced,
-  but this is not an OS-level security sandbox. Install only plugins you trust.
-  Native plugins are explicitly TRUSTED/UNSANDBOXED; WASI/WASM sandboxing is
-  deferred with a recorded risk decision in [`THREAT-MODEL.md`](THREAT-MODEL.md).
+- Native dynamic plugins run as the invoking user. Process isolation, a
+  cleared environment, an empty working directory and bounded messages are
+  enforced, but that is not an OS-level security sandbox: native plugins are
+  explicitly TRUSTED/UNSANDBOXED. Install only plugins you trust.
+- WASI plugins (`.wasm` entrypoints) run in-process under wasmtime with a
+  read-only bundle preopen, an empty environment, no network, no process
+  spawning and fuel/memory/time/message limits (see 2.7). They are marked
+  SANDBOXED only while actually running through the WASI runner. The guarantee
+  rests on wasmtime's correctness and has not had an independent security
+  review.
 - The manifest cannot grant filesystem, network or process capabilities. The
-  host rejects any manifest asking for more, but for a native executable those
-  fields are declarations, not kernel restrictions.
+  host rejects any manifest asking for more; for a native executable those
+  fields are declarations, not kernel restrictions, while the WASI sandbox
+  enforces its fixed policy independently of the manifest.
 - Validators and dependency resolvers receive data over the protocol, never a
   writable output path. The host validates every returned path and value.
 - Validators are read-only: a blocking finding stops publication before the
@@ -566,7 +624,11 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
 | `plugin ... is not a language frontend` | The manifest `kind` does not match the flag you used. |
 | `plugin.json must be a regular file` | The manifest is missing, a symlink, or not a file. |
 | `entrypoint ... unsafe` | Use a relative path inside the bundle without `..`. |
-| `plugin did not answer within ... ms` | The plugin blocked or the default 30 s timeout is too short for its work. |
+| `plugin did not answer within ... ms` | The plugin blocked or the default 30 s timeout is too short for its work (applies to native and WASI plugins). |
+| `WASI plugin sandbox: plugin exceeded its ... fuel CPU limit` | The request does more work than the fuel budget allows; raise `WasiSandboxLimits::fuel` or reduce the work. |
+| `WASI plugin sandbox: plugin exceeded its ... memory limit` | The request allocates more than the memory budget; raise `WasiSandboxLimits::memory_bytes` or stream less data. |
+| `WASI plugin must export \`_start\` ...` | Build a command module (`main`), for example with `rustc --target wasm32-wasip1`. |
+| `WASI entrypoint ... is not a WebAssembly binary module` | The entrypoint is a native executable named `.wasm`; rename it or ship an actual module. |
 | `response exceeds the ... limit` | Stream smaller results; one message is capped at 1 MiB. |
 | `plugin returned invalid semantic IR` | Emit the versioned IR schema and validate it before responding. |
 | `validator referenced a path outside the staged output` | Report only paths the host sent in the request. |

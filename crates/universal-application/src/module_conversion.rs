@@ -552,26 +552,29 @@ struct ModuleOutputDiskFile {
 
 /// Persistent cache root. It lives under the shared `UNIVERSAL` cache directory
 /// so `universal cache clear` (which removes that directory) also clears it.
-fn module_output_disk_root() -> std::path::PathBuf {
+/// `None` means the shared directory is not private to this user, so the disk
+/// cache is bypassed rather than trusting pre-created state.
+fn module_output_disk_root() -> Option<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(root) = MODULE_OUTPUT_DISK_ROOT_OVERRIDE.with(|cell| cell.borrow().clone()) {
-        return root;
+        return Some(root);
     }
-    std::env::temp_dir()
-        .join(".universal-cache")
-        .join("module-output")
+    crate::persistent_cache_root().map(|root| root.join("module-output"))
 }
 
-fn module_output_disk_entries_root() -> std::path::PathBuf {
-    module_output_disk_root().join("v1")
+fn module_output_disk_entries_root() -> Option<std::path::PathBuf> {
+    module_output_disk_root().map(|root| root.join("v1"))
 }
 
-fn module_output_disk_schema_path() -> std::path::PathBuf {
-    module_output_disk_root().join("schema.json")
+fn module_output_disk_schema_path() -> Option<std::path::PathBuf> {
+    module_output_disk_root().map(|root| root.join("schema.json"))
 }
 
 fn module_output_disk_schema_status() -> &'static str {
-    match fs::read(module_output_disk_schema_path()) {
+    let Some(path) = module_output_disk_schema_path() else {
+        return "unavailable";
+    };
+    match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
             .and_then(|value| {
@@ -611,9 +614,15 @@ pub struct ModuleOutputDiskEntryInfo {
 
 /// Current state of the persistent module-output cache.
 pub fn module_output_disk_snapshot() -> ModuleOutputDiskSnapshot {
-    let entries = scan_module_output_disk_entries(&module_output_disk_entries_root());
+    let entries = module_output_disk_entries_root()
+        .map(|root| scan_module_output_disk_entries(&root))
+        .unwrap_or_default();
     ModuleOutputDiskSnapshot {
-        root: module_output_disk_root().to_string_lossy().into_owned(),
+        root: module_output_disk_root()
+            .map(|root| root.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                "<unavailable: cache directory is not private to this user>".to_string()
+            }),
         schema_version: MODULE_OUTPUT_DISK_SCHEMA_VERSION,
         schema_status: module_output_disk_schema_status().to_string(),
         entries: entries.len(),
@@ -625,7 +634,9 @@ pub fn module_output_disk_snapshot() -> ModuleOutputDiskSnapshot {
 
 /// Persistent module-output entries in eviction order (oldest first).
 pub fn module_output_disk_entries() -> Vec<ModuleOutputDiskEntryInfo> {
-    scan_module_output_disk_entries(&module_output_disk_entries_root())
+    module_output_disk_entries_root()
+        .map(|root| scan_module_output_disk_entries(&root))
+        .unwrap_or_default()
         .into_iter()
         .map(
             |(path, bytes, modified_unix_seconds)| ModuleOutputDiskEntryInfo {
@@ -645,7 +656,12 @@ pub fn module_output_disk_entries() -> Vec<ModuleOutputDiskEntryInfo> {
 /// marker discards the entries. A future or unreadable marker makes the disk
 /// cache bypass itself rather than guessing at an unknown layout.
 fn migrate_module_output_disk_schema() -> bool {
-    let root = module_output_disk_root();
+    let Some(root) = module_output_disk_root() else {
+        return false;
+    };
+    let Some(schema_path) = module_output_disk_schema_path() else {
+        return false;
+    };
     match module_output_disk_schema_status() {
         "current" => true,
         "missing" => {
@@ -655,7 +671,7 @@ fn migrate_module_output_disk_schema() -> bool {
                 "description": "UNIVERSAL persistent module output cache schema"
             }))
             .unwrap_or_default();
-            fs::write(module_output_disk_schema_path(), bytes).is_ok()
+            crate::write_cache_file_atomically(&schema_path, &bytes).is_ok()
         }
         "stale" => {
             let _ = fs::remove_dir_all(root.join("v1"));
@@ -664,14 +680,14 @@ fn migrate_module_output_disk_schema() -> bool {
                 "description": "UNIVERSAL persistent module output cache schema"
             }))
             .unwrap_or_default();
-            fs::write(module_output_disk_schema_path(), bytes).is_ok()
+            crate::write_cache_file_atomically(&schema_path, &bytes).is_ok()
         }
         _ => false,
     }
 }
 
-fn module_output_disk_entry_path(key: &str) -> std::path::PathBuf {
-    module_output_disk_entries_root().join(format!("{key}.json"))
+fn module_output_disk_entry_path(key: &str) -> Option<std::path::PathBuf> {
+    module_output_disk_entries_root().map(|root| root.join(format!("{key}.json")))
 }
 
 /// Reads one disk entry and verifies every integrity digest before reuse.
@@ -681,7 +697,10 @@ fn module_output_disk_lookup(key: &str, ir_digest: &str) -> Option<Vec<Generated
         crate::CacheCounters::record(&counters.bypassed);
         return None;
     }
-    let path = module_output_disk_entry_path(key);
+    let Some(path) = module_output_disk_entry_path(key) else {
+        crate::CacheCounters::record(&counters.bypassed);
+        return None;
+    };
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -761,11 +780,16 @@ fn module_output_disk_store(key: &str, ir_digest: &str, files: &[GeneratedFile])
         crate::CacheCounters::record(&counters.bypassed);
         return;
     }
-    let entries_root = module_output_disk_entries_root();
+    let Some(entries_root) = module_output_disk_entries_root() else {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    };
     if fs::create_dir_all(&entries_root).is_err() {
         return;
     }
-    let destination = module_output_disk_entry_path(key);
+    let Some(destination) = module_output_disk_entry_path(key) else {
+        return;
+    };
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -1054,8 +1078,9 @@ fn module_file_cache_invalidate(key: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     entries.retain(|entry| entry.key != key);
-    let path = module_file_disk_entry_path(key);
-    let _ = fs::remove_file(path);
+    if let Some(path) = module_file_disk_entry_path(key) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1067,20 +1092,23 @@ struct ModuleFileDiskEntry {
     contents: String,
 }
 
-fn module_file_disk_root() -> std::path::PathBuf {
-    module_output_disk_root().join("files")
+fn module_file_disk_root() -> Option<std::path::PathBuf> {
+    module_output_disk_root().map(|root| root.join("files"))
 }
 
-fn module_file_disk_entries_root() -> std::path::PathBuf {
-    module_file_disk_root().join("v1")
+fn module_file_disk_entries_root() -> Option<std::path::PathBuf> {
+    module_file_disk_root().map(|root| root.join("v1"))
 }
 
-fn module_file_disk_schema_path() -> std::path::PathBuf {
-    module_file_disk_root().join("schema.json")
+fn module_file_disk_schema_path() -> Option<std::path::PathBuf> {
+    module_file_disk_root().map(|root| root.join("schema.json"))
 }
 
 fn module_file_disk_schema_status() -> &'static str {
-    match fs::read(module_file_disk_schema_path()) {
+    let Some(path) = module_file_disk_schema_path() else {
+        return "unavailable";
+    };
+    match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
             .and_then(|value| {
@@ -1099,9 +1127,15 @@ fn module_file_disk_schema_status() -> &'static str {
 }
 
 pub fn module_file_disk_snapshot() -> ModuleOutputDiskSnapshot {
-    let entries = scan_module_file_disk_entries(&module_file_disk_entries_root());
+    let entries = module_file_disk_entries_root()
+        .map(|root| scan_module_file_disk_entries(&root))
+        .unwrap_or_default();
     ModuleOutputDiskSnapshot {
-        root: module_file_disk_root().to_string_lossy().into_owned(),
+        root: module_file_disk_root()
+            .map(|root| root.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                "<unavailable: cache directory is not private to this user>".to_string()
+            }),
         schema_version: MODULE_FILE_DISK_SCHEMA_VERSION,
         schema_status: module_file_disk_schema_status().to_string(),
         entries: entries.len(),
@@ -1113,7 +1147,9 @@ pub fn module_file_disk_snapshot() -> ModuleOutputDiskSnapshot {
 
 /// Persistent per-file entries in eviction order (oldest first).
 pub fn module_file_disk_entries() -> Vec<ModuleOutputDiskEntryInfo> {
-    scan_module_file_disk_entries(&module_file_disk_entries_root())
+    module_file_disk_entries_root()
+        .map(|root| scan_module_file_disk_entries(&root))
+        .unwrap_or_default()
         .into_iter()
         .map(
             |(path, bytes, modified_unix_seconds)| ModuleOutputDiskEntryInfo {
@@ -1131,7 +1167,12 @@ pub fn module_file_disk_entries() -> Vec<ModuleOutputDiskEntryInfo> {
 /// Applies the on-disk schema policy: missing initializes, stale discards,
 /// future/unreadable bypasses rather than guessing at an unknown layout.
 fn migrate_module_file_disk_schema() -> bool {
-    let root = module_file_disk_root();
+    let Some(root) = module_file_disk_root() else {
+        return false;
+    };
+    let Some(schema_path) = module_file_disk_schema_path() else {
+        return false;
+    };
     let write_marker = || {
         let _ = fs::create_dir_all(&root);
         let bytes = serde_json::to_vec_pretty(&serde_json::json!({
@@ -1139,7 +1180,7 @@ fn migrate_module_file_disk_schema() -> bool {
             "description": "UNIVERSAL persistent per-file module output cache schema"
         }))
         .unwrap_or_default();
-        fs::write(module_file_disk_schema_path(), bytes).is_ok()
+        crate::write_cache_file_atomically(&schema_path, &bytes).is_ok()
     };
     match module_file_disk_schema_status() {
         "current" => true,
@@ -1152,8 +1193,8 @@ fn migrate_module_file_disk_schema() -> bool {
     }
 }
 
-fn module_file_disk_entry_path(key: &str) -> std::path::PathBuf {
-    module_file_disk_entries_root().join(format!("{key}.json"))
+fn module_file_disk_entry_path(key: &str) -> Option<std::path::PathBuf> {
+    module_file_disk_entries_root().map(|root| root.join(format!("{key}.json")))
 }
 
 fn module_file_disk_lookup(key: &str, relative_path: &str) -> Option<String> {
@@ -1162,7 +1203,10 @@ fn module_file_disk_lookup(key: &str, relative_path: &str) -> Option<String> {
         crate::CacheCounters::record(&counters.bypassed);
         return None;
     }
-    let path = module_file_disk_entry_path(key);
+    let Some(path) = module_file_disk_entry_path(key) else {
+        crate::CacheCounters::record(&counters.bypassed);
+        return None;
+    };
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -1222,11 +1266,16 @@ fn module_file_disk_store(key: &str, relative_path: &str, contents: &str) {
         crate::CacheCounters::record(&counters.bypassed);
         return;
     }
-    let entries_root = module_file_disk_entries_root();
+    let Some(entries_root) = module_file_disk_entries_root() else {
+        crate::CacheCounters::record(&counters.bypassed);
+        return;
+    };
     if fs::create_dir_all(&entries_root).is_err() {
         return;
     }
-    let destination = module_file_disk_entry_path(key);
+    let Some(destination) = module_file_disk_entry_path(key) else {
+        return;
+    };
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -9526,7 +9575,7 @@ export function classify(value: number): string {
             );
 
             // Tampering both levels discards the entry instead of reusing it.
-            let path = module_file_disk_entry_path(&key);
+            let path = module_file_disk_entry_path(&key).unwrap();
             let mut stored: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             stored["contents"] = serde_json::json!("value = 3\n");
@@ -9585,7 +9634,7 @@ export function classify(value: number): string {
             assert!(crate::CacheCounters::value(&counters.corrupted) >= 1);
 
             // Corrupting the disk entry as well makes the lookup fail.
-            let entry = module_output_disk_entry_path("key");
+            let entry = module_output_disk_entry_path("key").unwrap();
             let mut stored: serde_json::Value =
                 serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
             stored["files"][0]["contents"] = serde_json::json!("value = 3\n");
@@ -9623,17 +9672,24 @@ export function classify(value: number): string {
         with_module_output_disk_root(root.clone(), || {
             // Missing marker: initialized, existing entries are kept (each one
             // validates itself before reuse).
-            fs::create_dir_all(module_output_disk_entries_root()).unwrap();
-            fs::write(module_output_disk_entries_root().join("entry.json"), "{}").unwrap();
+            fs::create_dir_all(module_output_disk_entries_root().unwrap()).unwrap();
+            fs::write(
+                module_output_disk_entries_root()
+                    .unwrap()
+                    .join("entry.json"),
+                "{}",
+            )
+            .unwrap();
             assert!(migrate_module_output_disk_schema());
             assert_eq!(module_output_disk_schema_status(), "current");
             assert!(module_output_disk_entries_root()
+                .unwrap()
                 .join("entry.json")
                 .exists());
 
             // Stale marker: entries are discarded and the marker is rewritten.
             fs::write(
-                module_output_disk_schema_path(),
+                module_output_disk_schema_path().unwrap(),
                 serde_json::json!({ "schema_version": 0 }).to_string(),
             )
             .unwrap();
@@ -9641,12 +9697,13 @@ export function classify(value: number): string {
             assert!(migrate_module_output_disk_schema());
             assert_eq!(module_output_disk_schema_status(), "current");
             assert!(!module_output_disk_entries_root()
+                .unwrap()
                 .join("entry.json")
                 .exists());
 
             // Future marker: the cache bypasses itself instead of guessing.
             fs::write(
-                module_output_disk_schema_path(),
+                module_output_disk_schema_path().unwrap(),
                 serde_json::json!({ "schema_version": 999 }).to_string(),
             )
             .unwrap();
@@ -9698,7 +9755,7 @@ export function classify(value: number): string {
             )
             .is_some());
             assert!(
-                scan_module_output_disk_entries(&module_output_disk_entries_root()).len()
+                scan_module_output_disk_entries(&module_output_disk_entries_root().unwrap()).len()
                     <= MAX_MODULE_OUTPUT_DISK_ENTRIES
             );
         });
