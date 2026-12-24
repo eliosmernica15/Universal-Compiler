@@ -580,7 +580,7 @@ pub struct SemanticIrMetadata {
     pub required_features: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceSpan {
     pub source_id: String,
     pub start_byte: u64,

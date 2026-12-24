@@ -1,0 +1,7 @@
+{
+  "name": "web",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": { "react": "^19.0.0" },
+  "devDependencies": { "typescript": "^5.6.0" }
+}

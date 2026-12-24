@@ -1,6 +1,14 @@
 # Project Specification
 
-The canonical spec is TOML, schema version 1:
+The canonical spec is TOML. Two schema versions are accepted by
+`universal-config`: schema version 1 (the executed schema for scaffold and the
+current conversion paths) and schema version 2 (a conversion schema with a
+repeatable output list, parsed and validated but not yet executed by the CLI or
+planner).
+
+## Schema version 1
+
+Schema version 1 document:
 
 ```toml
 schema_version = 1
@@ -101,3 +109,156 @@ return types; supported function bodies contain blocks, typed `let`/`const` bind
 parentheses, binary operators, member access, and calls to known declarations. Named types
 resolve within the file or through named relative imports. Unsupported statements, expressions,
 and types block conversion with a file, line, and reason; nothing is silently dropped.
+
+## Schema version 2: repeatable conversion outputs
+
+Schema version 2 replaces the fixed conversion roles with a non-empty
+`[[outputs]]` list. It is parsed and validated by `universal_config::parse_spec`
+(dispatches on the schema version) and `universal_config::parse_v2_spec`
+(version 2 only); `universal_config::read_conversion_spec` reads it from disk.
+The CLI, planner and backends consume it in a later milestone, so a version 2
+document is currently a validated description, not an executed conversion.
+Version 1 documents keep their current behavior.
+
+```toml
+schema_version = 2
+
+[project]
+name = "sample-app"
+mode = "convert"
+
+[sources]
+selection = "all-supported"
+unsupported_policy = "fail"
+
+[conversion]
+mode = "fanout"
+publication = "atomic"
+
+[[outputs]]
+id = "python"
+language = "python"
+framework = "dataclasses"
+profile = "module"
+platform = "server"
+directory = "python"
+
+[[outputs]]
+id = "rust"
+language = "rust"
+framework = "module"
+directory = "rust"
+
+[[outputs]]
+id = "go"
+language = "go"
+framework = "module"
+directory = "go"
+
+[output]
+strategy = "new-directory"
+```
+
+### Fields
+
+Root fields are `schema_version`, `project`, `sources`, `conversion`, `outputs`
+and `output`. Unknown fields are rejected at every level, exactly as in version 1.
+
+- `[project]` (required): `name` follows the version 1 rules (non-empty after
+  trimming, at most 128 characters, no control characters). `mode` is `convert`
+  or `re-architect`. Scaffold specifications stay on schema version 1 because
+  scaffold roles are not conversion outputs.
+- `[sources]` (optional): `selection` is `all-supported` (default), `languages`
+  or `components`. `languages` and `components` are arrays of at most 16 unique
+  non-empty selectors (at most 128 characters each, no control characters);
+  `languages` is allowed only with `selection = "languages"` and `components`
+  only with `selection = "components"`. `unsupported_policy` is `fail`
+  (default), `partial` or `exclude`.
+- `[conversion]` (optional): `mode` is `fanout` (default) or `single`
+  (`single` requires exactly one output). `publication` is `atomic` (default)
+  or `per-target`.
+- `[[outputs]]` (required): one or more output entries, in document order.
+- `[output]` (required): `strategy` is `new-directory` or
+  `separate-destination`, as in version 1.
+
+Each `[[outputs]]` entry accepts:
+
+- `id` (required): stable identifier, 1 to 64 characters, starting with an ASCII
+  letter or digit and containing only ASCII letters, digits, `-`, `_` or `.`.
+  It is unique within the document (case-sensitively).
+- `language` (required): target language id, for example `python`, `rust` or
+  `go`.
+- `framework`, `platform`, `profile` (optional): target configuration
+  identifiers, for example framework `dataclasses` or `plugin:<plugin-id>`,
+  platform `server`, profile `module` or `dto`.
+- `directory` (required): a safe relative output directory (see below).
+- `options` (optional): a table of at most 32 target-specific options. Keys are
+  1 to 64 ASCII letters, digits, `-`, `_` or `.`. Values are strings (at most
+  1024 characters), booleans, integers, or arrays of at most 16 strings.
+
+### Output directories
+
+`directory` is relative to the selected output root and is confined to it. It
+must be non-empty, at most 256 characters, use `/` as the separator, and must
+not be absolute or contain a drive prefix, a backslash, empty components, `.`
+or `..` components, a trailing `/`, control characters, the characters
+`< > : " | ? *`, a component ending in `.` or a space, or a reserved Windows
+device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, with or
+without an extension). Directories are unique case-insensitively (Windows
+destinations fold case) and no output directory may be nested inside another
+output's directory: every target gets its own directory.
+
+### Target compatibility
+
+Target languages and their profiles/frameworks come from the target descriptor
+registry (`universal_config::target_descriptors`), which is queryable by
+language and by compatibility (`target_descriptors_for_language`,
+`matching_target_descriptors`, `compatible_target_descriptors`). Each descriptor
+records a stable target id, display name, language, supported profiles,
+frameworks and platforms, supported Project IR schema versions, the dependency
+mapping provider, validator options, capability status, known limitations and
+the conformance suite identity. Registered built-in targets are
+`python-dataclasses-module`, `python-pydantic-dto`, `rust-module`,
+`rust-dto-structs` and `go-module`.
+
+An output's `language` must be known to the registry, and its optional
+`profile`/`framework` must match at least one descriptor for that language;
+otherwise the error lists the supported combinations. `framework =
+"plugin:<id>"` selects a dynamic plugin backend and is not restricted to the
+built-in descriptors. Duplicate languages are allowed when ids and directories
+differ (for example one Python output per framework).
+
+### Resource ceilings
+
+The limits are resource bounds, not semantic target counts: any positive
+number of outputs up to the ceiling is valid.
+
+| Limit | Value |
+|---|---|
+| Specification size | 1 MiB |
+| Outputs per specification (`MAX_OUTPUTS`) | 32 |
+| Options per output (`MAX_OUTPUT_OPTIONS`) | 32 |
+| Output id length (`MAX_OUTPUT_ID_CHARS`) | 64 characters |
+| Output directory length (`MAX_OUTPUT_DIRECTORY_CHARS`) | 256 characters |
+| Entries per source selector (`MAX_SOURCE_SELECTORS`) | 16 |
+| String option length | 1024 characters |
+| String-list option entries | 16 |
+
+### Migration and compatibility policy
+
+- Version 1 documents are still parsed by the version 1 parser and adapted in
+  memory by `universal_config::adapt_v1_spec`; they are never rewritten on
+  disk. In `convert`/`re-architect` mode each `[targets.<role>]` becomes an
+  output whose id and directory are the role, preserving the existing
+  `backend/` and `shared/` layout and every target field. Scaffold roles are
+  preserved in the adapted view but produce no outputs.
+- The adapter does not re-interpret a version 1 document: it performs no target
+  compatibility checks, so everything the version 1 parser accepts is adapted
+  with identical meaning. Target compatibility is checked only for native
+  version 2 documents.
+- Unknown fields are rejected in both versions; version 1 also rejects unknown
+  target roles. Persisted IR, plans and caches follow ADR 0007: the current
+  schema is read, older data is migrated only through an explicit tested
+  migration (otherwise invalidated with a reported reason), and newer data is
+  rejected with a clear error. Version 1 has no deprecation date yet.
+

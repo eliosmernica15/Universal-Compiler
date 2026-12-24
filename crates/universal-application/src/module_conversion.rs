@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use universal_config::{
+    ConversionMode, ConversionSpec, OutputOptionValue, OutputSpec, PublicationPolicy,
+};
 use universal_core::{
     ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind,
     DependencyMapping, Envelope, Expression, ExpressionKind, LiteralValue, PrimitiveType,

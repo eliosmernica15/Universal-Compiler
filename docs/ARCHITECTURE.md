@@ -64,3 +64,102 @@ dispatched at runtime by the conversion pipeline. They are separate executables 
 bounded JSON protocol; no external code is linked into the UNIVERSAL process. This is process
 isolation as the invoking user, not an OS sandbox. Framework, build and formatter provider
 kinds are manifest/API only, without runtime dispatch. See [`PLUGINS.md`](PLUGINS.md).
+
+## Target design: multi-source, multi-target engine
+
+> **Status: target design, not implemented.** No structure or stage in this section exists
+> in this snapshot unless the "Current state" column below says so. Today conversion reads
+> one source language per request (the CLI `--source-language` option selects one language at
+> a time, and a project with several source languages is refused by default), and module
+> conversion accepts `[targets.backend]` with an optional `[targets.shared]` under
+> specification schema version 1. The decision record is
+> [`ADR 0007`](architecture/decisions/0007-multi-source-project-ir-and-output-list.md).
+
+Intended pipeline:
+
+```text
+CLI / MCP / Rust library API
+             |
+             v
+      Application services
+             |
+             v
+Workspace & project discovery -> Project source inventory
+             |
+             v
+Component / package / service graph
+             |
+             v
+Frontend registry (selected by stable language ID)
+   /            |               \
+  v             v                v
+TypeScript     Python           Go / Java / future
+   \            |               /
+    v           v              v
+Language-aware SemanticIr units
+(language ID, semantic profile, source spans, module identity)
+             |
+             v
+IR validation + source mapping
+             |
+             v
+ProjectIr assembly / symbol resolution
+             |
+             v
+Project dependency + contract resolver
+             |
+             v
+Compatibility matrix -> deterministic conversion plan
+             |
+             v
+Target registry
+   /            |               \
+  v             v                v
+Python          Rust            Go / future
+   \            |               /
+    v           v              v
+Target-specific lowering / dependency mapping
+             |
+             v
+Independent target project generation
+             |
+             v
+Formatting / static / build validation
+             |
+             v
+Multi-output staging + transaction manager
+             |
+             v
+Atomic publication / recovery / reports
+```
+
+Pipeline responsibilities in the target design:
+
+- **Project source inventory:** one typed inventory of every discovered path, with file
+  classification and evidence, language groups, components and a project graph. No
+  selected file is silently dropped; every unconsumed file is explained.
+- **Frontend registry:** descriptors selected by stable language ID and semantic profile.
+  Each frontend declares the files it consumed and returns validated IR units.
+- **ProjectIr assembly:** validates unit, module and symbol identities, source-span
+  ownership and cross-language boundaries. It composes the existing versioned
+  `SemanticIr` units instead of flattening them; see ADR 0007.
+- **Compatibility matrix and planner:** computes a result for every source group and
+  target output pair, then emits a deterministic, previewable plan.
+- **Target registry and generation:** each output is lowered, generated and validated
+  independently, with its own dependencies, manifest and report.
+- **Publication:** all outputs are staged under one root and committed atomically through
+  the existing transaction/journal and recovery model.
+
+Crate responsibilities in the target design (current state in the right column):
+
+| Crate | Target responsibility | Current state |
+|---|---|---|
+| `universal-core` | Project IR types composing `SemanticIrUnit`, target output request schema, capability and status types, versioned serialization contracts. | Semantic IR, plan/report envelopes and plugin registry records exist; `ProjectIr` and the target output schema do not. |
+| `universal-project` | One source inventory (components, language groups, file classification, manifest evidence), frontend adapters and source fingerprints. | Discovery and TypeScript/Python/JavaScript/Go/Java frontends exist; `read_module_sources` still returns one language. |
+| `universal-config` | Strict parsing of the repeatable output list (schema version 2) with an explicit version 1 adapter. | Schema version 1 with named target roles only. |
+| `universal-application` | Analyze, assemble `ProjectIr`, build the compatibility matrix, plan, lower/generate each target, validate, stage and publish. | Plan/generate/stage/publish for existing conversions; module targets are capped at backend plus optional shared. |
+| Plugin crates | Multi-source frontend and multi-target backend contracts with host validation and bounds. | Process-isolated runtime for frontend, backend, dependency mapper and validator plugins. |
+| `universal-cli`, MCP adapter | Adapters over the same application services, with shared capability data. | Single-source conversions and one or two module targets today. |
+
+None of the target-design rows is a claim of working multi-source or multi-target
+conversion. Support status remains in [`SUPPORTED-MATRIX.md`](SUPPORTED-MATRIX.md).
