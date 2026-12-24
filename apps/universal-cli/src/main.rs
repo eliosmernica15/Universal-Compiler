@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use universal_application::UniversalApplication;
 use universal_config::{
-    example_spec, example_spec_for_targets, read_spec, validate_and_parse, ScaffoldTargets,
+    example_spec, example_spec_for_targets, parse_spec, read_spec, validate_and_parse,
+    ScaffoldTargets,
 };
 use universal_project::{
     canonicalize_root, compare_project_files, file_fingerprint, ProjectFileChanges,
@@ -2251,7 +2252,24 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
         ));
     }
     let spec_path = spec_path.ok_or((EXIT_INVALID_ARGUMENT, "--spec is required".to_string()))?;
-    let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    let spec_text = std::fs::read_to_string(&spec_path)
+        .map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    let conversion_spec =
+        parse_spec(&spec_text).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    let spec = if conversion_spec.schema_version == 2 {
+        // Version-2 documents are consumed natively; do not send them through
+        // the version-1 reader. Synthesize the additive legacy view for the
+        // shared destination and mode checks below.
+        universal_core::ArchitectureSpec {
+            schema_version: conversion_spec.schema_version,
+            project_name: conversion_spec.project_name.clone(),
+            mode: conversion_spec.mode.clone(),
+            output_strategy: conversion_spec.output_strategy.clone(),
+            targets: BTreeMap::new(),
+        }
+    } else {
+        read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?
+    };
     if source_language.is_some()
         && (spec.mode != "convert" || !universal_application::is_module_spec(&spec))
     {
@@ -2270,6 +2288,49 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
     }
     let destination = output.unwrap_or_else(|| default_scaffold_output(&base));
     if spec.mode == "convert" {
+        if conversion_spec.schema_version == 2 {
+            if destination.exists() {
+                return Err((
+                    EXIT_OUTPUT_CONFLICT,
+                    format!(
+                        "output destination already exists: {}",
+                        destination.display()
+                    ),
+                ));
+            }
+            let result = app
+                .convert_module_for_conversion_spec(&base, &conversion_spec, &destination)
+                .map_err(|error| match error {
+                    universal_application::ApplicationError::UnsafeOutput(_) => {
+                        (EXIT_OUTPUT_CONFLICT, error.to_string())
+                    }
+                    universal_application::ApplicationError::Unsupported(_) => {
+                        (EXIT_UNSUPPORTED, error.to_string())
+                    }
+                    universal_application::ApplicationError::Project(_) => {
+                        (EXIT_FAILED_PREFLIGHT, error.to_string())
+                    }
+                    _ => (EXIT_INTERNAL_ERROR, error.to_string()),
+                })?;
+            if json {
+                print_json(&result);
+            } else {
+                println!(
+                    "Multi-output conversion generated: {}",
+                    result.data.destination
+                );
+                println!(
+                    "  Targets: {} | IR cache: {} | Output cache: {}",
+                    result.data.target,
+                    result.data.ir_cache_status,
+                    result.data.output_cache_status
+                );
+                for file in &result.data.files {
+                    println!("  - {file}");
+                }
+            }
+            return Ok(());
+        }
         if universal_application::is_module_spec(&spec) {
             let map_error = |error: universal_application::ApplicationError| match error {
                 universal_application::ApplicationError::UnsafeOutput(_) => {

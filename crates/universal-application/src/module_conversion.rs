@@ -11,9 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use universal_config::{
-    ConversionMode, ConversionSpec, OutputOptionValue, OutputSpec, PublicationPolicy,
-};
+use universal_config::ConversionSpec;
 use universal_core::{
     ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind,
     DependencyMapping, Envelope, Expression, ExpressionKind, LiteralValue, PrimitiveType,
@@ -98,6 +96,8 @@ struct ConversionHooks<'a, C, P> {
     external_validator: Option<&'a dyn ExternalValidator>,
     resolver_bundle_digest: Option<&'a str>,
     validator_bundle_digest: Option<&'a str>,
+    /// Version-2 output list generalized beyond the legacy backend/shared roles.
+    targets_override: Option<Vec<(String, ModuleTarget)>>,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
@@ -1780,6 +1780,25 @@ impl ModuleTarget {
             return Some(Self::GoModule);
         }
         None
+    }
+
+    /// Generalize the module target list to any positive number of independently
+    /// configured outputs from a version-2 conversion specification.
+    pub fn targets_from_conversion_spec(spec: &ConversionSpec) -> Option<Vec<(String, Self)>> {
+        if spec.mode != "convert" || spec.outputs.is_empty() {
+            return None;
+        }
+        spec.outputs
+            .iter()
+            .map(|output| {
+                let target = TargetSpec {
+                    language: output.language.clone(),
+                    framework: output.framework.clone(),
+                    platform: output.platform.clone(),
+                };
+                Some((output.directory.clone(), Self::from_target(&target)?))
+            })
+            .collect()
     }
 
     fn targets_from_spec(spec: &ArchitectureSpec) -> Option<Vec<(String, Self)>> {
@@ -6947,6 +6966,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             None,
         )
@@ -6972,6 +6992,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             Some(backend),
         )
@@ -6997,6 +7018,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             None,
         )
@@ -7024,6 +7046,7 @@ impl UniversalApplication {
                 external_validator: plugins.validator,
                 resolver_bundle_digest: plugins.bundle_identity.dependency_resolver,
                 validator_bundle_digest: plugins.bundle_identity.validator,
+                targets_override: None,
             },
             plugins.backend,
         )
@@ -7055,6 +7078,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             None,
         )
@@ -7092,8 +7116,66 @@ impl UniversalApplication {
                 external_validator: plugins.validator,
                 resolver_bundle_digest: plugins.bundle_identity.dependency_resolver,
                 validator_bundle_digest: plugins.bundle_identity.validator,
+                targets_override: None,
             },
             plugins.backend,
+        )
+    }
+
+    /// Converts a version-2 conversion specification with any positive number of
+    /// independently configured outputs. All outputs share one analysis and are
+    /// published atomically through the existing staged transaction.
+    pub fn convert_module_for_conversion_spec(
+        &self,
+        source: &Path,
+        conversion_spec: &ConversionSpec,
+        destination: &Path,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        let targets =
+            ModuleTarget::targets_from_conversion_spec(conversion_spec).ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "version-2 conversion specification has no supported module outputs"
+                        .to_string(),
+                )
+            })?;
+        let spec = ArchitectureSpec {
+            schema_version: conversion_spec.schema_version,
+            project_name: conversion_spec.project_name.clone(),
+            mode: conversion_spec.mode.clone(),
+            output_strategy: conversion_spec.output_strategy.clone(),
+            targets: conversion_spec
+                .outputs
+                .iter()
+                .map(|output| {
+                    (
+                        output.directory.clone(),
+                        TargetSpec {
+                            language: output.language.clone(),
+                            framework: output.framework.clone(),
+                            platform: output.platform.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let is_cancelled = || false;
+        let before_publish = || {};
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            &spec,
+            destination,
+            None,
+            ConversionHooks {
+                is_cancelled: &is_cancelled,
+                before_publish: &before_publish,
+                external_frontend: None,
+                external_resolver: None,
+                external_validator: None,
+                resolver_bundle_digest: None,
+                validator_bundle_digest: None,
+                targets_override: Some(targets),
+            },
+            None,
         )
     }
 
@@ -7116,15 +7198,21 @@ impl UniversalApplication {
         let external_validator = hooks.external_validator;
         let resolver_bundle_digest = hooks.resolver_bundle_digest;
         let validator_bundle_digest = hooks.validator_bundle_digest;
-        self.validate_module_spec(spec)?;
+        if hooks.targets_override.is_none() {
+            self.validate_module_spec(spec)?;
+        }
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
         }
-        let targets = ModuleTarget::targets_from_spec(spec).ok_or_else(|| {
-            ApplicationError::Unsupported(
-                "no module conversion backend is available for this specification".to_string(),
-            )
-        })?;
+        let targets = hooks
+            .targets_override
+            .clone()
+            .or_else(|| ModuleTarget::targets_from_spec(spec))
+            .ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "no module conversion backend is available for this specification".to_string(),
+                )
+            })?;
         if destination.exists() {
             return Err(ApplicationError::UnsafeOutput(format!(
                 "{} already exists",

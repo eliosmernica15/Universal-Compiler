@@ -12,8 +12,7 @@ use universal_project::{
 };
 
 fn acceptance_fixture() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/inventory/acceptance")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inventory/acceptance")
 }
 
 /// A small, self-contained project with one valid source file in each of the
@@ -81,7 +80,10 @@ fn mixed_language_groups_run_all_frontends_in_one_request() {
         .map(|group| group.language.clone())
         .collect::<Vec<_>>();
     for expected in ["typescript", "python", "go", "java"] {
-        assert!(languages.contains(&expected.to_string()), "missing {expected}");
+        assert!(
+            languages.contains(&expected.to_string()),
+            "missing {expected}"
+        );
     }
     let selection = SelectionRequest::default()
         .resolve(&inventory)
@@ -110,7 +112,8 @@ fn project_ir_assembles_preserving_boundaries_and_round_trips() {
     let selection = SelectionRequest::default()
         .resolve(&inventory)
         .expect("selection");
-    let results = run_frontends(&inventory, &selection, &AtomicBool::new(false)).expect("frontends");
+    let results =
+        run_frontends(&inventory, &selection, &AtomicBool::new(false)).expect("frontends");
     let project_ir = assemble_project_ir(&inventory, results).expect("assembled Project IR");
     assert!(project_ir.validate().is_valid());
     assert_eq!(project_ir.language_units.len(), 4);
@@ -138,7 +141,10 @@ fn unsupported_selected_group_fails_closed_without_partial_publication() {
     .expect("selection");
     assert!(selection.languages.contains(&"java".to_string()));
     let result = run_frontends(&inventory, &selection, &AtomicBool::new(false));
-    assert!(result.is_err(), "unsupported Java source must not be published");
+    assert!(
+        result.is_err(),
+        "unsupported Java source must not be published"
+    );
 }
 
 #[test]

@@ -14,17 +14,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use universal_core::{
-    ConfigReference, DependencyEdge, Diagnostic, ExternalContract, FeatureEvidence, ProjectIr,
-    ProjectIrComponent, ProjectIrMetadata, ProjectModule, ProjectResource, ProjectSourceMap,
-    ProjectSourceMapEntry, ProjectSymbol, ProjectDependencyGraph, SemanticIr, SemanticIrUnit,
-    Severity, SymbolIndex, FEATURE_STATUSES, PROJECT_IR_GENERATOR, PROJECT_IR_SCHEMA_VERSION,
-    PROJECT_IR_VERSION,
+    ConfigReference, DependencyEdge, Diagnostic, ExternalContract, FeatureEvidence,
+    ProjectDependencyGraph, ProjectIr, ProjectIrComponent, ProjectIrMetadata, ProjectModule,
+    ProjectResource, ProjectSourceMap, ProjectSourceMapEntry, ProjectSymbol, SemanticIr,
+    SemanticIrUnit, Severity, SymbolIndex, FEATURE_STATUSES, PROJECT_IR_GENERATOR,
+    PROJECT_IR_SCHEMA_VERSION, PROJECT_IR_VERSION,
 };
 
 use crate::{
     canonical_language_id, extract_go_semantic_ir, extract_java_semantic_ir,
-    extract_python_semantic_ir, extract_typescript_semantic_ir, frontend_status,
-    ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
+    extract_python_semantic_ir, extract_typescript_semantic_ir, frontend_status, ProjectError,
+    ProjectSourceInventory, SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -91,11 +91,22 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
         supports_incremental_parsing: true,
         conformance_suite: "frontend_properties, ts_behavior, ts_async, ts_nullable",
         supported_features: &[
-            "interfaces", "aliases", "enums", "classes", "generics", "typed functions",
-            "control flow", "relative imports", "async", "exceptions",
+            "interfaces",
+            "aliases",
+            "enums",
+            "classes",
+            "generics",
+            "typed functions",
+            "control flow",
+            "relative imports",
+            "async",
+            "exceptions",
         ],
         known_unsupported: &[
-            "any", "decorators", "dynamic imports", "mixed data+method interfaces",
+            "any",
+            "decorators",
+            "dynamic imports",
+            "mixed data+method interfaces",
             "switch fallthrough",
         ],
     },
@@ -112,8 +123,17 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
         supports_module_resolution: true,
         supports_incremental_parsing: true,
         conformance_suite: "frontend_properties, js_frontend, ts_nullable",
-        supported_features: &["JSDoc-typed functions", "simple arrows", "nullable JSDoc types"],
-        known_unsupported: &["untyped JavaScript", "CommonJS require", "@typedef", "dynamic values"],
+        supported_features: &[
+            "JSDoc-typed functions",
+            "simple arrows",
+            "nullable JSDoc types",
+        ],
+        known_unsupported: &[
+            "untyped JavaScript",
+            "CommonJS require",
+            "@typedef",
+            "dynamic values",
+        ],
     },
     FrontendDescriptor {
         language_id: "python",
@@ -129,12 +149,25 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
         supports_incremental_parsing: true,
         conformance_suite: "frontend_properties, behavior, python_multipackage",
         supported_features: &[
-            "modules", "relative imports", "typed functions", "classes", "dataclasses",
-            "enums", "Protocol", "TypeVar/Generic", "control flow", "literal match",
+            "modules",
+            "relative imports",
+            "typed functions",
+            "classes",
+            "dataclasses",
+            "enums",
+            "Protocol",
+            "TypeVar/Generic",
+            "control flow",
+            "literal match",
         ],
         known_unsupported: &[
-            "dynamic imports", "decorators beyond dataclass", "defaults", "*args/**kwargs",
-            "comprehensions", "generators", "untyped parameters",
+            "dynamic imports",
+            "decorators beyond dataclass",
+            "defaults",
+            "*args/**kwargs",
+            "comprehensions",
+            "generators",
+            "untyped parameters",
         ],
     },
     FrontendDescriptor {
@@ -151,11 +184,20 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
         supports_incremental_parsing: true,
         conformance_suite: "frontend_properties, go_frontend, go_backend",
         supported_features: &[
-            "typed functions", "structs", "pointer receivers", "switch", "exceptions via panic",
+            "typed functions",
+            "structs",
+            "pointer receivers",
+            "switch",
+            "exceptions via panic",
         ],
         known_unsupported: &[
-            "generics", "interfaces", "maps", "multi-value returns", "multiple packages",
-            "imports", "integer division/modulo",
+            "generics",
+            "interfaces",
+            "maps",
+            "multi-value returns",
+            "multiple packages",
+            "imports",
+            "integer division/modulo",
         ],
     },
     FrontendDescriptor {
@@ -172,12 +214,26 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
         supports_incremental_parsing: true,
         conformance_suite: "frontend_properties, java_frontend",
         supported_features: &[
-            "classes", "enums", "fields", "constructors", "methods", "static methods",
-            "control flow", "primitives and String",
+            "classes",
+            "enums",
+            "fields",
+            "constructors",
+            "methods",
+            "static methods",
+            "control flow",
+            "primitives and String",
         ],
         known_unsupported: &[
-            "packages", "imports", "generics", "inheritance", "interfaces", "lambdas",
-            "arrays", "null", "exceptions", "overloads",
+            "packages",
+            "imports",
+            "generics",
+            "inheritance",
+            "interfaces",
+            "lambdas",
+            "arrays",
+            "null",
+            "exceptions",
+            "overloads",
         ],
     },
 ];
@@ -202,7 +258,11 @@ fn extract_for_language(
         "python" => extract_python_semantic_ir(sources),
         "go" => extract_go_semantic_ir(sources),
         "java" => extract_java_semantic_ir(sources),
-        other => return Err(ProjectError::Unsupported(format!("no semantic frontend registered for `{other}`"))),
+        other => {
+            return Err(ProjectError::Unsupported(format!(
+                "no semantic frontend registered for `{other}`"
+            )))
+        }
     };
     result.map_err(|error| ProjectError::Unsupported(error.to_string()))
 }
@@ -255,6 +315,14 @@ fn check_span_containment(
 /// Results are ordered deterministically by group ID regardless of thread
 /// completion order. Any failure fails the whole preflight; no partial result
 /// is returned under the default fail-closed policy.
+pub struct FrontendWork {
+    group_id: String,
+    language: String,
+    component_id: String,
+    frontend_id: String,
+    files: Vec<(String, String)>,
+}
+
 pub fn run_frontends(
     inventory: &ProjectSourceInventory,
     selection: &SelectionResolution,
@@ -265,10 +333,12 @@ pub fn run_frontends(
         .iter()
         .map(|file| (file.id.as_str(), file))
         .collect();
-    let mut work: Vec<(String, String, String, String, Vec<(String, String)>)> = Vec::new();
+    let mut work: Vec<FrontendWork> = Vec::new();
     for group_id in &selection.language_groups {
         if cancel.load(Ordering::Relaxed) {
-            return Err(ProjectError::Unsupported("frontend execution cancelled".into()));
+            return Err(ProjectError::Unsupported(
+                "frontend execution cancelled".into(),
+            ));
         }
         let Some(group) = inventory.language_groups.iter().find(|g| &g.id == group_id) else {
             return Err(ProjectError::Unsupported(format!(
@@ -294,29 +364,31 @@ pub fn run_frontends(
                 "language group `{group_id}` has no selected source files"
             )));
         }
-        let component_id = group
-            .component_ids
-            .first()
-            .cloned()
-            .ok_or_else(|| ProjectError::Unsupported(format!("group `{group_id}` has no component")))?;
-        work.push((
-            group_id.clone(),
-            group.language.clone(),
+        let component_id = group.component_ids.first().cloned().ok_or_else(|| {
+            ProjectError::Unsupported(format!("group `{group_id}` has no component"))
+        })?;
+        work.push(FrontendWork {
+            group_id: group_id.clone(),
+            language: group.language.clone(),
             component_id,
-            descriptor.frontend_id.to_string(),
+            frontend_id: descriptor.frontend_id.to_string(),
             files,
-        ));
+        });
     }
 
     let root = Path::new(&inventory.project_root.path);
     let results = std::thread::scope(|scope| {
         let results: Vec<_> = work
             .chunks(MAX_CONCURRENT_FRONTENDS)
-            .map(|chunk| {
+            .flat_map(|chunk| {
                 let handles: Vec<_> = chunk
                     .iter()
-                    .map(|(group_id, language, component_id, frontend_id, files)| {
-                        let cancel = cancel;
+                    .map(|work| {
+                        let group_id = &work.group_id;
+                        let language = &work.language;
+                        let component_id = &work.component_id;
+                        let frontend_id = &work.frontend_id;
+                        let files = &work.files;
                         scope.spawn(move || -> Result<FrontendResult, String> {
                             if cancel.load(Ordering::Relaxed) {
                                 return Err("frontend execution cancelled".to_string());
@@ -331,10 +403,10 @@ pub fn run_frontends(
                                 sources.push((relative.clone(), bytes));
                                 allowed_paths.insert(relative.clone());
                             }
-                            let descriptor = frontend_descriptor(language).ok_or_else(|| {
-                                format!("no semantic frontend for `{language}`")
-                            })?;
-                            let ir = extract_for_language(language, &sources).map_err(|error| error.to_string())?;
+                            let descriptor = frontend_descriptor(language)
+                                .ok_or_else(|| format!("no semantic frontend for `{language}`"))?;
+                            let ir = extract_for_language(language, &sources)
+                                .map_err(|error| error.to_string())?;
                             check_span_containment(&ir, &allowed_paths, language)?;
                             let mut diagnostics = Vec::new();
                             for d in &ir.validate().diagnostics {
@@ -384,14 +456,20 @@ pub fn run_frontends(
                     .collect();
                 handles
                     .into_iter()
-                    .map(|handle| handle.join().unwrap_or_else(|_| Err("frontend panicked".into())))
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("frontend panicked".into()))
+                    })
                     .collect::<Vec<_>>()
             })
-            .flatten()
             .collect();
         results
     });
-    results.into_iter().collect::<Result<Vec<_>, _>>().map_err(ProjectError::Unsupported)
+    results
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ProjectError::Unsupported)
 }
 
 /// Assemble all frontend results into one validated `ProjectIr`.
@@ -407,7 +485,8 @@ pub fn assemble_project_ir(
     for result in &results {
         diagnostics.extend(result.diagnostics.clone());
     }
-    diagnostics.sort_by(|a, b| (&a.code, &a.stage, &a.message).cmp(&(&b.code, &b.stage, &b.message)));
+    diagnostics
+        .sort_by(|a, b| (&a.code, &a.stage, &a.message).cmp(&(&b.code, &b.stage, &b.message)));
 
     let components: Vec<ProjectIrComponent> = inventory
         .components
@@ -447,7 +526,11 @@ pub fn assemble_project_ir(
 
     for result in &results {
         let unit_id = format!("unit:{}", result.group_id);
-        let source_files: Vec<String> = result.source_files.iter().map(|(id, _)| id.clone()).collect();
+        let source_files: Vec<String> = result
+            .source_files
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
         language_units.push(SemanticIrUnit {
             id: unit_id.clone(),
             language_id: result.language_id.clone(),
@@ -561,10 +644,12 @@ pub fn assemble_project_ir(
     let resources: Vec<ProjectResource> = inventory
         .files
         .iter()
-        .filter(|file| matches!(
-            file.kind,
-            crate::SourceFileKind::Asset | crate::SourceFileKind::Documentation
-        ))
+        .filter(|file| {
+            matches!(
+                file.kind,
+                crate::SourceFileKind::Asset | crate::SourceFileKind::Documentation
+            )
+        })
         .map(|file| ProjectResource {
             id: format!("resource:{}", file.id),
             path: file.relative_path.clone(),
@@ -575,12 +660,14 @@ pub fn assemble_project_ir(
     let configuration_inventory: Vec<ConfigReference> = inventory
         .files
         .iter()
-        .filter(|file| matches!(
-            file.kind,
-            crate::SourceFileKind::Manifest
-                | crate::SourceFileKind::Lockfile
-                | crate::SourceFileKind::Configuration
-        ))
+        .filter(|file| {
+            matches!(
+                file.kind,
+                crate::SourceFileKind::Manifest
+                    | crate::SourceFileKind::Lockfile
+                    | crate::SourceFileKind::Configuration
+            )
+        })
         .map(|file| ConfigReference {
             id: format!("config:{}", file.id),
             path: file.relative_path.clone(),

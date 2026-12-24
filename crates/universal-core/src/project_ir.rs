@@ -1365,12 +1365,24 @@ fn reject_duplicate_object_keys(text: &str) -> Result<(), String> {
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a JSON value")
         }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> { Ok(()) }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> { Ok(()) }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> { Ok(()) }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> { Ok(()) }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> { Ok(()) }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+            Ok(())
+        }
         fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
         where
             A: serde::de::MapAccess<'de>,
