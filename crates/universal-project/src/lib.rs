@@ -12,10 +12,15 @@ use universal_core::{
 };
 use walkdir::WalkDir;
 
+mod frontend_registry;
 mod go_semantic;
 mod inventory;
 mod java_semantic;
 mod javascript_jsdoc;
+pub use frontend_registry::{
+    assemble_project_ir, descriptor_catalog, frontend_descriptor, frontend_descriptors,
+    run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
+};
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
 pub use inventory::{
     canonical_language_id, frontend_status, read_module_sources_for_selection,
