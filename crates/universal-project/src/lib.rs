@@ -24,12 +24,12 @@ pub use frontend_registry::{
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
 pub use inventory::{
     canonical_language_id, frontend_status, read_module_sources_for_selection,
-    read_project_inventory, read_project_inventory_with_options, ExternalContractRecord,
-    InventoryOptions, LanguageGroup, ManifestEvidence, ProjectDependencyRecord, ProjectGraph,
-    ProjectGraphEdge, ProjectRoot, ProjectSourceInventory, SelectionRequest, SelectionResolution,
-    SourceComponent, SourceFileKind, SourceFileRecord, SourceSelection, KNOWN_LANGUAGE_IDS,
-    MAX_INVENTORY_DIGEST_BYTES, MAX_INVENTORY_ENTRIES, PROJECT_SOURCE_INVENTORY_SCHEMA_VERSION,
-    SUPPORTED_SOURCE_LANGUAGES,
+    read_project_inventory, read_project_inventory_with_options, EncodingStatus,
+    ExternalContractRecord, InventoryOptions, LanguageGroup, ManifestEvidence,
+    ProjectDependencyRecord, ProjectGraph, ProjectGraphEdge, ProjectRoot, ProjectSourceInventory,
+    SelectionRequest, SelectionResolution, SourceComponent, SourceFileKind, SourceFileRecord,
+    SourceSelection, KNOWN_LANGUAGE_IDS, MAX_INVENTORY_DIGEST_BYTES, MAX_INVENTORY_ENTRIES,
+    PROJECT_SOURCE_INVENTORY_SCHEMA_VERSION, SUPPORTED_SOURCE_LANGUAGES,
 };
 pub use java_semantic::{extract_java_semantic_ir, read_java_sources};
 mod typescript_semantic;
