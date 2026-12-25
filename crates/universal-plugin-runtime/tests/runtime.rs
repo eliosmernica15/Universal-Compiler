@@ -189,7 +189,17 @@ fn clears_the_environment_and_uses_a_disposable_empty_sandbox() {
         .iter()
         .map(|variable| variable["key"].as_str().unwrap().to_string())
         .collect::<Vec<_>>();
-    let allowed = ["SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"];
+    // macOS injects __CF_USER_TEXT_ENCODING into every process at startup
+    // regardless of env_clear; it is a system locale marker, not caller
+    // configuration, so it is allowed alongside the spawn allowlist.
+    let allowed = [
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "__CF_USER_TEXT_ENCODING",
+    ];
     assert!(
         names.iter().all(|name| allowed.contains(&name.as_str())),
         "unexpected inherited environment: {names:?}"

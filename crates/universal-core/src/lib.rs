@@ -2,7 +2,9 @@ use serde::{ser::SerializeStruct, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub mod project_ir;
 pub mod semantic_ir;
+pub use project_ir::*;
 pub use semantic_ir::*;
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -45,7 +47,8 @@ impl<T: Serialize> Serialize for Envelope<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Diagnostic {
     pub code: String,
     pub severity: Severity,
@@ -86,6 +89,22 @@ impl Serialize for Severity {
             Self::Warning => "warning",
             Self::Error => "error",
         })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Severity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match String::deserialize(deserializer)?.as_str() {
+            "info" => Ok(Self::Info),
+            "warning" => Ok(Self::Warning),
+            "error" => Ok(Self::Error),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown diagnostic severity `{other}`"
+            ))),
+        }
     }
 }
 

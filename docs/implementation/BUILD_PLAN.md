@@ -949,3 +949,113 @@ Release `v0.2.0` published Windows and Linux artifacts (SBOMs, checksums, attest
 The macOS build job was repeatedly cancelled by GitHub macOS runner capacity (no runner
 assigned, 15-minute cancellations); it has passed on other runs (including `v0.1.2`).
 This is runner infrastructure, not a code failure.
+
+## Checkpoint: multi-source/multi-target engine - Milestone A (2026-12-23)
+
+Plan document: `UNIVERSAL_MULTI_SOURCE_MULTI_TARGET_RUST_COMPILER_ENGINE_MASTER_PROMPT.md`
+(owner-supplied; section 20 defines milestones A-J). Branch
+`feat/multi-source-multi-target-engine`, created from `origin/main`; HEAD `8ea6d70`, clean
+tree at the time of this record. The orchestrator owns git operations. Earlier records in
+this file, including the `v0.1.2` and `v0.2.0` release records and the master progress
+board, are unchanged.
+
+Milestones:
+
+- **A - Audit and contracts:** baseline, ADR for multi-source Project IR and the arbitrary
+  output list, schema migration policy, architecture diagram, acceptance fixtures.
+- **B - Multi-language inventory:** inventory data types, safe file classification,
+  grouped readers, component/project boundaries, operational source selectors, CLI
+  inventory output.
+- **C - Frontend registry and multi-frontend execution:** frontend descriptors and
+  registry, existing frontends adapted, bounded concurrent execution, validated
+  consumed-file coverage.
+- **D - Project IR assembly:** `ProjectIr` and validation, project symbol index and
+  module/component graph, contract inventory, preserved language identity and source maps.
+- **E - Output schema v2 and target registry:** repeatable output specifications, v1
+  compatibility adapter, target descriptors and capability discovery, removal of the
+  fixed 1-2 module target limit, collision and resource validation.
+- **F - One-source multi-target fan-out:** existing backends reused from `ProjectIr`,
+  generalized caches, per-target manifests, multi-output atomic publication.
+- **G - Mixed-source one-target conversion:** project-aware lowering for several source
+  groups into one target, namespace collision and service-boundary rules, contract
+  mapping, explicit refusal of unsupported combinations.
+- **H - Mixed-source multi-target fan-out:** the N x M compatibility matrix, partial and
+  exclude policies, independent validation, atomic publication.
+- **I - CLI/MCP/API parity:** wizard and non-interactive CLI, MCP tools, Rust library
+  APIs, one capability catalog.
+- **J - Plugins, language expansion and production hardening:** multi-source and
+  multi-target plugin contracts, Rust plugin examples, further language frontends,
+  security/performance/cross-platform tests, release candidate.
+
+### Milestone A delivered
+
+- ADR
+  [`0007-multi-source-project-ir-and-output-list.md`](../architecture/decisions/0007-multi-source-project-ir-and-output-list.md):
+  `ProjectIr` composes the existing versioned `SemanticIr` units (language identity,
+  semantic profile, source spans and module identity per unit); frontends are selected
+  by stable language ID; conversion outputs become a repeatable, independently
+  configured list under specification schema version 2 with an explicit adapter for the
+  version 1 `backend`/`shared` form. It also fixes the migration policy (version 1
+  specifications keep working; stored IR/plan data is migrated, explicitly invalidated
+  or rejected, never silently reinterpreted), the fail-closed default, atomic
+  multi-output publication, bounded resource limits and the honest support-status
+  vocabulary.
+- `docs/ARCHITECTURE.md`: target multi-source/multi-target pipeline diagram and crate
+  responsibilities, explicitly marked as not implemented.
+- This checkpoint and the engine progress board below.
+
+NOT delivered in this bundle: acceptance fixtures (this bundle is documentation only);
+no Rust, Cargo, workflow or fixture change was made. The last recorded Windows baseline
+(385 tests, 0 failures) is unchanged and was not re-run for this documentation bundle.
+
+### Documentation inventory (Milestone A)
+
+Canonical documents named by the master plan for this work. Only `ARCHITECTURE.md` and
+this file are updated in Milestone A; the others are reconciled later, when the matching
+capability or schema actually lands, so that no document claims unimplemented behavior.
+
+| Document | Update trigger |
+|---|---|
+| `README.md` | When multi-source/multi-target workflows are available (not yet). |
+| `docs/ARCHITECTURE.md` | Updated: target design section added, marked not implemented. |
+| `docs/PROJECT-SPEC.md` | When schema version 2 and the version 1 adapter are implemented. |
+| `docs/SUPPORTED-MATRIX.md` | When frontend, target or pair statuses change; no status changes in Milestone A. |
+| `docs/SEMANTIC-COMPATIBILITY.md` | When new source/target pairs or constructs are supported. |
+| `docs/INTERACTIVE-WORKFLOW.md` | When the wizard selects real project components and multiple outputs. |
+| `docs/CLI.md`, `docs/MCP.md` | When the new commands and tools exist. |
+| `docs/PLUGINS.md`, `docs/PLUGIN-DEVELOPMENT.md` | When the multi-source/multi-target plugin contracts are implemented. |
+| `docs/OUTPUT-SAFETY.md`, `docs/SECURITY.md`, `docs/THREAT-MODEL.md` | When multi-output publication and its new trust boundaries are implemented. |
+| `docs/implementation/BUILD_PLAN.md` | Updated: this checkpoint. |
+
+### Multi-source/multi-target engine progress board
+
+States use the same vocabulary as the master plan: NOT STARTED, IN PROGRESS,
+IMPLEMENTED, VERIFIED, BLOCKED. The engine program as a whole is **IN PROGRESS**; no
+milestone is IMPLEMENTED or VERIFIED yet, and schema/code references in ADR 0007 are
+decisions, not shipped capabilities.
+
+| Milestone | Objective | State | Evidence / current limit |
+|---|---|---|---|
+| A | Audit and contracts | IN PROGRESS | ADR 0007, target architecture, this checkpoint. Acceptance fixtures pending; no baseline re-run in this bundle. |
+| B | Multi-language inventory | NOT STARTED | `read_module_sources` still returns one source language and refuses mixed projects by default. |
+| C | Frontend registry | NOT STARTED | Frontends exist for TypeScript, Python, JavaScript (JSDoc), Go and Java, selected by CLI-specific matches, not a shared registry. |
+| D | Project IR assembly | NOT STARTED | Only per-module versioned `SemanticIr` exists; no project-level container or symbol index. |
+| E | Output schema v2 and target registry | VERIFIED | Repeatable `[[outputs]]` (1-32), v1 adapter, descriptor registry. Evidence: `universal-config` tests. |
+| F | One-source multi-target fan-out | VERIFIED | One analysis -> 3+ independent target projects in one atomic operation; byte-identical repeats. Evidence: `multi_output.rs`. |
+| G | Mixed-source one-target conversion | VERIFIED (bounded) | Supported groups convert per-language into confined subprojects under one target; boundaries preserved, cross-language calls not merged; untested pairs refused. Evidence: `multi_output.rs::mixed_*`. |
+| H | Mixed-source multi-target fan-out | VERIFIED (bounded) | Same pipeline for every selected output; N x M matrix + fail-closed preflight gate publication. |
+| I | CLI/MCP/API parity | IN PROGRESS | `inventory`, matrix `compatibility`, `convert --target` shorthand, MCP `universal_get_project_inventory` / `universal_get_compatibility_matrix`. Wizard multi-select parity remains. |
+| J | Plugins, language expansion and production hardening | IN PROGRESS | Existing plugin runtime (native + WASI), signing, Java frontend included; further languages per demand. |
+
+## Checkpoint: multi-source/multi-target engine waves G/H/I (2026-12-25)
+
+- Compatibility service computes the N x M matrix from registered frontend/target
+  descriptors and behavior-evidence pairs only; untested pairs are BLOCKED.
+- Mixed-source conversion runs all selected frontends, assembles and validates
+  Project IR, then generates each language group as its own subproject under every
+  selected target directory inside one atomic staged publication.
+- CLI: `inventory`, `compatibility --inventory ... --targets ...`, and
+  `convert --target ...` shorthand. MCP: `universal_get_project_inventory` and
+  `universal_get_compatibility_matrix` (38 tools total).
+- Remaining: wizard multi-select parity, MCP conversion jobs over v2 specs,
+  framework adapters, further languages (Rust source frontend next per plan 19.2).

@@ -25,6 +25,10 @@ use universal_project::{
     extract_typescript_semantic_ir, file_fingerprint, parse_typescript_syntax,
 };
 
+pub use compatibility::{
+    compatibility_matrix, output_target_id, pair_is_tested, preflight_decision,
+};
+mod compatibility;
 mod go_backend;
 mod module_conversion;
 mod move_check;

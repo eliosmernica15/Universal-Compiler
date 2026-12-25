@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use universal_application::UniversalApplication;
 use universal_config::{
-    example_spec, example_spec_for_targets, read_spec, validate_and_parse, ScaffoldTargets,
+    example_spec, example_spec_for_targets, parse_spec, read_spec, validate_and_parse,
+    ScaffoldTargets,
 };
 use universal_project::{
     canonicalize_root, compare_project_files, file_fingerprint, ProjectFileChanges,
@@ -132,6 +133,20 @@ struct ConvertOptions {
     dependency_plugin: Option<String>,
     validator_plugin: Option<String>,
     source_language: Option<SourceLanguageSelection>,
+    /// Repeatable `--target` fan-out shorthand (used without `--spec`).
+    targets: Vec<String>,
+    /// `--source` selection shorthand: `all-supported`, `all`, or comma-separated languages.
+    source: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CompatibilityArgs {
+    source: Option<String>,
+    target: Option<String>,
+    inventory: Option<PathBuf>,
+    sources: Option<String>,
+    targets: Vec<String>,
+    json: bool,
 }
 
 enum Commands {
@@ -149,7 +164,8 @@ enum Commands {
     PluginRollback(String, bool, Option<String>),
     PluginConformance(String),
     Compare(PathBuf, PathBuf, bool),
-    Compatibility(String, String),
+    Inventory(Option<PathBuf>, bool),
+    Compatibility(CompatibilityArgs),
     SpecValidate(PathBuf, bool),
     Plan(
         Option<PathBuf>,
@@ -219,6 +235,7 @@ fn print_help() {
          Commands:\n\
            init [path] [--editor]         Create a structured project spec, optionally editing it\n\
            analyze [path] [--json]        Analyze local project evidence\n\
+           inventory [path] [--json]      Multi-language source inventory (components, groups, files)\n\
            projects [path] [--json]       List manifest-backed project candidates\n\
            parse [path] [--json]          Syntax-only TypeScript/TSX parse report\n\
            languages | targets | frameworks\n\
@@ -229,11 +246,13 @@ fn print_help() {
            plugins conformance <plugin-id>\n\
            compare <path-a> <path-b> [--json]\n\
            compatibility <source> <target>\n\
+           compatibility --inventory <path> --targets <python,rust,go> [--sources all|typescript,python,...] [--json]\n\
            spec validate <file> [--json]\n\
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
            convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --target <python|rust|go> [--target ...] [--source all-supported] [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
            replace <output-path> --spec <file> --allow-destructive --confirm <text>\n\
@@ -291,6 +310,8 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
             | "--output"
             | "--confirm"
             | "--destination"
+            | "--inventory"
+            | "--sources"
             | "--source-language"
             | "--frontend-plugin"
             | "--dependency-plugin"
@@ -312,6 +333,25 @@ fn parse_options(args: &[String]) -> Result<ParsedOptions, String> {
                     confirmation = Some(value.clone());
                 }
                 values.insert(current.clone(), value.clone());
+            }
+            "--target" | "--targets" => {
+                // Repeatable and comma-separated; stored comma-joined.
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "--target requires a value".to_string())?;
+                if value.starts_with("--") {
+                    return Err("--target requires a value".to_string());
+                }
+                match values.get_mut("--target") {
+                    Some(existing) => {
+                        existing.push(',');
+                        existing.push_str(value);
+                    }
+                    None => {
+                        values.insert("--target".to_string(), value.clone());
+                    }
+                }
             }
             option if option.starts_with('-') => {
                 return Err(format!("unknown option: {option}"));
@@ -374,6 +414,9 @@ fn parse_cli() -> Result<Option<Commands>, String> {
     let command = match command.as_str() {
         "init" => Commands::Init(one_or_zero_positionals(&positionals, "init")?, json, editor),
         "analyze" => Commands::Analyze(one_or_zero_positionals(&positionals, "analyze")?, json),
+        "inventory" => {
+            Commands::Inventory(one_or_zero_positionals(&positionals, "inventory")?, json)
+        }
         "projects" => Commands::Projects(one_or_zero_positionals(&positionals, "projects")?, json),
         "parse" => Commands::Parse(one_or_zero_positionals(&positionals, "parse")?, json),
         "languages" if positionals.is_empty() => Commands::Languages,
@@ -412,8 +455,23 @@ fn parse_cli() -> Result<Option<Commands>, String> {
             PathBuf::from(&positionals[1]),
             json,
         ),
-        "compatibility" if positionals.len() == 2 => {
-            Commands::Compatibility(positionals[0].clone(), positionals[1].clone())
+        "compatibility" if positionals.len() == 2 => Commands::Compatibility(CompatibilityArgs {
+            source: Some(positionals[0].clone()),
+            target: Some(positionals[1].clone()),
+            inventory: option_path("--inventory"),
+            sources: options.get("--sources").cloned(),
+            targets: split_csv(options.get("--target").map(String::as_str)),
+            json,
+        }),
+        "compatibility" if option_path("--inventory").is_some() => {
+            Commands::Compatibility(CompatibilityArgs {
+                source: None,
+                target: None,
+                inventory: option_path("--inventory"),
+                sources: options.get("--sources").cloned(),
+                targets: split_csv(options.get("--target").map(String::as_str)),
+                json,
+            })
         }
         "spec" if positionals.first().is_some_and(|value| value == "validate") => {
             if positionals.len() != 2 {
@@ -456,6 +514,8 @@ fn parse_cli() -> Result<Option<Commands>, String> {
                 dependency_plugin: options.get("--dependency-plugin").cloned(),
                 validator_plugin: options.get("--validator-plugin").cloned(),
                 source_language,
+                targets: split_csv(options.get("--target").map(String::as_str)),
+                source: options.get("--sources").cloned(),
             })
         }
         "watch" => {
@@ -544,7 +604,15 @@ fn parse_cli() -> Result<Option<Commands>, String> {
         return Err("history accepts only an optional directory path and --json".to_string());
     }
     if command_name_requires_json_only(&command) && !options.is_empty() {
-        return Err("options --spec and --output are not valid for this command".to_string());
+        // The matrix form of `compatibility` legitimately carries
+        // --inventory/--sources/--target; every other option stays invalid.
+        let matrix_options = matches!(command, Commands::Compatibility(..))
+            && options
+                .keys()
+                .all(|key| matches!(key.as_str(), "--inventory" | "--sources" | "--target"));
+        if !matrix_options {
+            return Err("options --spec and --output are not valid for this command".to_string());
+        }
     }
     if matches!(command, Commands::CacheClear(..)) {
         if let Some(option) = options.keys().find(|key| key.as_str() != "--confirm") {
@@ -599,6 +667,19 @@ fn parse_cli() -> Result<Option<Commands>, String> {
     }
     if !matches!(command, Commands::Restore(..)) && options.contains_key("--destination") {
         return Err("--destination is valid only for `restore`".to_string());
+    }
+    if !matches!(command, Commands::Convert(..) | Commands::Compatibility(..))
+        && options.contains_key("--target")
+    {
+        return Err("--target is valid only for `convert` and `compatibility`".to_string());
+    }
+    if !matches!(command, Commands::Convert(..) | Commands::Compatibility(..))
+        && options.contains_key("--sources")
+    {
+        return Err("--sources is valid only for `convert` and `compatibility`".to_string());
+    }
+    if !matches!(command, Commands::Compatibility(..)) && options.contains_key("--inventory") {
+        return Err("--inventory is valid only for `compatibility`".to_string());
     }
     if allow_destructive
         && !matches!(
@@ -685,6 +766,58 @@ fn project_file_changes_json(changes: ProjectFileChanges) -> serde_json::Value {
         "removed_paths": changes.removed_paths,
         "modified_paths": changes.modified_paths,
         "paths_truncated": changes.paths_truncated
+    })
+}
+
+fn split_csv(value: Option<&str>) -> Vec<String> {
+    value
+        .map(|text| {
+            text.split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Map a user-facing target name (`python`, `rust-module`, `go`, ...) to a
+/// version-2 output entry with a confined directory.
+fn output_spec_for_target_name(name: &str) -> Result<universal_config::OutputSpec, String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    let (id, language, framework, directory) = match normalized.as_str() {
+        "python" | "python-dataclasses" | "python/module" => {
+            ("python", "python", "dataclasses", "python")
+        }
+        "python-pydantic" => ("python-pydantic", "python", "pydantic", "python-pydantic"),
+        "rust" | "rust-module" => ("rust", "rust", "module", "rust"),
+        "rust-dto" | "rust-struct" => ("rust-dto", "rust", "dto", "rust-dto"),
+        "go" | "go-module" => ("go", "go", "module", "go"),
+        other if other.starts_with("plugin:") => {
+            let plugin = other.trim_start_matches("plugin:").to_string();
+            return Ok(universal_config::OutputSpec {
+                id: format!("plugin-{plugin}"),
+                language: "plugin".to_string(),
+                framework: Some(other.to_string()),
+                platform: None,
+                profile: None,
+                directory: format!("plugin-{plugin}"),
+                options: BTreeMap::new(),
+            });
+        }
+        other => {
+            return Err(format!(
+                "unsupported target `{other}`; expected one of python, rust, go, python-pydantic or plugin:<id>"
+            ))
+        }
+    };
+    Ok(universal_config::OutputSpec {
+        id: id.to_string(),
+        language: language.to_string(),
+        framework: Some(framework.to_string()),
+        platform: None,
+        profile: None,
+        directory: directory.to_string(),
+        options: BTreeMap::new(),
     })
 }
 
@@ -1444,7 +1577,142 @@ async fn run() -> Result<(), (i32, String)> {
             }
             Ok(())
         }
-        Some(Commands::Compatibility(source, target)) => {
+        Some(Commands::Inventory(path, json)) => {
+            let inventory = universal_project::read_project_inventory(&resolve_path(path))
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "status": "inventoried",
+                    "data": inventory.to_json()
+                }));
+            } else {
+                println!("Project inventory: {}", inventory.project_root.path);
+                println!("  Fingerprint: {}", inventory.fingerprint);
+                println!("  Components: {}", inventory.components.len());
+                for component in &inventory.components {
+                    println!(
+                        "    - {} ({}, root: {})",
+                        component.id,
+                        component.kind,
+                        if component.root.is_empty() {
+                            "."
+                        } else {
+                            &component.root
+                        }
+                    );
+                }
+                println!("  Language groups:");
+                for group in &inventory.language_groups {
+                    println!(
+                        "    - {} [{}] files={} frontend={}",
+                        group.language,
+                        group.id,
+                        group.files.len(),
+                        group.frontend_status
+                    );
+                }
+                let translatable = inventory
+                    .files
+                    .iter()
+                    .filter(|file| file.translatable)
+                    .count();
+                println!(
+                    "  Files: {} total, {} convertible, {} diagnostics",
+                    inventory.files.len(),
+                    translatable,
+                    inventory.diagnostics.len()
+                );
+            }
+            Ok(())
+        }
+        Some(Commands::Compatibility(args)) => {
+            if let Some(inventory_path) = &args.inventory {
+                let inventory = universal_project::read_project_inventory(&resolve_path(Some(
+                    inventory_path.clone(),
+                )))
+                .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+                let mut request = universal_project::SelectionRequest::default();
+                if let Some(sources) = &args.sources {
+                    let trimmed = sources.trim();
+                    if !matches!(trimmed, "" | "all" | "all-supported") {
+                        request.languages = split_csv(Some(trimmed));
+                    }
+                }
+                let selection = request
+                    .resolve(&inventory)
+                    .map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+                let mut outputs = Vec::new();
+                for name in &args.targets {
+                    outputs.push(
+                        output_spec_for_target_name(name)
+                            .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?,
+                    );
+                }
+                if outputs.is_empty() {
+                    return Err((
+                        EXIT_INVALID_ARGUMENT,
+                        "--targets is required with --inventory (for example --targets python,rust,go)"
+                            .to_string(),
+                    ));
+                }
+                let matrix = universal_application::compatibility_matrix(
+                    &inventory,
+                    &selection,
+                    &outputs,
+                    universal_config::UnsupportedSourcePolicy::Fail,
+                );
+                let decision = universal_application::preflight_decision(
+                    &matrix,
+                    universal_config::UnsupportedSourcePolicy::Fail,
+                );
+                if args.json {
+                    print_json(&serde_json::json!({
+                        "ok": matrix["allows_full_conversion"].as_bool().unwrap_or(false),
+                        "status": if matrix["allows_full_conversion"].as_bool().unwrap_or(false) { "compatible" } else { "blocked" },
+                        "data": matrix,
+                        "preflight": match &decision {
+                            Ok(value) => value.clone(),
+                            Err(message) => serde_json::json!({"status": "refused", "error": message}),
+                        }
+                    }));
+                } else {
+                    println!("Compatibility matrix for {}", inventory.project_root.path);
+                    if let Some(cells) = matrix["cells"].as_array() {
+                        for cell in cells {
+                            println!(
+                                "  {} -> {} [{}]: {}",
+                                cell["source_language"].as_str().unwrap_or("?"),
+                                cell["target_id"].as_str().unwrap_or("?"),
+                                cell["output_id"].as_str().unwrap_or("?"),
+                                cell["status"].as_str().unwrap_or("?")
+                            );
+                        }
+                    }
+                    match &decision {
+                        Ok(value) => println!(
+                            "Preflight: {}",
+                            value["status"].as_str().unwrap_or("compatible")
+                        ),
+                        Err(message) => println!("Preflight: refused: {message}"),
+                    }
+                }
+                if !matrix["allows_full_conversion"].as_bool().unwrap_or(false) {
+                    return Err((
+                        EXIT_UNSUPPORTED,
+                        "one or more selected source/target pairs are blocked".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            let source = args.source.clone().ok_or((
+                EXIT_INVALID_ARGUMENT,
+                "usage: universal compatibility <source> <target>".to_string(),
+            ))?;
+            let target = args.target.clone().ok_or((
+                EXIT_INVALID_ARGUMENT,
+                "usage: universal compatibility <source> <target>".to_string(),
+            ))?;
             let (status, diagnostic) = compatibility_report(&source, &target);
             print_json(&serde_json::json!({
                 "ok": status != "unsupported",
@@ -2242,6 +2510,8 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
         dependency_plugin,
         validator_plugin,
         source_language,
+        targets,
+        source,
     } = options;
     if frontend_plugin.is_some() && source_language.is_some() {
         return Err((
@@ -2250,8 +2520,138 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
                 .to_string(),
         ));
     }
+    if !targets.is_empty() {
+        if spec_path.is_some() {
+            return Err((
+                EXIT_INVALID_ARGUMENT,
+                "--target cannot be combined with --spec; use one conversion request form"
+                    .to_string(),
+            ));
+        }
+        if frontend_plugin.is_some()
+            || dependency_plugin.is_some()
+            || validator_plugin.is_some()
+            || source_language.is_some()
+        {
+            return Err((
+                EXIT_INVALID_ARGUMENT,
+                "--target shorthand does not accept plugin or --source-language options yet; use --spec"
+                    .to_string(),
+            ));
+        }
+        let base = resolve_path(path);
+        let mut outputs = Vec::new();
+        for name in &targets {
+            outputs.push(
+                output_spec_for_target_name(name)
+                    .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?,
+            );
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_dirs = std::collections::BTreeSet::new();
+        for output_spec in &outputs {
+            if !seen_ids.insert(output_spec.id.clone())
+                || !seen_dirs.insert(output_spec.directory.clone())
+            {
+                return Err((
+                    EXIT_INVALID_ARGUMENT,
+                    format!(
+                        "duplicate target output `{}` in --target selection",
+                        output_spec.id
+                    ),
+                ));
+            }
+        }
+        let project_name = base
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "converted-project".to_string());
+        let sources = match source.as_deref().map(str::trim) {
+            None | Some("" | "all" | "all-supported") => {
+                universal_config::SourceSelectionSpec::default()
+            }
+            Some(text) => universal_config::SourceSelectionSpec {
+                selection: universal_config::SourceSelectionKind::Languages,
+                languages: split_csv(Some(text)),
+                components: Vec::new(),
+                unsupported_policy: universal_config::UnsupportedSourcePolicy::Fail,
+            },
+        };
+        let conversion_spec = universal_config::ConversionSpec {
+            schema_version: 2,
+            project_name,
+            mode: "convert".to_string(),
+            sources,
+            conversion: universal_config::ConversionSettings {
+                mode: universal_config::ConversionMode::Fanout,
+                publication: universal_config::PublicationPolicy::Atomic,
+            },
+            outputs,
+            output_strategy: "new-directory".to_string(),
+            legacy_targets: BTreeMap::new(),
+        };
+        let destination = output.unwrap_or_else(|| default_scaffold_output(&base));
+        if destination.exists() {
+            return Err((
+                EXIT_OUTPUT_CONFLICT,
+                format!(
+                    "output destination already exists: {}",
+                    destination.display()
+                ),
+            ));
+        }
+        let result = app
+            .convert_module_for_conversion_spec(&base, &conversion_spec, &destination)
+            .map_err(|error| match error {
+                universal_application::ApplicationError::UnsafeOutput(_) => {
+                    (EXIT_OUTPUT_CONFLICT, error.to_string())
+                }
+                universal_application::ApplicationError::Unsupported(_) => {
+                    (EXIT_UNSUPPORTED, error.to_string())
+                }
+                universal_application::ApplicationError::Project(_) => {
+                    (EXIT_FAILED_PREFLIGHT, error.to_string())
+                }
+                _ => (EXIT_INTERNAL_ERROR, error.to_string()),
+            })?;
+        if json {
+            print_json(&result);
+        } else {
+            println!(
+                "Multi-output conversion generated: {}",
+                result.data.destination
+            );
+            println!(
+                "  Targets: {} | IR cache: {} | Output cache: {}",
+                result.data.target, result.data.ir_cache_status, result.data.output_cache_status
+            );
+            for file in &result.data.files {
+                println!("  - {file}");
+            }
+        }
+        return Ok(());
+    }
     let spec_path = spec_path.ok_or((EXIT_INVALID_ARGUMENT, "--spec is required".to_string()))?;
-    let spec = read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    let spec_text = std::fs::read_to_string(&spec_path)
+        .map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    let conversion_spec =
+        parse_spec(&spec_text).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?;
+    let spec = if conversion_spec.schema_version == 2 {
+        // Version-2 documents are consumed natively; do not send them through
+        // the version-1 reader. Synthesize the additive legacy view for the
+        // shared destination and mode checks below.
+        universal_core::ArchitectureSpec {
+            schema_version: conversion_spec.schema_version,
+            project_name: conversion_spec.project_name.clone(),
+            mode: conversion_spec.mode.clone(),
+            output_strategy: conversion_spec.output_strategy.clone(),
+            targets: BTreeMap::new(),
+        }
+    } else {
+        read_spec(&spec_path).map_err(|error| (EXIT_INVALID_ARGUMENT, error.to_string()))?
+    };
     if source_language.is_some()
         && (spec.mode != "convert" || !universal_application::is_module_spec(&spec))
     {
@@ -2270,6 +2670,49 @@ fn run_convert(app: &UniversalApplication, options: ConvertOptions) -> Result<()
     }
     let destination = output.unwrap_or_else(|| default_scaffold_output(&base));
     if spec.mode == "convert" {
+        if conversion_spec.schema_version == 2 {
+            if destination.exists() {
+                return Err((
+                    EXIT_OUTPUT_CONFLICT,
+                    format!(
+                        "output destination already exists: {}",
+                        destination.display()
+                    ),
+                ));
+            }
+            let result = app
+                .convert_module_for_conversion_spec(&base, &conversion_spec, &destination)
+                .map_err(|error| match error {
+                    universal_application::ApplicationError::UnsafeOutput(_) => {
+                        (EXIT_OUTPUT_CONFLICT, error.to_string())
+                    }
+                    universal_application::ApplicationError::Unsupported(_) => {
+                        (EXIT_UNSUPPORTED, error.to_string())
+                    }
+                    universal_application::ApplicationError::Project(_) => {
+                        (EXIT_FAILED_PREFLIGHT, error.to_string())
+                    }
+                    _ => (EXIT_INTERNAL_ERROR, error.to_string()),
+                })?;
+            if json {
+                print_json(&result);
+            } else {
+                println!(
+                    "Multi-output conversion generated: {}",
+                    result.data.destination
+                );
+                println!(
+                    "  Targets: {} | IR cache: {} | Output cache: {}",
+                    result.data.target,
+                    result.data.ir_cache_status,
+                    result.data.output_cache_status
+                );
+                for file in &result.data.files {
+                    println!("  - {file}");
+                }
+            }
+            return Ok(());
+        }
         if universal_application::is_module_spec(&spec) {
             let map_error = |error: universal_application::ApplicationError| match error {
                 universal_application::ApplicationError::UnsafeOutput(_) => {
@@ -8129,6 +8572,93 @@ impl McpServer {
                     Err(error) => error_value("analysis_failed", &error.to_string()),
                 }
             }
+            "universal_get_project_inventory" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                let path = match self.resolve_allowed_path(requested_path) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                match universal_project::read_project_inventory(&path) {
+                    Ok(inventory) => serde_json::json!({
+                        "ok": true,
+                        "status": "inventoried",
+                        "data": inventory.to_json()
+                    }),
+                    Err(error) => error_value("inventory_failed", &error.to_string()),
+                }
+            }
+            "universal_get_compatibility_matrix" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                let path = match self.resolve_allowed_path(requested_path) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                let inventory = match universal_project::read_project_inventory(&path) {
+                    Ok(inventory) => inventory,
+                    Err(error) => return error_value("inventory_failed", &error.to_string()),
+                };
+                let mut request = universal_project::SelectionRequest::default();
+                match arguments.get("sources") {
+                    Some(serde_json::Value::String(text)) => {
+                        let trimmed = text.trim();
+                        if !matches!(trimmed, "" | "all" | "all-supported") {
+                            request.languages = split_csv(Some(trimmed));
+                        }
+                    }
+                    Some(serde_json::Value::Array(items)) => {
+                        request.languages = items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    _ => {}
+                }
+                let selection = match request.resolve(&inventory) {
+                    Ok(selection) => selection,
+                    Err(error) => return error_value("invalid_arguments", &error.to_string()),
+                };
+                let target_names: Vec<String> = match arguments.get("targets") {
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect(),
+                    Some(serde_json::Value::String(text)) => split_csv(Some(text)),
+                    _ => Vec::new(),
+                };
+                if target_names.is_empty() {
+                    return error_value(
+                        "invalid_arguments",
+                        "`targets` (for example [\"rust\", \"go\"]) is required",
+                    );
+                }
+                let mut outputs = Vec::new();
+                for name in &target_names {
+                    match output_spec_for_target_name(name) {
+                        Ok(spec) => outputs.push(spec),
+                        Err(error) => return error_value("invalid_arguments", &error),
+                    }
+                }
+                let matrix = universal_application::compatibility_matrix(
+                    &inventory,
+                    &selection,
+                    &outputs,
+                    universal_config::UnsupportedSourcePolicy::Fail,
+                );
+                let decision = universal_application::preflight_decision(
+                    &matrix,
+                    universal_config::UnsupportedSourcePolicy::Fail,
+                );
+                let allows = matrix["allows_full_conversion"].as_bool().unwrap_or(false);
+                serde_json::json!({
+                    "ok": allows,
+                    "status": if allows { "compatible" } else { "blocked" },
+                    "data": matrix,
+                    "preflight": match &decision {
+                        Ok(value) => value.clone(),
+                        Err(message) => serde_json::json!({"status": "refused", "error": message}),
+                    }
+                })
+            }
             _ => error_value("unknown_tool", &format!("unknown tool `{name}`")),
         }
     }
@@ -9141,6 +9671,16 @@ fn mcp_tools() -> serde_json::Value {
             "name":"universal_inspect_transactions",
             "description":"Inspect interrupted output transactions under the MCP startup directory without modifying anything. Recovery itself runs in the local CLI with an explicit confirmation.",
             "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_get_project_inventory",
+            "description":"Read the bounded multi-language project inventory (components, language groups, files, fingerprints) for a workspace path.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_get_compatibility_matrix",
+            "description":"Compute the N x M source-group/target compatibility matrix and fail-closed preflight decision for selected targets.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"sources":{"type":["string","array"],"items":{"type":"string"}},"targets":{"type":["string","array"],"items":{"type":"string"}}},"additionalProperties":false}
         }
     ])
 }
@@ -10592,6 +11132,50 @@ mod tests {
         );
         assert!(staging.exists(), "inspection must not modify the output");
         assert!(journal.exists(), "inspection must keep the journal");
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_inventory_and_compatibility_matrix_share_application_services() {
+        let root = temporary_root();
+        std::fs::write(
+            root.join("app.ts"),
+            "export function answer(): number {\n  return 42;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("service.py"),
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), false);
+
+        let inventory = server.call_tool("universal_get_project_inventory", &serde_json::json!({}));
+        assert_eq!(inventory["ok"], true);
+        let languages: Vec<&str> = inventory["data"]["language_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["language"].as_str())
+            .collect();
+        assert!(languages.contains(&"typescript"));
+        assert!(languages.contains(&"python"));
+
+        let matrix = server.call_tool(
+            "universal_get_compatibility_matrix",
+            &serde_json::json!({"sources": "typescript,python", "targets": ["rust"]}),
+        );
+        assert_eq!(matrix["ok"], true);
+        assert_eq!(matrix["data"]["blocked_cells"], 0);
+        assert_eq!(matrix["preflight"]["status"], "compatible");
+
+        // Paths outside the startup workspace stay denied.
+        let denied = server.call_tool(
+            "universal_get_project_inventory",
+            &serde_json::json!({"path": "../outside"}),
+        );
+        assert_eq!(denied["ok"], false);
         cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }

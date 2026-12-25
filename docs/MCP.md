@@ -110,7 +110,7 @@ destructive operations. Unknown fields, absolute or escaping roots, symlinked fi
 oversized configurations are rejected; writes are then disabled (fail closed) and the error is
 reported in the capabilities output.
 
-Current tools (36):
+Current tools (38):
 
 - `universal_get_capabilities`
 - `universal_list_projects`
@@ -142,6 +142,8 @@ Current tools (36):
 - `universal_list_backups`
 - `universal_history` (read-only; bounded report-manifest scan under the startup root)
 - `universal_inspect_transactions` (read-only; lists interrupted output transactions and their recoverability)
+- `universal_get_project_inventory` (bounded multi-language inventory for a workspace path)
+- `universal_get_compatibility_matrix` (N x M compatibility matrix and fail-closed preflight for selected targets)
 - `universal_preview_changes`
 - `universal_approve_plan`
 - `universal_retry_job`

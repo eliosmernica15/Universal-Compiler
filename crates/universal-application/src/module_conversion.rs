@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use universal_config::{ConversionSpec, SourceSelectionKind};
 use universal_core::{
     ArchitectureSpec, BinaryOperator, ClassMemberKind, Declaration, DeclarationKind,
     DependencyMapping, Envelope, Expression, ExpressionKind, LiteralValue, PrimitiveType,
@@ -18,7 +19,9 @@ use universal_core::{
     TypeRef, TypeRefKind, SCHEMA_VERSION,
 };
 use universal_plugin_api::{validate_generated_files, GeneratedFile, PluginError};
-use universal_project::extract_typescript_semantic_ir;
+use universal_project::{
+    extract_typescript_semantic_ir, ProjectSourceInventory, SelectionRequest, SelectionResolution,
+};
 
 use crate::{
     resolve_project_dependencies, run_staged_validation, target_ecosystems, unique_operation_nonce,
@@ -95,6 +98,8 @@ struct ConversionHooks<'a, C, P> {
     external_validator: Option<&'a dyn ExternalValidator>,
     resolver_bundle_digest: Option<&'a str>,
     validator_bundle_digest: Option<&'a str>,
+    /// Version-2 output list generalized beyond the legacy backend/shared roles.
+    targets_override: Option<Vec<(String, ModuleTarget)>>,
 }
 
 const MAX_MODULE_IR_CACHE_ENTRIES: usize = 32;
@@ -1777,6 +1782,25 @@ impl ModuleTarget {
             return Some(Self::GoModule);
         }
         None
+    }
+
+    /// Generalize the module target list to any positive number of independently
+    /// configured outputs from a version-2 conversion specification.
+    pub fn targets_from_conversion_spec(spec: &ConversionSpec) -> Option<Vec<(String, Self)>> {
+        if spec.mode != "convert" || spec.outputs.is_empty() {
+            return None;
+        }
+        spec.outputs
+            .iter()
+            .map(|output| {
+                let target = TargetSpec {
+                    language: output.language.clone(),
+                    framework: output.framework.clone(),
+                    platform: output.platform.clone(),
+                };
+                Some((output.directory.clone(), Self::from_target(&target)?))
+            })
+            .collect()
     }
 
     fn targets_from_spec(spec: &ArchitectureSpec) -> Option<Vec<(String, Self)>> {
@@ -6944,6 +6968,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             None,
         )
@@ -6969,6 +6994,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             Some(backend),
         )
@@ -6994,6 +7020,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             None,
         )
@@ -7021,6 +7048,7 @@ impl UniversalApplication {
                 external_validator: plugins.validator,
                 resolver_bundle_digest: plugins.bundle_identity.dependency_resolver,
                 validator_bundle_digest: plugins.bundle_identity.validator,
+                targets_override: None,
             },
             plugins.backend,
         )
@@ -7052,6 +7080,7 @@ impl UniversalApplication {
                 external_validator: None,
                 resolver_bundle_digest: None,
                 validator_bundle_digest: None,
+                targets_override: None,
             },
             None,
         )
@@ -7089,9 +7118,461 @@ impl UniversalApplication {
                 external_validator: plugins.validator,
                 resolver_bundle_digest: plugins.bundle_identity.dependency_resolver,
                 validator_bundle_digest: plugins.bundle_identity.validator,
+                targets_override: None,
             },
             plugins.backend,
         )
+    }
+
+    /// Converts a version-2 conversion specification with any positive number of
+    /// independently configured outputs. All outputs share one analysis and are
+    /// published atomically through the existing staged transaction.
+    pub fn convert_module_for_conversion_spec(
+        &self,
+        source: &Path,
+        conversion_spec: &ConversionSpec,
+        destination: &Path,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        // Mixed-language projects take the Project IR path; single-language
+        // projects keep the existing pipeline byte-for-byte.
+        let inventory = universal_project::read_project_inventory(source)?;
+        let selection = Self::selection_from_conversion_spec(conversion_spec, &inventory)?;
+        if selection.languages.len() > 1 {
+            return self.convert_mixed_project_for_conversion_spec(
+                source,
+                conversion_spec,
+                destination,
+                &inventory,
+                &selection,
+            );
+        }
+        let targets =
+            ModuleTarget::targets_from_conversion_spec(conversion_spec).ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "version-2 conversion specification has no supported module outputs"
+                        .to_string(),
+                )
+            })?;
+        let spec = ArchitectureSpec {
+            schema_version: conversion_spec.schema_version,
+            project_name: conversion_spec.project_name.clone(),
+            mode: conversion_spec.mode.clone(),
+            output_strategy: conversion_spec.output_strategy.clone(),
+            targets: conversion_spec
+                .outputs
+                .iter()
+                .map(|output| {
+                    (
+                        output.directory.clone(),
+                        TargetSpec {
+                            language: output.language.clone(),
+                            framework: output.framework.clone(),
+                            platform: output.platform.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let is_cancelled = || false;
+        let before_publish = || {};
+        self.convert_typescript_module_for_spec_inner(
+            source,
+            &spec,
+            destination,
+            None,
+            ConversionHooks {
+                is_cancelled: &is_cancelled,
+                before_publish: &before_publish,
+                external_frontend: None,
+                external_resolver: None,
+                external_validator: None,
+                resolver_bundle_digest: None,
+                validator_bundle_digest: None,
+                targets_override: Some(targets),
+            },
+            None,
+        )
+    }
+
+    fn selection_from_conversion_spec(
+        spec: &ConversionSpec,
+        inventory: &ProjectSourceInventory,
+    ) -> Result<SelectionResolution, ApplicationError> {
+        let mut request = SelectionRequest::default();
+        match spec.sources.selection {
+            SourceSelectionKind::Languages => {
+                request.languages = spec.sources.languages.clone();
+            }
+            SourceSelectionKind::Components => {
+                request.components = spec.sources.components.clone();
+            }
+            SourceSelectionKind::AllSupported => {}
+        }
+        request
+            .resolve(inventory)
+            .map_err(ApplicationError::Project)
+    }
+
+    /// Mixed-source conversion: inventory, compatibility preflight, multi-frontend
+    /// execution and Project IR assembly, then one independently generated
+    /// subproject per language group under each selected target directory.
+    /// Service/component boundaries are preserved; nothing is flattened.
+    fn convert_mixed_project_for_conversion_spec(
+        &self,
+        source: &Path,
+        conversion_spec: &ConversionSpec,
+        destination: &Path,
+        inventory: &ProjectSourceInventory,
+        selection: &SelectionResolution,
+    ) -> Result<Envelope<ModuleConversionResult>, ApplicationError> {
+        let targets =
+            ModuleTarget::targets_from_conversion_spec(conversion_spec).ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "version-2 conversion specification has no supported module outputs"
+                        .to_string(),
+                )
+            })?;
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+        let source_fingerprint_at_start = universal_project::file_fingerprint(source)?;
+        let matrix = crate::compatibility_matrix(
+            inventory,
+            selection,
+            &conversion_spec.outputs,
+            conversion_spec.sources.unsupported_policy,
+        );
+        crate::preflight_decision(&matrix, conversion_spec.sources.unsupported_policy)
+            .map_err(ApplicationError::Unsupported)?;
+        let mut results = universal_project::run_frontends(
+            inventory,
+            selection,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+        results.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+        let project_ir = universal_project::assemble_project_ir(inventory, results.clone())
+            .map_err(|error| ApplicationError::Unsupported(error.to_string()))?;
+        let declaration_count: usize = results
+            .iter()
+            .map(|result| {
+                result
+                    .ir
+                    .modules
+                    .iter()
+                    .map(|module| module.declarations.len())
+                    .sum::<usize>()
+            })
+            .sum();
+
+        let parent = destination
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let name = destination.file_name().ok_or_else(|| {
+            ApplicationError::UnsafeOutput("destination must name a new directory".to_string())
+        })?;
+        let destination = parent.join(name);
+        if destination.exists() {
+            return Err(ApplicationError::UnsafeOutput(format!(
+                "{} already exists",
+                destination.display()
+            )));
+        }
+        let nonce = unique_operation_nonce();
+        let staging = parent.join(format!(
+            ".universal-mixed-staging-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&staging)?;
+        let mut staging_guard = StagingDirectory::new(staging);
+        let temp_sources = parent.join(format!(
+            ".universal-mixed-sources-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&temp_sources)?;
+
+        struct MixedGeneration {
+            files: Vec<String>,
+            cache_statuses: Vec<String>,
+            cache_files: Vec<String>,
+        }
+        let outcome: Result<MixedGeneration, ApplicationError> = (|| {
+            let mut files: Vec<String> = Vec::new();
+            let mut cache_statuses: Vec<String> = Vec::new();
+            let mut cache_files: Vec<String> = Vec::new();
+            for result in &results {
+                let safe_group = result
+                    .group_id
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                            ch
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>();
+                let group_source = temp_sources.join(&safe_group);
+                for (_, relative) in &result.source_files {
+                    let from = Path::new(&inventory.project_root.path).join(relative);
+                    let to = group_source.join(relative);
+                    if let Some(parent_dir) = to.parent() {
+                        fs::create_dir_all(parent_dir)?;
+                    }
+                    fs::copy(&from, &to)?;
+                }
+                for output in &conversion_spec.outputs {
+                    let _target = targets
+                        .iter()
+                        .find(|(directory, _)| directory == &output.directory)
+                        .map(|(_, target)| target.clone())
+                        .ok_or_else(|| {
+                            ApplicationError::Unsupported(format!(
+                                "no module target resolved for output `{}`",
+                                output.id
+                            ))
+                        })?;
+                    let group_spec = ArchitectureSpec {
+                        schema_version: conversion_spec.schema_version,
+                        project_name: conversion_spec.project_name.clone(),
+                        mode: "convert".to_string(),
+                        output_strategy: "new-directory".to_string(),
+                        targets: BTreeMap::from([(
+                            "backend".to_string(),
+                            TargetSpec {
+                                language: output.language.clone(),
+                                framework: output.framework.clone(),
+                                platform: output.platform.clone(),
+                            },
+                        )]),
+                    };
+                    let target_dir = staging_guard.path().join(&output.directory);
+                    fs::create_dir_all(&target_dir)?;
+                    let group_dest = target_dir.join(&result.language_id);
+                    let is_cancelled = || false;
+                    let before_publish = || {};
+                    let environment = self.convert_typescript_module_for_spec_inner(
+                        &group_source,
+                        &group_spec,
+                        &group_dest,
+                        None,
+                        ConversionHooks {
+                            is_cancelled: &is_cancelled,
+                            before_publish: &before_publish,
+                            external_frontend: None,
+                            external_resolver: None,
+                            external_validator: None,
+                            resolver_bundle_digest: None,
+                            validator_bundle_digest: None,
+                            targets_override: None,
+                        },
+                        None,
+                    )?;
+                    for file in &environment.data.files {
+                        files.push(format!(
+                            "{}/{}/{}",
+                            output.directory.trim_matches('/'),
+                            result.language_id,
+                            file.trim_matches('/')
+                        ));
+                    }
+                    cache_statuses.push(format!(
+                        "{}/{}:{}",
+                        output.directory, result.language_id, environment.data.output_cache_status
+                    ));
+                    for entry in &environment.data.output_cache_files {
+                        cache_files.push(format!(
+                            "{}/{}/{}",
+                            output.directory.trim_matches('/'),
+                            result.language_id,
+                            entry
+                        ));
+                    }
+                }
+            }
+            Ok(MixedGeneration {
+                files,
+                cache_statuses,
+                cache_files,
+            })
+        })();
+        let _ = fs::remove_dir_all(&temp_sources);
+        let MixedGeneration {
+            mut files,
+            cache_statuses,
+            cache_files,
+        } = outcome?;
+
+        let config_fingerprint = hex::encode(Sha256::digest(
+            serde_json::to_vec(&serde_json::json!({
+                "inventory_fingerprint": inventory.fingerprint,
+                "languages": selection.languages,
+                "outputs": conversion_spec.outputs.iter().map(|o| (&o.id, &o.directory)).collect::<Vec<_>>(),
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        ));
+        let report_targets: Vec<serde_json::Value> = conversion_spec
+            .outputs
+            .iter()
+            .map(|output| {
+                serde_json::json!({
+                    "id": output.id,
+                    "directory": output.directory,
+                    "target": crate::output_target_id(output),
+                })
+            })
+            .collect();
+        let groups: Vec<serde_json::Value> = results
+            .iter()
+            .map(|result| {
+                serde_json::json!({
+                    "group_id": result.group_id,
+                    "language": result.language_id,
+                    "component_id": result.component_id,
+                    "frontend_id": result.frontend_id,
+                    "frontend_version": result.frontend_version,
+                    "files": result.source_files.iter().map(|(_, path)| path).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        files.extend(
+            [
+                "project-inventory.json",
+                "universal.manifest.json",
+                "diagnostics.json",
+                "provenance.json",
+                "universal-report.md",
+            ]
+            .iter()
+            .map(|name| name.to_string()),
+        );
+        write_file(
+            &staging_guard.path().join("project-inventory.json"),
+            &serde_json::to_string_pretty(&inventory.to_json())
+                .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("universal.manifest.json"),
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "status": "converted",
+                "operation": "mixed-source-multi-target",
+                "targets": &report_targets,
+                "groups": &groups,
+                "compatibility_matrix": &matrix,
+                "source_fingerprint": inventory.fingerprint,
+                "config_fingerprint": config_fingerprint,
+                "declaration_count": declaration_count,
+                "build_status": "not-run",
+                "test_status": "not-run",
+                "unsupported_features": ["cross-language calls are preserved as separate subprojects, not merged"],
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("diagnostics.json"),
+            &serde_json::to_string_pretty(&serde_json::json!([{
+                "code": "mixed-source-conversion",
+                "severity": "warning",
+                "stage": "planning",
+                "message": "Each language group was generated as its own subproject under every selected target; component boundaries are preserved.",
+                "remediation": "Review per-group manifests before integrating generated code."
+            }]))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("provenance.json"),
+            &serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "operation": "mixed-source-multi-target",
+                "targets": &report_targets,
+                "groups": &groups,
+                "source_fingerprint": inventory.fingerprint,
+                "config_fingerprint": config_fingerprint,
+                "declaration_count": declaration_count,
+                "project_ir_schema_version": project_ir.schema_version,
+            }))
+            .map_err(|error| ApplicationError::UnsafeOutput(error.to_string()))?,
+        )?;
+        write_file(
+            &staging_guard.path().join("universal-report.md"),
+            &format!(
+                "# UNIVERSAL Conversion Report\n\n- Operation: mixed-source to multi-target\n- Source fingerprint: {}\n- Languages: {}\n- Declarations: {}\n- Build status: not-run\n- Test status: not-run\n\nEach language group was generated as its own subproject under every selected target directory. Component boundaries are preserved; cross-language calls are not merged.\n",
+                inventory.fingerprint,
+                selection.languages.join(", "),
+                declaration_count
+            ),
+        )?;
+        if universal_project::file_fingerprint(source)? != source_fingerprint_at_start {
+            return Err(ApplicationError::SourceChanged);
+        }
+        fs::rename(staging_guard.path(), &destination)?;
+        staging_guard.mark_published();
+        let output_fingerprint = universal_project::file_fingerprint(&destination)?;
+        let all_contents: Vec<(String, Vec<u8>)> = selection
+            .selected_files
+            .iter()
+            .filter_map(|file_id| inventory.files.iter().find(|file| &file.id == file_id))
+            .map(|file| {
+                let bytes =
+                    fs::read(Path::new(&inventory.project_root.path).join(&file.relative_path))
+                        .unwrap_or_default();
+                (file.relative_path.clone(), bytes)
+            })
+            .collect();
+        let first_ir = results
+            .first()
+            .map(|result| result.ir.clone())
+            .ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "no language groups were selected for conversion".to_string(),
+                )
+            })?;
+        let project_inventory = build_project_inventory(source, &first_ir, &all_contents)?;
+        let target_label = conversion_spec
+            .outputs
+            .iter()
+            .map(crate::output_target_id)
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(Envelope {
+            ok: true,
+            status: "converted".to_string(),
+            request_id: None,
+            data: ModuleConversionResult {
+                schema_version: SCHEMA_VERSION,
+                destination: destination.to_string_lossy().to_string(),
+                source_fingerprint: inventory.fingerprint.clone(),
+                config_fingerprint,
+                output_fingerprint,
+                target: target_label,
+                files,
+                declaration_count,
+                ir_cache_status: "mixed-project-ir".to_string(),
+                output_cache_status: cache_statuses.join(","),
+                output_cache_files: cache_files,
+                build_status: "not-run".to_string(),
+                test_status: "not-run".to_string(),
+                dependency_resolver: None,
+                dependency_mappings: Vec::new(),
+                validator: None,
+                validation_status: "not-run".to_string(),
+                project_inventory,
+            },
+            diagnostics: vec![universal_core::Diagnostic {
+                code: "mixed-source-conversion".to_string(),
+                severity: universal_core::Severity::Warning,
+                stage: "lowering".to_string(),
+                message: "Mixed-source conversion preserves per-language subprojects; cross-language calls are not merged.".to_string(),
+                remediation: Some("Review per-group outputs before integration.".to_string()),
+            }],
+            next_actions: vec!["run explicit local validation before integration".to_string()],
+        })
     }
 
     fn convert_typescript_module_for_spec_inner<C, P>(
@@ -7113,15 +7594,21 @@ impl UniversalApplication {
         let external_validator = hooks.external_validator;
         let resolver_bundle_digest = hooks.resolver_bundle_digest;
         let validator_bundle_digest = hooks.validator_bundle_digest;
-        self.validate_module_spec(spec)?;
+        if hooks.targets_override.is_none() {
+            self.validate_module_spec(spec)?;
+        }
         if is_cancelled() {
             return Err(ApplicationError::Cancelled);
         }
-        let targets = ModuleTarget::targets_from_spec(spec).ok_or_else(|| {
-            ApplicationError::Unsupported(
-                "no module conversion backend is available for this specification".to_string(),
-            )
-        })?;
+        let targets = hooks
+            .targets_override
+            .clone()
+            .or_else(|| ModuleTarget::targets_from_spec(spec))
+            .ok_or_else(|| {
+                ApplicationError::Unsupported(
+                    "no module conversion backend is available for this specification".to_string(),
+                )
+            })?;
         if destination.exists() {
             return Err(ApplicationError::UnsafeOutput(format!(
                 "{} already exists",

@@ -12,10 +12,25 @@ use universal_core::{
 };
 use walkdir::WalkDir;
 
+mod frontend_registry;
 mod go_semantic;
+mod inventory;
 mod java_semantic;
 mod javascript_jsdoc;
+pub use frontend_registry::{
+    assemble_project_ir, descriptor_catalog, frontend_descriptor, frontend_descriptors,
+    run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
+};
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
+pub use inventory::{
+    canonical_language_id, frontend_status, read_module_sources_for_selection,
+    read_project_inventory, read_project_inventory_with_options, EncodingStatus,
+    ExternalContractRecord, InventoryOptions, LanguageGroup, ManifestEvidence,
+    ProjectDependencyRecord, ProjectGraph, ProjectGraphEdge, ProjectRoot, ProjectSourceInventory,
+    SelectionRequest, SelectionResolution, SourceComponent, SourceFileKind, SourceFileRecord,
+    SourceSelection, KNOWN_LANGUAGE_IDS, MAX_INVENTORY_DIGEST_BYTES, MAX_INVENTORY_ENTRIES,
+    PROJECT_SOURCE_INVENTORY_SCHEMA_VERSION, SUPPORTED_SOURCE_LANGUAGES,
+};
 pub use java_semantic::{extract_java_semantic_ir, read_java_sources};
 mod typescript_semantic;
 pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
@@ -124,6 +139,17 @@ impl SourceLanguage {
             Self::Python => "python",
             Self::Go => "go",
             Self::Java => "java",
+        }
+    }
+
+    /// Canonical language ID back to the single-language reader's enum.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "typescript" => Some(Self::TypeScript),
+            "python" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "java" => Some(Self::Java),
+            _ => None,
         }
     }
 }
