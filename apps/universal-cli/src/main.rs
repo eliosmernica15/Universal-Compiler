@@ -8572,6 +8572,93 @@ impl McpServer {
                     Err(error) => error_value("analysis_failed", &error.to_string()),
                 }
             }
+            "universal_get_project_inventory" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                let path = match self.resolve_allowed_path(requested_path) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                match universal_project::read_project_inventory(&path) {
+                    Ok(inventory) => serde_json::json!({
+                        "ok": true,
+                        "status": "inventoried",
+                        "data": inventory.to_json()
+                    }),
+                    Err(error) => error_value("inventory_failed", &error.to_string()),
+                }
+            }
+            "universal_get_compatibility_matrix" => {
+                let requested_path = arguments.get("path").and_then(|value| value.as_str());
+                let path = match self.resolve_allowed_path(requested_path) {
+                    Ok(path) => path,
+                    Err(error) => return error_value("path_denied", &error),
+                };
+                let inventory = match universal_project::read_project_inventory(&path) {
+                    Ok(inventory) => inventory,
+                    Err(error) => return error_value("inventory_failed", &error.to_string()),
+                };
+                let mut request = universal_project::SelectionRequest::default();
+                match arguments.get("sources") {
+                    Some(serde_json::Value::String(text)) => {
+                        let trimmed = text.trim();
+                        if !matches!(trimmed, "" | "all" | "all-supported") {
+                            request.languages = split_csv(Some(trimmed));
+                        }
+                    }
+                    Some(serde_json::Value::Array(items)) => {
+                        request.languages = items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    _ => {}
+                }
+                let selection = match request.resolve(&inventory) {
+                    Ok(selection) => selection,
+                    Err(error) => return error_value("invalid_arguments", &error.to_string()),
+                };
+                let target_names: Vec<String> = match arguments.get("targets") {
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect(),
+                    Some(serde_json::Value::String(text)) => split_csv(Some(text)),
+                    _ => Vec::new(),
+                };
+                if target_names.is_empty() {
+                    return error_value(
+                        "invalid_arguments",
+                        "`targets` (for example [\"rust\", \"go\"]) is required",
+                    );
+                }
+                let mut outputs = Vec::new();
+                for name in &target_names {
+                    match output_spec_for_target_name(name) {
+                        Ok(spec) => outputs.push(spec),
+                        Err(error) => return error_value("invalid_arguments", &error),
+                    }
+                }
+                let matrix = universal_application::compatibility_matrix(
+                    &inventory,
+                    &selection,
+                    &outputs,
+                    universal_config::UnsupportedSourcePolicy::Fail,
+                );
+                let decision = universal_application::preflight_decision(
+                    &matrix,
+                    universal_config::UnsupportedSourcePolicy::Fail,
+                );
+                let allows = matrix["allows_full_conversion"].as_bool().unwrap_or(false);
+                serde_json::json!({
+                    "ok": allows,
+                    "status": if allows { "compatible" } else { "blocked" },
+                    "data": matrix,
+                    "preflight": match &decision {
+                        Ok(value) => value.clone(),
+                        Err(message) => serde_json::json!({"status": "refused", "error": message}),
+                    }
+                })
+            }
             _ => error_value("unknown_tool", &format!("unknown tool `{name}`")),
         }
     }
@@ -9584,6 +9671,16 @@ fn mcp_tools() -> serde_json::Value {
             "name":"universal_inspect_transactions",
             "description":"Inspect interrupted output transactions under the MCP startup directory without modifying anything. Recovery itself runs in the local CLI with an explicit confirmation.",
             "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_get_project_inventory",
+            "description":"Read the bounded multi-language project inventory (components, language groups, files, fingerprints) for a workspace path.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}
+        },
+        {
+            "name":"universal_get_compatibility_matrix",
+            "description":"Compute the N x M source-group/target compatibility matrix and fail-closed preflight decision for selected targets.",
+            "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"sources":{"type":["string","array"],"items":{"type":"string"}},"targets":{"type":["string","array"],"items":{"type":"string"}}},"additionalProperties":false}
         }
     ])
 }
@@ -11035,6 +11132,50 @@ mod tests {
         );
         assert!(staging.exists(), "inspection must not modify the output");
         assert!(journal.exists(), "inspection must keep the journal");
+        cleanup_workspace_state("jobs-v1", &root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mcp_inventory_and_compatibility_matrix_share_application_services() {
+        let root = temporary_root();
+        std::fs::write(
+            root.join("app.ts"),
+            "export function answer(): number {\n  return 42;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("service.py"),
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), false);
+
+        let inventory = server.call_tool("universal_get_project_inventory", &serde_json::json!({}));
+        assert_eq!(inventory["ok"], true);
+        let languages: Vec<&str> = inventory["data"]["language_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["language"].as_str())
+            .collect();
+        assert!(languages.contains(&"typescript"));
+        assert!(languages.contains(&"python"));
+
+        let matrix = server.call_tool(
+            "universal_get_compatibility_matrix",
+            &serde_json::json!({"sources": "typescript,python", "targets": ["rust"]}),
+        );
+        assert_eq!(matrix["ok"], true);
+        assert_eq!(matrix["data"]["blocked_cells"], 0);
+        assert_eq!(matrix["preflight"]["status"], "compatible");
+
+        // Paths outside the startup workspace stay denied.
+        let denied = server.call_tool(
+            "universal_get_project_inventory",
+            &serde_json::json!({"path": "../outside"}),
+        );
+        assert_eq!(denied["ok"], false);
         cleanup_workspace_state("jobs-v1", &root);
         std::fs::remove_dir_all(root).unwrap();
     }

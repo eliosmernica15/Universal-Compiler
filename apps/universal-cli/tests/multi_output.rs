@@ -241,3 +241,94 @@ fn failed_mandatory_target_publishes_nothing() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn mixed_typecript_and_python_convert_to_rust_with_boundaries() {
+    let root = root("mixed-rust");
+    let source = root.join("project");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("app.ts"),
+        "export function answer(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("service.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "convert",
+            source.to_str().unwrap(),
+            "--target",
+            "rust",
+            "--output",
+            out.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "mixed conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // Each language group is its own standalone subproject under the target.
+    assert!(out.join("rust/typescript/backend/lib.rs").is_file());
+    assert!(out.join("rust/typescript/backend/Cargo.toml").is_file());
+    assert!(out.join("rust/python/backend/lib.rs").is_file());
+    assert!(out.join("rust/python/backend/Cargo.toml").is_file());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("universal.manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["operation"], "mixed-source-multi-target");
+    let groups = manifest["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    let languages: Vec<&str> = groups
+        .iter()
+        .filter_map(|group| group["language"].as_str())
+        .collect();
+    assert!(languages.contains(&"typescript"));
+    assert!(languages.contains(&"python"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_project_with_untested_pair_is_refused_before_publishing() {
+    let root = root("mixed-blocked");
+    let source = root.join("project");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("app.ts"),
+        "export function answer(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("service.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    // Python -> Python has no behavior acceptance evidence, so the N x M
+    // preflight must refuse the whole operation.
+    let result = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "convert",
+            source.to_str().unwrap(),
+            "--target",
+            "python",
+            "--output",
+            out.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        !out.exists(),
+        "blocked mixed conversion must not publish output"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

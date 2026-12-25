@@ -1040,9 +1040,22 @@ decisions, not shipped capabilities.
 | B | Multi-language inventory | NOT STARTED | `read_module_sources` still returns one source language and refuses mixed projects by default. |
 | C | Frontend registry | NOT STARTED | Frontends exist for TypeScript, Python, JavaScript (JSDoc), Go and Java, selected by CLI-specific matches, not a shared registry. |
 | D | Project IR assembly | NOT STARTED | Only per-module versioned `SemanticIr` exists; no project-level container or symbol index. |
-| E | Output schema v2 and target registry | NOT STARTED | Schema version 1 with named roles; `ModuleTarget::targets_from_spec` accepts 1-2 targets. |
-| F | One-source multi-target fan-out | NOT STARTED | Backend plus optional shared target publish together; no arbitrary output list. |
-| G | Mixed-source one-target conversion | NOT STARTED | Mixed projects are refused unless one language is selected. |
-| H | Mixed-source multi-target fan-out | NOT STARTED | Depends on D, E, F and G. |
-| I | CLI/MCP/API parity | NOT STARTED | Existing CLI/MCP share application services for today's single-source workflows. |
-| J | Plugins, language expansion and production hardening | NOT STARTED | Existing plugin runtime dispatches frontend, backend, dependency mapper and validator kinds for today's contracts. |
+| E | Output schema v2 and target registry | VERIFIED | Repeatable `[[outputs]]` (1-32), v1 adapter, descriptor registry. Evidence: `universal-config` tests. |
+| F | One-source multi-target fan-out | VERIFIED | One analysis -> 3+ independent target projects in one atomic operation; byte-identical repeats. Evidence: `multi_output.rs`. |
+| G | Mixed-source one-target conversion | VERIFIED (bounded) | Supported groups convert per-language into confined subprojects under one target; boundaries preserved, cross-language calls not merged; untested pairs refused. Evidence: `multi_output.rs::mixed_*`. |
+| H | Mixed-source multi-target fan-out | VERIFIED (bounded) | Same pipeline for every selected output; N x M matrix + fail-closed preflight gate publication. |
+| I | CLI/MCP/API parity | IN PROGRESS | `inventory`, matrix `compatibility`, `convert --target` shorthand, MCP `universal_get_project_inventory` / `universal_get_compatibility_matrix`. Wizard multi-select parity remains. |
+| J | Plugins, language expansion and production hardening | IN PROGRESS | Existing plugin runtime (native + WASI), signing, Java frontend included; further languages per demand. |
+
+## Checkpoint: multi-source/multi-target engine waves G/H/I (2026-12-25)
+
+- Compatibility service computes the N x M matrix from registered frontend/target
+  descriptors and behavior-evidence pairs only; untested pairs are BLOCKED.
+- Mixed-source conversion runs all selected frontends, assembles and validates
+  Project IR, then generates each language group as its own subproject under every
+  selected target directory inside one atomic staged publication.
+- CLI: `inventory`, `compatibility --inventory ... --targets ...`, and
+  `convert --target ...` shorthand. MCP: `universal_get_project_inventory` and
+  `universal_get_compatibility_matrix` (38 tools total).
+- Remaining: wizard multi-select parity, MCP conversion jobs over v2 specs,
+  framework adapters, further languages (Rust source frontend next per plan 19.2).
