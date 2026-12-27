@@ -1,5 +1,5 @@
 {
-  "config_fingerprint": "fb71e0e0f33a6528a64ea353f270a3c46b07a4fe90026fa996a4dfcb7c1df799",
+  "config_fingerprint": "432ef83937ef89f58028410e7cf6e6c32380f9235335f2189e0c4ea8c9441e32",
   "declaration_count": 4,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -10,7 +10,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "go",
       "kind": "builtin"
     },

@@ -1,5 +1,5 @@
 {
-  "config_fingerprint": "8dd07c7666de6b4ec2e58c84eae7627d2333d6b3b178ab21a7ba526e6be2ecdc",
+  "config_fingerprint": "8d1f4d7e8881b853357e212626e29977353c16ffcb46965588b8b6959153568c",
   "declaration_count": 4,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -10,7 +10,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "typescript",
       "kind": "builtin"
     },

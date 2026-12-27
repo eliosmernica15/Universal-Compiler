@@ -1,6 +1,6 @@
 {
   "build_status": "not-run",
-  "config_fingerprint": "4685b3d6f4e2ebbb8d60b3ff4161b0b4ff9d94e0441dc34d834d8bb99d6c1dbf",
+  "config_fingerprint": "742ebec0fc4554c857249f375f87c86e24f8334fe4207bfee8abaaca1833ddc5",
   "declaration_count": 4,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -9,7 +9,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "typescript",
       "kind": "builtin"
     },

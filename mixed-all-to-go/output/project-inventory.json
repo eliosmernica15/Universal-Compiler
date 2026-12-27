@@ -33,20 +33,40 @@
         {
           "confidence": 65,
           "kind": "extension",
+          "path": "c/calc.c",
+          "value": "c"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "02efd73981c71666e5d667e2202fb35880780868894dbdb3f118f8b2b4a97f26",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:c",
+      "id": "file:c/calc.c",
+      "kind": "supported-source",
+      "language": "c",
+      "relative_path": "c/calc.c",
+      "size_bytes": 906,
+      "translatable": true
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
           "path": "c/legacy.c",
           "value": "c"
         }
       ],
       "component_id": "component:.",
-      "content_digest": "ea0ba7b727e5b6df90c2210cb02775d6cef9c629546b939ca97b9dc9e384dacb",
+      "content_digest": "ce515d45bb0b19adf14227940ec3a7bc23c30ae611d2fdae4d2198545a44c483",
       "encoding_status": "utf-8",
       "group_id": "group:.:c",
       "id": "file:c/legacy.c",
-      "kind": "identified-only-source",
+      "kind": "supported-source",
       "language": "c",
       "relative_path": "c/legacy.c",
-      "size_bytes": 48,
-      "translatable": false
+      "size_bytes": 58,
+      "translatable": true
     },
     {
       "classification_evidence": [
@@ -249,20 +269,21 @@
       "translatable": true
     }
   ],
-  "fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
   "language_groups": [
     {
       "component_ids": [
         "component:."
       ],
       "files": [
+        "file:c/calc.c",
         "file:c/legacy.c"
       ],
-      "frontend_status": "IDENTIFIED",
+      "frontend_status": "SEMANTIC",
       "id": "group:.:c",
       "language": "c",
       "manifest_roots": [],
-      "semantic_profile": "identified-v1"
+      "semantic_profile": "c-semantic-v1"
     },
     {
       "component_ids": [

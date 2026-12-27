@@ -1,3 +1,3 @@
-const char* greet(void) {
+const char* legacy_greeting(void) {
     return "hello";
 }

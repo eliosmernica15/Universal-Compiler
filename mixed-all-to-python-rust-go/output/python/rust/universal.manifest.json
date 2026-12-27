@@ -1,6 +1,6 @@
 {
   "build_status": "not-run",
-  "config_fingerprint": "433169e1e98af1f64dcaa1ebc950817fb5ecd81026c3015124d3f8366f49319b",
+  "config_fingerprint": "d2c4d10bb1e8be2f0b3da182505e4d7c06c6edcac362e9f5e61a648cfe229590",
   "declaration_count": 5,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -9,7 +9,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "rust",
       "kind": "builtin"
     },

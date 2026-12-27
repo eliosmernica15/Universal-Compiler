@@ -1,6 +1,6 @@
 {
   "build_status": "not-run",
-  "config_fingerprint": "692f039651a345af4f57207b0cc14e887a8b87fe12af85d8af615b775473b52e",
+  "config_fingerprint": "709b7dd7d0417b516811c7cd2aaeb0ec33d29dd73ec1a29dfcd54c6d348450b5",
   "declaration_count": 5,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -9,7 +9,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "java",
       "kind": "builtin"
     },

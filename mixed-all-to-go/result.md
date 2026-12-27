@@ -2,14 +2,14 @@
 
 Status: **PASS**
 
-Sources: `typescript,javascript,python,go,java,rust`
+Sources: `typescript,javascript,python,go,java,rust,c`
 
 Target: `go`
 
 Command (run from the Universal repo root on `main`):
 
 ```powershell
-universal convert test/src --target go --sources typescript,javascript,python,go,java,rust --output test/out/combined-to-go --json
+universal convert test/src --target go --sources typescript,javascript,python,go,java,rust,c --output test/out/combined-to-go --json
 ```
 
 Input: `input/` (the whole mixed `test/src` tree; only the selected languages are converted, identified-only languages are excluded)

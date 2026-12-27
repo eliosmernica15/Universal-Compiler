@@ -1,14 +1,25 @@
 {
-  "config_fingerprint": "a546b1182f71678195a200635d1cbf2cd82ad3e2c3e5070373720e0677887650",
-  "declaration_count": 28,
+  "config_fingerprint": "ccbad3d096ef0bc947a492a13868120a7f199c4f0e53843694f879579467a2a2",
+  "declaration_count": 40,
   "groups": [
+    {
+      "component_id": "component:.",
+      "files": [
+        "c/calc.c",
+        "c/legacy.c"
+      ],
+      "frontend_id": "builtin-c",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:c",
+      "language": "c"
+    },
     {
       "component_id": "component:.",
       "files": [
         "go/pricing.go"
       ],
       "frontend_id": "builtin-go",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:go",
       "language": "go"
     },
@@ -18,7 +29,7 @@
         "java/Money.java"
       ],
       "frontend_id": "builtin-java",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:java",
       "language": "java"
     },
@@ -28,7 +39,7 @@
         "javascript/pricing.js"
       ],
       "frontend_id": "builtin-javascript",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:javascript",
       "language": "javascript"
     },
@@ -38,7 +49,7 @@
         "python/inventory.py"
       ],
       "frontend_id": "builtin-python",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:python",
       "language": "python"
     },
@@ -48,7 +59,7 @@
         "rust/cart.rs"
       ],
       "frontend_id": "builtin-rust",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:rust",
       "language": "rust"
     },
@@ -58,7 +69,7 @@
         "typescript/cart.ts"
       ],
       "frontend_id": "builtin-typescript",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:typescript",
       "language": "typescript"
     }
@@ -66,7 +77,7 @@
   "operation": "mixed-source-multi-target",
   "project_ir_schema_version": 1,
   "schema_version": 1,
-  "source_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "source_fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
   "targets": [
     {
       "directory": "rust",

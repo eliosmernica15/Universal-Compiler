@@ -1,6 +1,6 @@
 {
   "build_status": "not-run",
-  "config_fingerprint": "693ec41a57696faf1b084c81f4d9d7c25fe18b4f3a14f5e3eabe885ba5437a7d",
+  "config_fingerprint": "c8c7058e0546367220e311809dc8335043047c90738c253f15075eb4e9596c1b",
   "declaration_count": 4,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -9,7 +9,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "python",
       "kind": "builtin"
     },

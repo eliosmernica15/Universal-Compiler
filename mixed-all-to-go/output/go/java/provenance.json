@@ -1,5 +1,5 @@
 {
-  "config_fingerprint": "e38616f97c5564c5076414b8be12ccbfcd242095d64d7d3b76822fec19e6dc87",
+  "config_fingerprint": "f5afd7ac7d223f2bc0dbb22e701c5d114bb3796fcf4902a9a8fec4b826f43e12",
   "declaration_count": 5,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -10,7 +10,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "java",
       "kind": "builtin"
     },

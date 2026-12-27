@@ -26,6 +26,9 @@ Folder naming: `<source>-to-<target>` for single-language conversions, `mixed-..
 | `rust-to-python` | rust -> python | PASS |
 | `rust-to-rust` | rust -> rust | PASS |
 | `rust-to-go` | rust -> go | PASS |
+| `c-to-python` | c -> python | PASS |
+| `c-to-rust` | c -> rust | PASS |
+| `c-to-go` | c -> go | PASS |
 | `mixed-all-to-python` | mixed -> python | PASS |
 | `mixed-all-to-rust` | mixed -> rust | PASS |
 | `mixed-all-to-go` | mixed -> go | PASS |
@@ -37,12 +40,12 @@ Folder naming: `<source>-to-<target>` for single-language conversions, `mixed-..
 
 ## Scope and honesty notes
 
-- Semantic frontends today: TypeScript, JSDoc-typed JavaScript, Python, Go, Java, Rust (documented subsets only).
+- Semantic frontends today: TypeScript, JSDoc-typed JavaScript, Python, Go, Java, Rust, C (documented subsets only).
 - Targets today: Python dataclasses, Rust module, Go module.
-- C, C++, C#, Kotlin, Swift, HTML, and CSS are identified-only.
+- C++, C#, Kotlin, Swift, HTML, and CSS are identified-only (C gained a semantic frontend; see the `c-to-*` scenarios).
 - Mixed conversions publish per-language subprojects; cross-language calls are not merged into one unified application.
 - Unsupported constructs refuse with diagnostics and publish nothing.
 
 ## Growing this branch
 
-Each new capability lands on `main` first (with its behavior test), then a new scenario folder is added here with its real input/output evidence. Next gaps to close, one scenario at a time: C/C++/C#/Kotlin/Swift frontends, untyped JavaScript, broader per-language subsets, framework adapters (web/TUI/desktop/server), and whole-application conversion.
+Each new capability lands on `main` first (with its behavior test), then a new scenario folder is added here with its real input/output evidence. Next gaps to close, one scenario at a time: C++/C#/Kotlin/Swift frontends, untyped JavaScript, broader per-language subsets, framework adapters (web/TUI/desktop/server), and whole-application conversion.

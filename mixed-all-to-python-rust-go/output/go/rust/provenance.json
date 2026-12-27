@@ -1,5 +1,5 @@
 {
-  "config_fingerprint": "7293cca83534da9c843a9a8e4aaa1db5a5f29892ac89fecf8038a93c8467316f",
+  "config_fingerprint": "7ced947840518c4bc02481b12693923336891ad095b036ebf639df3a9f3ab498",
   "declaration_count": 5,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -10,7 +10,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "rust",
       "kind": "builtin"
     },

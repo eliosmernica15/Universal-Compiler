@@ -6,6 +6,99 @@
       {
         "backend_status": "PARTIAL",
         "diagnostics": [],
+        "frontend_id": "builtin-c",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "pointers (except const char *)",
+          "arrays, structs, unions and enums",
+          "typedefs and named types",
+          "plain char",
+          "casts and sizeof",
+          "switch, goto and do-while",
+          "macros and preprocessor directives beyond #include",
+          "mutable globals",
+          "integer division",
+          "string comparison"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "c",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed free functions",
+          "const char * strings",
+          "file-scope const variables",
+          "control flow",
+          "calls between defined functions"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-c",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "pointers (except const char *)",
+          "arrays, structs, unions and enums",
+          "typedefs and named types",
+          "plain char",
+          "casts and sizeof",
+          "switch, goto and do-while",
+          "macros and preprocessor directives beyond #include",
+          "mutable globals",
+          "integer division",
+          "string comparison"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "c",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed free functions",
+          "const char * strings",
+          "file-scope const variables",
+          "control flow",
+          "calls between defined functions"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-c",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "pointers (except const char *)",
+          "arrays, structs, unions and enums",
+          "typedefs and named types",
+          "plain char",
+          "casts and sizeof",
+          "switch, goto and do-while",
+          "macros and preprocessor directives beyond #include",
+          "mutable globals",
+          "integer division",
+          "string comparison"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "c",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed free functions",
+          "const char * strings",
+          "file-scope const variables",
+          "control flow",
+          "calls between defined functions"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
         "frontend_id": "builtin-go",
         "frontend_status": "PARTIAL",
         "known_unsupported": [
@@ -784,9 +877,46 @@
         ],
         "supports_incremental_parsing": true,
         "supports_module_resolution": false
+      },
+      {
+        "canonical": "c",
+        "conformance_suite": "frontend_properties, c_frontend",
+        "display_name": "C semantic frontend",
+        "extensions": [
+          "c"
+        ],
+        "frontend_id": "builtin-c",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "pointers (except const char *)",
+          "arrays, structs, unions and enums",
+          "typedefs and named types",
+          "plain char",
+          "casts and sizeof",
+          "switch, goto and do-while",
+          "macros and preprocessor directives beyond #include",
+          "mutable globals",
+          "integer division",
+          "string comparison"
+        ],
+        "language_id": "c",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-c 0.24",
+        "parser_license": "MIT",
+        "semantic_profile": "c-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed free functions",
+          "const char * strings",
+          "file-scope const variables",
+          "control flow",
+          "calls between defined functions"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": false
       }
     ],
-    "inventory_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+    "inventory_fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
     "outputs": [
       "python",
       "rust",
@@ -797,6 +927,7 @@
       "component:."
     ],
     "selected_languages": [
+      "c",
       "go",
       "java",
       "javascript",
