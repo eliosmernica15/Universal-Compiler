@@ -18,7 +18,8 @@ test/
     go/pricing.go          Go frontend
     java/Money.java        Java frontend
     rust/cart.rs           Rust frontend
-    csharp/ cpp/ c/ kotlin/ swift/   identified-only languages (no frontend)
+    c/calc.c, c/legacy.c   C frontend
+    csharp/ cpp/ kotlin/ swift/       identified-only languages (no frontend)
   specs/                   v1 module specs (python.toml, rust.toml, go.toml)
                            and a v2 fanout spec (fanout-v2.toml)
   out/                     generated conversion outputs and logs (git-ignored)
@@ -35,17 +36,17 @@ $exe = '.\target\debug\universal.exe'
 
 # Inventory + N x M matrix (sources x targets python,rust,go)
 & $exe inventory test/src
-& $exe compatibility --inventory test/src --sources typescript,javascript,python,go,java,rust --targets python,rust,go
+& $exe compatibility --inventory test/src --sources typescript,javascript,python,go,java,rust,c --targets python,rust,go
 
 # Single language -> single target (spec form, one frontend at a time)
 & $exe convert test/src/typescript --spec test/specs/python.toml --source-language typescript --output test/out/single/typescript-to-python --json
-# ... repeat for javascript/python/go/java/rust x python/rust/go
+# ... repeat for javascript/python/go/java/rust/c x python/rust/go
 
 # Combined mixed-language project -> one target, and -> all three targets
-& $exe convert test/src --target python --sources typescript,javascript,python,go,java,rust --output test/out/combined-to-python --json
-& $exe convert test/src --target rust   --sources typescript,javascript,python,go,java,rust --output test/out/combined-to-rust --json
-& $exe convert test/src --target go     --sources typescript,javascript,python,go,java,rust --output test/out/combined-to-go --json
-& $exe convert test/src --target python --target rust --target go --sources typescript,javascript,python,go,java,rust --output test/out/combined-fanout-all --json
+& $exe convert test/src --target python --sources typescript,javascript,python,go,java,rust,c --output test/out/combined-to-python --json
+& $exe convert test/src --target rust   --sources typescript,javascript,python,go,java,rust,c --output test/out/combined-to-rust --json
+& $exe convert test/src --target go     --sources typescript,javascript,python,go,java,rust,c --output test/out/combined-to-go --json
+& $exe convert test/src --target python --target rust --target go --sources typescript,javascript,python,go,java,rust,c --output test/out/combined-fanout-all --json
 ```
 
 Conversion destinations must not already exist; delete `test/out/<case>`
@@ -56,13 +57,14 @@ before re-running a case.
 - Inventory: 11 files in `src/` (6 supported languages, 5 identified-only),
   0 diagnostics. `website/` inventories as HTML/CSS identified-only plus
   JavaScript PARTIAL with 0 convertible files by default.
-- Single-language spec conversions: **18/18 pass**
-  (typescript, javascript, python, go, java, rust) x (python, rust, go).
-- Combined mixed project (all six languages):
+- Single-language spec conversions: **21/21 pass**
+  (typescript, javascript, python, go, java, rust, c) x (python, rust, go);
+  the C matrix passes through the new bounded C frontend.
+- Combined mixed project (all seven languages):
   - to Python: pass, 6 language groups published as bounded subprojects
-  - to Rust: pass, 6 groups
-  - to Go: pass, 6 groups
-  - fan-out to Python+Rust+Go in one operation: pass, 6 groups per target
+  - to Rust: pass, 7 groups
+  - to Go: pass, 7 groups
+  - fan-out to Python+Rust+Go in one operation: pass, 7 groups per target
 - Website folder: conversion is refused (no convertible files by default;
   explicitly selecting `javascript` is refused because the untyped DOM
   script produces no declarations). Static HTML/CSS are identified only.
@@ -70,7 +72,7 @@ before re-running a case.
 
 Mixed conversion preserves per-language subprojects and boundaries; it does
 not merge cross-language calls into one unified application. Identified-only
-languages (C, C++, C#, Kotlin, Swift) are inventoried but have no semantic
+languages (C++, C#, Kotlin, Swift) are inventoried but have no semantic
 frontend, so they are never silently converted.
 
 ## Bugs found by this fixture and fixed
@@ -88,6 +90,12 @@ frontend, so they are never silently converted.
    `behavior.rs::python_to_python_preserves_behavior` (generated Python
    executed against the original) and promoted the pair in the compatibility
    matrix, so mixed projects containing Python sources can target Python.
-4. **Empty-IR fail-open**: sources lowering to zero declarations (e.g. an
+4. **C frontend (new language)**: bounded C subset (c_frontend.rs) compiles
+   to Python/Rust/Go. Its first or-loop lowering discarded the i++
+   update (IR loop updates are pure expressions), hanging generated loops;
+   or now lowers to initializer + while with the update appended to
+   the body, and continue in such a loop is refused.
+
+5. **Empty-IR fail-open**: sources lowering to zero declarations (e.g. an
    untyped DOM script) published an empty package as success. Conversion now
    refuses with `frontend produced no declarations ...` and publishes nothing.
