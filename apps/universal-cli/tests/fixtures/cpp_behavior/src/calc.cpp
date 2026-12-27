@@ -1,3 +1,5 @@
+#include <string>
+
 static const double Scale = 2.5;
 
 int add(int a, int b) {
