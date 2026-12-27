@@ -22,10 +22,10 @@ use universal_core::{
 };
 
 use crate::{
-    canonical_language_id, extract_c_semantic_ir, extract_cpp_semantic_ir, extract_go_semantic_ir,
-    extract_java_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
-    extract_typescript_semantic_ir, frontend_status, ProjectError, ProjectSourceInventory,
-    SelectionResolution, SourceFileRecord,
+    canonical_language_id, extract_c_semantic_ir, extract_cpp_semantic_ir,
+    extract_csharp_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
+    extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
+    frontend_status, ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -344,6 +344,40 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "string comparison",
         ],
     },
+    FrontendDescriptor {
+        language_id: "csharp",
+        frontend_id: "builtin-csharp",
+        display_name: "C# semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "csharp-semantic-v1",
+        extensions: &["cs"],
+        parser_dependency: "tree-sitter-c-sharp 0.25",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, csharp_frontend",
+        supported_features: &[
+            "static classes and methods",
+            "const fields",
+            "primitives and string",
+            "control flow",
+            "arrow-bodied methods",
+            "calls between defined static methods",
+        ],
+        known_unsupported: &[
+            "namespaces, structs, records and interfaces",
+            "instance fields, methods, constructors and properties",
+            "generics and overloads",
+            "ref/out/in/params parameters",
+            "arrays and collections",
+            "float and char and object",
+            "casts",
+            "switch and goto",
+            "integer division",
+            "string comparison",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -369,6 +403,7 @@ fn extract_for_language(
         "rust" => extract_rust_semantic_ir(sources),
         "c" => extract_c_semantic_ir(sources),
         "cpp" => extract_cpp_semantic_ir(sources),
+        "csharp" => extract_csharp_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

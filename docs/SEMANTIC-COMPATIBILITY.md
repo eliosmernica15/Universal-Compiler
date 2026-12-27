@@ -309,6 +309,38 @@ library calls). Verified against the generated Python/Rust/Go drivers (and
 `g++` as oracle where available) in
 `apps/universal-cli/tests/cpp_frontend.rs`; refusals publish nothing.
 
+## C# source language
+
+C# is parsed with Tree-sitter C# (the MIT-licensed `tree-sitter-c-sharp` 0.25
+grammar) in-process; no .NET runtime is invoked by the compiler, and the
+.NET SDK acts only as the test oracle when present. Accepted: `using`
+directives (skipped); classes with `const` fields (literal initializers,
+read plainly or as `Class.Name`) and `static` methods, including
+arrow-bodied methods; `void`, `int`/`long` and unsigned spellings,
+`double`, `bool`, `string`, and `var` locals inferred from a typed
+initializer; typed locals with initializers; `=`, `+=`, `-=`, `*=`, `/=`,
+`%=` over matching types; `++`/`--` as statements or loop updates;
+`if`/`else`, `while`, three-clause `for` (lowered to a `while` with the
+update appended, like the Java/C/C++ frontends), `return`, `break`,
+`continue`; arithmetic/comparison/`&&`/`||`/`!` over matching operand
+types, string concatenation with `+`, calls to static methods
+(unqualified or `Class.Method(...)`; method names are unique across the
+project in this subset), and `?:` expressions.
+
+Refused with file:line:column (nothing is published): namespaces,
+structs, records, interfaces and enums; instance fields, methods,
+constructors, properties and events; generics and overloads;
+`ref`/`out`/`in`/`params` parameters; arrays and collections;
+`float`/`char`/`object` and named types; casts; `switch` and `goto`;
+mutable static fields; uninitialized locals; multiple declarators;
+integer division, float `%`, bitwise/shift operators, string
+comparison, mixed int/float operands, `continue` inside a `for` with
+an update, and calls to undefined methods. C# integers wrap on
+overflow while the backends fail loudly; programs that stay in range
+behave identically. Verified against the generated Python/Rust/Go
+drivers (and the .NET SDK as oracle where available) in
+`apps/universal-cli/tests/csharp_frontend.rs`; refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

@@ -32,7 +32,7 @@ command. Extension-based identification is never presented as parsing or convers
 | Rust | Yes (`.rs`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/rust_frontend.rs::rust_source_matches_real_rustc_in_python_rust_and_go`; `frontend_properties.rs::rust_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md` (no macros, generics, impl/traits, match, indexing or attributes). |
 | C | Yes (`.c`, `.h`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/c_frontend.rs::c_source_matches_generated_python_rust_and_go`; bounded subset (functions, primitives, `const char *`, file-scope consts; no pointers/arrays/structs/macros) documented in the `SEMANTIC-COMPATIBILITY.md` C source section. Only `.c` files are frontend inputs; `.h` files are identified only. |
 | C++ | Yes (`.cpp`, `.cc`, `.cxx`, `.hpp`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/cpp_frontend.rs::cpp_source_matches_generated_python_rust_and_go`; bounded subset (free functions, primitives, `std::string` by value/`const&`, string concatenation; no classes/namespaces/templates) documented in the `SEMANTIC-COMPATIBILITY.md` C++ section. Only `.cpp`/`.cc`/`.cxx` files are frontend inputs; `.hpp` files are identified only. |
-| C# | Yes (`.cs`) | No | No | No | IDENTIFIED ONLY. |
+| C# | Yes (`.cs`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/csharp_frontend.rs::csharp_source_matches_generated_python_rust_and_go`; bounded subset (static classes/methods, `const` fields, primitives/`string`; no namespaces, instance members, generics or properties) documented in the `SEMANTIC-COMPATIBILITY.md` C# section. |
 | Java | Yes (`.java`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/java_frontend.rs::java_source_matches_real_java_in_python_rust_and_go`; `frontend_properties.rs::java_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md`. |
 | Kotlin | Yes (`.kt`) | No | No | No | IDENTIFIED ONLY. |
 | Swift | Yes (`.swift`) | No | No | No | IDENTIFIED ONLY. |
@@ -110,6 +110,9 @@ is a standalone `models.rs`; the product compiles it only through the explicit
 | C++ modules → Python dataclasses | C++ source section; `cpp_frontend.rs`. |
 | C++ modules → Rust module | `cpp_frontend.rs`. |
 | C++ modules → Go module | `cpp_frontend.rs`. |
+| C# modules → Python dataclasses | C# source section; `csharp_frontend.rs`. |
+| C# modules → Rust module | `csharp_frontend.rs`. |
+| C# modules → Go module | `csharp_frontend.rs`. |
 
 The per-construct columns, restrictions (`R`), rejections (`X`) and missing support
 (`N`) are authoritative in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).

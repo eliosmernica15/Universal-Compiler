@@ -3,7 +3,8 @@
 A deliberately small mixed-language fixture used to exercise the compiler
 end to end. Nothing here is a production app; each language folder contains
 the same tiny shop/cart logic (`add`, `total`, `greet`, `classify`, plus a
-TypeScript cart interface, a C `calc.c`, and a C++ `calc.cpp`) written
+TypeScript cart interface, a C `calc.c`, a C++ `calc.cpp`, and a C#
+`Calc.cs`) written
 inside that frontend's documented subset,
 so conversions are comparable across languages.
 
@@ -21,7 +22,8 @@ test/
     rust/cart.rs           Rust frontend
     c/calc.c, c/legacy.c   C frontend
     cpp/calc.cpp           C++ frontend
-    csharp/ kotlin/ swift/           identified-only languages (no frontend)
+    csharp/Calc.cs         C# frontend
+    kotlin/ swift/                     identified-only languages (no frontend)
   specs/                   v1 module specs (python.toml, rust.toml, go.toml)
                            and a v2 fanout spec (fanout-v2.toml)
   out/                     generated conversion outputs and logs (git-ignored)
@@ -38,17 +40,17 @@ $exe = '.\target\debug\universal.exe'
 
 # Inventory + N x M matrix (sources x targets python,rust,go)
 & $exe inventory test/src
-& $exe compatibility --inventory test/src --sources typescript,javascript,python,go,java,rust,c,cpp --targets python,rust,go
+& $exe compatibility --inventory test/src --sources typescript,javascript,python,go,java,rust,c,cpp,csharp --targets python,rust,go
 
 # Single language -> single target (spec form, one frontend at a time)
 & $exe convert test/src/typescript --spec test/specs/python.toml --source-language typescript --output test/out/single/typescript-to-python --json
-# ... repeat for javascript/python/go/java/rust/c/cpp x python/rust/go
+# ... repeat for javascript/python/go/java/rust/c/cpp/csharp x python/rust/go
 
 # Combined mixed-language project -> one target, and -> all three targets
-& $exe convert test/src --target python --sources typescript,javascript,python,go,java,rust,c,cpp --output test/out/combined-to-python --json
-& $exe convert test/src --target rust   --sources typescript,javascript,python,go,java,rust,c,cpp --output test/out/combined-to-rust --json
-& $exe convert test/src --target go     --sources typescript,javascript,python,go,java,rust,c,cpp --output test/out/combined-to-go --json
-& $exe convert test/src --target python --target rust --target go --sources typescript,javascript,python,go,java,rust,c,cpp --output test/out/combined-fanout-all --json
+& $exe convert test/src --target python --sources typescript,javascript,python,go,java,rust,c,cpp,csharp --output test/out/combined-to-python --json
+& $exe convert test/src --target rust   --sources typescript,javascript,python,go,java,rust,c,cpp,csharp --output test/out/combined-to-rust --json
+& $exe convert test/src --target go     --sources typescript,javascript,python,go,java,rust,c,cpp,csharp --output test/out/combined-to-go --json
+& $exe convert test/src --target python --target rust --target go --sources typescript,javascript,python,go,java,rust,c,cpp,csharp --output test/out/combined-fanout-all --json
 ```
 
 Conversion destinations must not already exist; delete `test/out/<case>`
@@ -56,18 +58,18 @@ before re-running a case.
 
 ## Verified results (Windows, Rust 1.99.1)
 
-- Inventory: 12 files in `src/` (8 supported languages, with C contributing
-  2 files; 3 identified-only languages), 0 diagnostics, 8 convertible files.
+- Inventory: 12 files in `src/` (9 supported languages, with C contributing
+  2 files; 2 identified-only languages), 0 diagnostics, 9 convertible files.
   `website/` inventories as HTML/CSS identified-only plus
   JavaScript PARTIAL with 0 convertible files by default.
-- Single-language spec conversions: **24/24 pass**
-  (typescript, javascript, python, go, java, rust, c, cpp) x (python, rust, go);
-  the C and C++ matrices pass through their bounded frontends.
-- Combined mixed project (all eight languages):
-  - to Python: pass, 8 language groups published as bounded subprojects
-  - to Rust: pass, 8 groups
-  - to Go: pass, 8 groups
-  - fan-out to Python+Rust+Go in one operation: pass, 8 groups per target
+- Single-language spec conversions: **27/27 pass**
+  (typescript, javascript, python, go, java, rust, c, cpp, csharp) x (python, rust, go);
+  the C, C++ and C# matrices pass through their bounded frontends.
+- Combined mixed project (all nine languages):
+  - to Python: pass, 9 language groups published as bounded subprojects
+  - to Rust: pass, 9 groups
+  - to Go: pass, 9 groups
+  - fan-out to Python+Rust+Go in one operation: pass, 9 groups per target
 - Website folder: conversion is refused (no convertible files by default;
   explicitly selecting `javascript` is refused because the untyped DOM
   script produces no declarations). Static HTML/CSS are identified only.
@@ -75,7 +77,7 @@ before re-running a case.
 
 Mixed conversion preserves per-language subprojects and boundaries; it does
 not merge cross-language calls into one unified application. Identified-only
-languages (C#, Kotlin, Swift) are inventoried but have no semantic
+languages (Kotlin, Swift) are inventoried but have no semantic
 frontend, so they are never silently converted.
 
 ## Bugs found by this fixture and fixed
@@ -108,3 +110,7 @@ frontend, so they are never silently converted.
    conditions arrive wrapped in `condition_clause` nodes and reference
    parameters expose their inner declarator as a plain child; both
    shapes are handled, and classes/namespaces/templates refuse.
+7. **C# frontend (new language)**: bounded C# subset (`csharp_frontend.rs`)
+   compiles to Python/Rust/Go — static classes and methods, `const`
+   fields, arrow-bodied methods, qualified and unqualified calls.
+   Instance members, namespaces, generics and properties refuse.

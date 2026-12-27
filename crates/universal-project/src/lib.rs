@@ -14,6 +14,7 @@ use walkdir::WalkDir;
 
 mod c_semantic;
 mod cpp_semantic;
+mod csharp_semantic;
 mod frontend_registry;
 mod go_semantic;
 mod inventory;
@@ -21,6 +22,7 @@ mod java_semantic;
 mod javascript_jsdoc;
 pub use c_semantic::{extract_c_semantic_ir, read_c_sources};
 pub use cpp_semantic::{extract_cpp_semantic_ir, read_cpp_sources};
+pub use csharp_semantic::{extract_csharp_semantic_ir, read_csharp_sources};
 pub use frontend_registry::{
     assemble_project_ir, descriptor_catalog, frontend_descriptor, frontend_descriptors,
     run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
@@ -139,6 +141,7 @@ pub enum SourceLanguage {
     Rust,
     C,
     Cpp,
+    CSharp,
 }
 
 impl SourceLanguage {
@@ -151,6 +154,7 @@ impl SourceLanguage {
             Self::Rust => "rust",
             Self::C => "c",
             Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -164,6 +168,7 @@ impl SourceLanguage {
             "rust" => Some(Self::Rust),
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
+            "csharp" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -181,6 +186,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let rust = read_rust_sources(path)?;
     let c = read_c_sources(path)?;
     let cpp = read_cpp_sources(path)?;
+    let csharp = read_csharp_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
@@ -189,6 +195,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
         (SourceLanguage::Rust, rust),
         (SourceLanguage::C, c),
         (SourceLanguage::Cpp, cpp),
+        (SourceLanguage::CSharp, csharp),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -196,7 +203,8 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go, Java, Rust, C or C++ source files were found".to_string(),
+            "no TypeScript, Python, Go, Java, Rust, C, C++ or C# source files were found"
+                .to_string(),
         )),
         1 => Ok(present.remove(0)),
         _ => Err(ProjectError::Unsupported(
