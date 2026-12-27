@@ -23,6 +23,7 @@ const VERIFIED_PAIRS: &[(&str, &str)] = &[
     ("typescript", "go-module"),
     ("python", "rust-module"),
     ("python", "go-module"),
+    ("python", "python-dataclasses-module"),
     ("javascript", "python-dataclasses-module"),
     ("javascript", "rust-module"),
     ("javascript", "go-module"),
@@ -301,7 +302,7 @@ mod tests {
             &outputs,
             UnsupportedSourcePolicy::Fail,
         );
-        assert_eq!(matrix["blocked_cells"], 3); // csharp x2 + python->python (no behavior evidence)
+        assert_eq!(matrix["blocked_cells"], 2); // csharp x2 (no wired frontend)
         assert_eq!(matrix["allows_full_conversion"], false);
         let cells = matrix["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 6);

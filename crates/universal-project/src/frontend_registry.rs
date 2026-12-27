@@ -303,7 +303,16 @@ fn extract_for_language(
             )))
         }
     };
-    result.map_err(|error| ProjectError::Unsupported(error.to_string()))
+    let mut ir = result.map_err(|error| ProjectError::Unsupported(error.to_string()))?;
+    if language == "javascript" {
+        // JSDoc JavaScript is lowered through the TypeScript frontend, whose
+        // IR declares `typescript`. The registered unit language is
+        // JavaScript; its `javascript-jsdoc-v1` profile records that spans
+        // address the normalized text rather than the original `.js` bytes
+        // (see `javascript_jsdoc` module documentation).
+        ir.metadata.source_language = "javascript".to_string();
+    }
+    Ok(ir)
 }
 
 /// One frontend's validated output over an explicitly scoped set of files.
@@ -447,6 +456,11 @@ pub fn run_frontends(
                             let ir = extract_for_language(language, &sources)
                                 .map_err(|error| error.to_string())?;
                             check_span_containment(&ir, &allowed_paths, language)?;
+                            if ir.modules.iter().all(|module| module.declarations.is_empty()) {
+                                return Err(format!(
+                                    "{language} frontend produced no declarations from the selected files"
+                                ));
+                            }
                             let mut diagnostics = Vec::new();
                             for d in &ir.validate().diagnostics {
                                 diagnostics.push(Diagnostic {

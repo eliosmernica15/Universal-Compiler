@@ -789,7 +789,12 @@ impl<'a> ProjectIrValidator<'a> {
                     diagnostic.span.map(|span| span.source_id),
                 );
             }
-            self.validate_unit_spans(&unit.id, &unit.ir, &allowed_paths);
+            self.validate_unit_spans(
+                &unit.id,
+                &unit.ir,
+                &allowed_paths,
+                unit.semantic_profile == "javascript-jsdoc-v1",
+            );
         }
         unit_ids
     }
@@ -799,6 +804,11 @@ impl<'a> ProjectIrValidator<'a> {
         unit_id: &str,
         ir: &SemanticIr,
         allowed: &BTreeSet<(String, String, u64)>,
+        // JSDoc JavaScript spans address the normalized TypeScript text
+        // produced from the original `.js` source (the JSDoc types are
+        // rewritten as annotations), so original byte lengths do not bound
+        // them. Path containment above still applies to every unit.
+        normalized_spans: bool,
     ) {
         let by_path = allowed
             .iter()
@@ -823,14 +833,19 @@ impl<'a> ProjectIrValidator<'a> {
                     ),
                     Some(span.source_id.clone()),
                 ),
-                Some(size) if span.start_byte > span.end_byte || span.end_byte > *size => self.fail(
-                    "span_out_of_bounds",
-                    format!(
-                        "unit `{unit_id}` emitted span {}..{} outside `{}` ({} bytes)",
-                        span.start_byte, span.end_byte, span.source_id, size
-                    ),
-                    Some(span.source_id.clone()),
-                ),
+                Some(size)
+                    if !normalized_spans
+                        && (span.start_byte > span.end_byte || span.end_byte > *size) =>
+                {
+                    self.fail(
+                        "span_out_of_bounds",
+                        format!(
+                            "unit `{unit_id}` emitted span {}..{} outside `{}` ({} bytes)",
+                            span.start_byte, span.end_byte, span.source_id, size
+                        ),
+                        Some(span.source_id.clone()),
+                    )
+                }
                 _ => {}
             }
         });
@@ -927,6 +942,14 @@ impl<'a> ProjectIrValidator<'a> {
         component_ids: &BTreeSet<String>,
         source_files: &BTreeMap<String, (String, u64)>,
     ) {
+        // JSDoc JavaScript symbol spans address normalized text; see
+        // `validate_unit_spans`.
+        let unit_profiles: BTreeMap<&str, &str> = self
+            .ir
+            .language_units
+            .iter()
+            .map(|unit| (unit.id.as_str(), unit.semantic_profile.as_str()))
+            .collect();
         let mut symbol_ids = BTreeMap::<String, &ProjectSymbol>::new();
         for (index, symbol) in self.ir.symbol_index.symbols.iter().enumerate() {
             if symbol_ids.insert(symbol.id.clone(), symbol).is_some() {
@@ -1011,8 +1034,10 @@ impl<'a> ProjectIrValidator<'a> {
                     Some(symbol.span.source_id.clone()),
                 ),
                 Some((_, size))
-                    if symbol.span.start_byte > symbol.span.end_byte
-                        || symbol.span.end_byte > *size =>
+                    if unit_profiles.get(symbol.unit_id.as_str())
+                        != Some(&"javascript-jsdoc-v1")
+                        && (symbol.span.start_byte > symbol.span.end_byte
+                            || symbol.span.end_byte > *size) =>
                 {
                     self.fail(
                         "symbol_span_out_of_bounds",

@@ -704,10 +704,25 @@ impl SelectionRequest {
         }
 
         let base = if explicit.is_empty() {
+            // Files with a PARTIAL frontend (JSDoc-typed JavaScript) are not
+            // convertible by default because inventory cannot prove a file
+            // is inside the subset. When such a language is explicitly
+            // selected, include its files and let the frontend decide: it
+            // converts typed input and refuses untyped input with a
+            // diagnostic instead of the language being silently dropped.
             inventory
                 .files
                 .iter()
-                .filter(|file| file.translatable)
+                .filter(|file| {
+                    file.translatable
+                        || (matches!(
+                            file.kind,
+                            SourceFileKind::IdentifiedOnlySource | SourceFileKind::TestFixture
+                        ) && file.language.as_deref().is_some_and(|language| {
+                            languages.contains(language)
+                                && frontend_status(language) == STATUS_PARTIAL
+                        }))
+                })
                 .collect::<Vec<_>>()
         } else {
             let mut base = Vec::new();

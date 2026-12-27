@@ -70,11 +70,12 @@ fn inventory_command_reports_mixed_language_groups() {
 }
 
 #[test]
-fn compatibility_matrix_blocks_untested_pair_by_default() {
-    let root = root("matrix-blocked");
+fn compatibility_matrix_allows_python_source_to_python_target() {
+    let root = root("matrix-python-python");
     mixed_project(&root);
-    // Python -> Python has no behavior acceptance evidence, so it is blocked
-    // under the fail policy. The identified-only C# file is not convertible
+    // Python -> Python has behavior acceptance evidence
+    // (`behavior.rs::python_to_python_preserves_behavior`), so the fail
+    // policy allows it. The identified-only C# file is not convertible
     // and is excluded from the default selection (reported by `inventory`).
     let output = run(&[
         "compatibility",
@@ -86,20 +87,21 @@ fn compatibility_matrix_blocks_untested_pair_by_default() {
         "python",
         "--json",
     ]);
-    assert_eq!(
-        output.status.code(),
-        Some(3),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+    assert!(
+        output.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
     let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["data"]["blocked_cells"], 0);
     let cells = payload["data"]["cells"].as_array().unwrap();
     assert!(cells.iter().any(|cell| cell["source_language"] == "python"
         && cell["target_id"] == "python-dataclasses-module"
-        && cell["status"] == "BLOCKED"));
+        && cell["status"] == "PARTIAL"
+        && cell["tested_pair"] == true));
     assert!(!cells.iter().any(|cell| cell["source_language"] == "csharp"));
-    assert_eq!(payload["preflight"]["status"], "refused");
     std::fs::remove_dir_all(root).unwrap();
 }
 

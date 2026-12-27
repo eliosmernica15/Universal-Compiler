@@ -1,0 +1,30 @@
+schema_version = 2
+
+[project]
+name = "universal-test"
+mode = "convert"
+
+[conversion]
+mode = "fanout"
+publication = "atomic"
+
+[[outputs]]
+id = "python"
+language = "python"
+framework = "dataclasses"
+directory = "python"
+
+[[outputs]]
+id = "rust"
+language = "rust"
+framework = "module"
+directory = "rust"
+
+[[outputs]]
+id = "go"
+language = "go"
+framework = "module"
+directory = "go"
+
+[output]
+strategy = "new-directory"

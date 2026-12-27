@@ -296,6 +296,104 @@ fn mixed_typecript_and_python_convert_to_rust_with_boundaries() {
 }
 
 #[test]
+fn mixed_typescript_and_jsdoc_javascript_convert_to_rust_with_boundaries() {
+    let root = root("mixed-js");
+    let source = root.join("project");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("app.ts"),
+        "export function answer(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("pricing.js"),
+        "/**\n * @param {number} a\n * @param {number} b\n * @returns {number}\n */\nexport function add(a, b) {\n  return a + b;\n}\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "convert",
+            source.to_str().unwrap(),
+            "--target",
+            "rust",
+            "--sources",
+            "typescript,javascript",
+            "--output",
+            out.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "mixed conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    // The explicitly selected JavaScript group must not be silently dropped:
+    // JSDoc-typed JavaScript converts through the builtin-javascript
+    // frontend into its own bounded subproject.
+    assert!(out.join("rust/typescript/backend/lib.rs").is_file());
+    assert!(out.join("rust/javascript/backend/lib.rs").is_file());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("universal.manifest.json")).unwrap())
+            .unwrap();
+    let groups = manifest["groups"].as_array().unwrap();
+    let languages: Vec<&str> = groups
+        .iter()
+        .filter_map(|group| group["language"].as_str())
+        .collect();
+    assert!(languages.contains(&"typescript"), "{languages:?}");
+    assert!(languages.contains(&"javascript"), "{languages:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_project_with_untyped_javascript_is_refused_before_publishing() {
+    // An untyped DOM script lowers to zero declarations. That must be a
+    // loud refusal, never an empty "successful" output with the group
+    // silently missing.
+    let root = root("mixed-untyped-js");
+    let source = root.join("project");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("app.ts"),
+        "export function answer(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("app.js"),
+        "const el = document.querySelector(\"#total\");\nel.textContent = \"0\";\n",
+    )
+    .unwrap();
+    let out = root.join("out");
+    let result = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .args([
+            "convert",
+            source.to_str().unwrap(),
+            "--target",
+            "rust",
+            "--sources",
+            "typescript,javascript",
+            "--output",
+            out.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !result.status.success(),
+        "untyped JavaScript must be refused: {}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(
+        !out.exists(),
+        "refused mixed conversion must not publish output"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn mixed_project_with_untested_pair_is_refused_before_publishing() {
     let root = root("mixed-blocked");
     let source = root.join("project");
@@ -311,14 +409,21 @@ fn mixed_project_with_untested_pair_is_refused_before_publishing() {
     )
     .unwrap();
     let out = root.join("out");
-    // Python -> Python has no behavior acceptance evidence, so the N x M
-    // preflight must refuse the whole operation.
+    // Neither module source has behavior evidence for the Pydantic DTO
+    // output, so the N x M preflight must refuse the whole operation before
+    // publishing anything.
+    let spec = root.join("pydantic.toml");
+    std::fs::write(
+        &spec,
+        "schema_version = 2\n\n[project]\nname = \"Blocked\"\nmode = \"convert\"\n\n[conversion]\nmode = \"fanout\"\npublication = \"atomic\"\n\n[[outputs]]\nid = \"pydantic\"\nlanguage = \"python\"\nframework = \"pydantic\"\ndirectory = \"pydantic\"\n\n[output]\nstrategy = \"new-directory\"\n",
+    )
+    .unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_universal"))
         .args([
             "convert",
             source.to_str().unwrap(),
-            "--target",
-            "python",
+            "--spec",
+            spec.to_str().unwrap(),
             "--output",
             out.to_str().unwrap(),
             "--json",

@@ -1770,13 +1770,17 @@ pub(crate) fn generate_go_project(ir: &SemanticIr) -> Result<Vec<GeneratedFile>,
     ];
     let mut used = BTreeSet::new();
     for module in &ir.modules {
-        let stem = std::path::Path::new(&module.name)
+        // Mixed-source groups contribute nested paths such as
+        // `go/pricing.go`; the Go backend emits one flat package, so the
+        // file stem of the basename identifies the generated file. The
+        // duplicate-stem check below still refuses basename collisions.
+        let normalized = module.name.replace('\\', "/");
+        let stem = std::path::Path::new(&normalized)
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or_default()
             .to_string();
-        if module.name.contains('/')
-            || stem.is_empty()
+        if stem.is_empty()
             || stem.starts_with(['_', '.'])
             || stem.ends_with("_test")
             || stem == "uni_runtime"
@@ -1903,6 +1907,40 @@ mod tests {
                 declarations,
             }],
         }
+    }
+
+    #[test]
+    fn nested_source_path_maps_to_flat_go_package_file() {
+        // Mixed-source conversion hands the Go group sources below its own
+        // directory (for example `go/pricing.go`); the generated package is
+        // flat, so the basename stem names the emitted file.
+        let mut ir = ir(Vec::new());
+        ir.modules[0].name = "go/pricing.go".to_string();
+        let files = generate_go_project(&ir).unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|file| file.relative_path == "backend/pricing.go"),
+            "expected backend/pricing.go in {:?}",
+            files
+                .iter()
+                .map(|file| file.relative_path.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // Two nested sources with the same basename still collide and are
+        // refused rather than silently overwriting each other.
+        let mut colliding = ir;
+        colliding.modules[0].name = "go/pricing.go".to_string();
+        let mut second = colliding.modules[0].clone();
+        second.id = "second".to_string();
+        second.name = "src/pricing.go".to_string();
+        colliding.modules.push(second);
+        let error = generate_go_project(&colliding).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("two sources map to the Go file `pricing.go`"),
+            "{error:?}"
+        );
     }
 
     #[test]
