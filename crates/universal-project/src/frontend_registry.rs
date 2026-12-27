@@ -22,9 +22,10 @@ use universal_core::{
 };
 
 use crate::{
-    canonical_language_id, extract_c_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
-    extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
-    frontend_status, ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
+    canonical_language_id, extract_c_semantic_ir, extract_cpp_semantic_ir, extract_go_semantic_ir,
+    extract_java_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
+    extract_typescript_semantic_ir, frontend_status, ProjectError, ProjectSourceInventory,
+    SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -307,6 +308,42 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "string comparison",
         ],
     },
+    FrontendDescriptor {
+        language_id: "cpp",
+        frontend_id: "builtin-cpp",
+        display_name: "C++ semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "cpp-semantic-v1",
+        extensions: &["cpp", "cc", "cxx"],
+        parser_dependency: "tree-sitter-cpp 0.23",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, cpp_frontend",
+        supported_features: &[
+            "typed free functions",
+            "std::string by value and const&",
+            "string concatenation",
+            "file-scope const variables",
+            "control flow",
+            "calls between defined functions",
+        ],
+        known_unsupported: &[
+            "classes, namespaces and templates",
+            "pointers (except const char *)",
+            "non-const references",
+            "arrays, structs, unions and enums",
+            "typedefs and named types other than std::string",
+            "plain char",
+            "casts and sizeof",
+            "switch, goto and do-while",
+            "macros and preprocessor directives beyond #include",
+            "mutable globals",
+            "integer division",
+            "string comparison",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -331,6 +368,7 @@ fn extract_for_language(
         "java" => extract_java_semantic_ir(sources),
         "rust" => extract_rust_semantic_ir(sources),
         "c" => extract_c_semantic_ir(sources),
+        "cpp" => extract_cpp_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

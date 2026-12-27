@@ -284,6 +284,31 @@ range behave identically. Verified against the generated Python/Rust/Go
 drivers (and `cc` as oracle where available) in
 `apps/universal-cli/tests/c_frontend.rs`; refusals publish nothing.
 
+## C++ source language
+
+C++ is parsed with Tree-sitter C++ (the MIT-licensed `tree-sitter-cpp` 0.23
+grammar) in-process; no C++ compiler is invoked by the compiler, and `g++`
+acts only as the test oracle when present. Accepted: the C subset (free
+functions and prototypes, file-scope `const` literals, primitive types,
+control flow, calls to defined functions, `?:`) plus `std::string` by value
+or `const&` as the IR string, string concatenation with `+`, bare `string`
+after a `using` declaration, and `using` declarations (skipped). Conditions
+arrive wrapped in `condition_clause` nodes and are unwrapped. A
+`continue` inside a `for` with an update is refused for the same reason as
+in C.
+
+Refused with file:line:column (nothing is published): classes, namespaces
+and templates, pointers other than `const char *`, non-`const` references,
+arrays, structs, unions, enums, typedefs and named types other than
+`std::string`, plain `char`, casts, `sizeof`, `switch`, `goto`, `do`, comma
+expressions, macros and preprocessor directives other than `#include`,
+mutable globals, uninitialized locals, multiple declarators, integer
+division, float `%`, bitwise/shift operators, string comparison, mixed
+int/float operands, and calls to undefined functions (including stream and
+library calls). Verified against the generated Python/Rust/Go drivers (and
+`g++` as oracle where available) in
+`apps/universal-cli/tests/cpp_frontend.rs`; refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

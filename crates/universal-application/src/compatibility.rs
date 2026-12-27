@@ -39,6 +39,9 @@ const VERIFIED_PAIRS: &[(&str, &str)] = &[
     ("c", "python-dataclasses-module"),
     ("c", "rust-module"),
     ("c", "go-module"),
+    ("cpp", "python-dataclasses-module"),
+    ("cpp", "rust-module"),
+    ("cpp", "go-module"),
 ];
 
 pub fn pair_is_tested(language: &str, target_id: &str) -> bool {

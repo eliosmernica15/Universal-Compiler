@@ -2783,6 +2783,9 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::C => {
                                 universal_project::extract_c_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::Cpp => {
+                                universal_project::extract_cpp_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),
