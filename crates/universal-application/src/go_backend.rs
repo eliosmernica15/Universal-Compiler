@@ -1546,6 +1546,11 @@ fn emit_declaration(
     ctx: &Ctx,
     lines: &mut Vec<String>,
 ) -> Result<(), PluginError> {
+    // Synthetic `__some` constructor marker from the Rust frontend: never emit
+    // it as a Go function; the Go backend renders payloads before emission.
+    if declaration.name == "__some" {
+        return Ok(());
+    }
     let name = ctx.names.get(&declaration.id).expect("registered").clone();
     match &declaration.kind {
         DeclarationKind::Function(function) => emit_function(declaration, function, ctx, lines)?,

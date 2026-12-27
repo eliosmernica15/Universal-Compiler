@@ -107,9 +107,11 @@ const MAX_MODULE_IR_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MODULE_OUTPUT_CACHE_ENTRIES: usize = 16;
 const MAX_MODULE_OUTPUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// In-memory output-cache key layout. Bump when the material mixed into a key changes.
-const MODULE_OUTPUT_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Version 3 invalidates entries generated while optional-value rendering was
+/// context-insensitive.
+const MODULE_OUTPUT_CACHE_SCHEMA_VERSION: u32 = 3;
 /// On-disk output-cache entry layout. Bump when the stored entry shape changes.
-const MODULE_OUTPUT_DISK_SCHEMA_VERSION: u32 = 1;
+const MODULE_OUTPUT_DISK_SCHEMA_VERSION: u32 = 3;
 const MAX_MODULE_OUTPUT_DISK_ENTRIES: usize = 64;
 const MAX_MODULE_OUTPUT_DISK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MODULE_OUTPUT_DISK_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -307,6 +309,63 @@ fn ir_digest(ir: &SemanticIr) -> Result<String, ApplicationError> {
     Ok(hex::encode(writer.0.finalize()))
 }
 
+/// Built-in frontend restricted to an explicit subset of a language group's
+/// files (wizard/component file selection). The host validates its IR exactly
+/// like an external frontend's IR, and spans outside the selected files are
+/// impossible because unselected sources are never handed to the extractor.
+struct RestrictedFilesFrontend {
+    language: String,
+    frontend_id: String,
+    selected_paths: BTreeSet<String>,
+}
+
+impl RestrictedFilesFrontend {
+    fn new(language: &str, selected_paths: BTreeSet<String>) -> Self {
+        Self {
+            language: language.to_string(),
+            frontend_id: format!("builtin-{language}"),
+            selected_paths,
+        }
+    }
+}
+
+impl ExternalFrontend for RestrictedFilesFrontend {
+    fn id(&self) -> &str {
+        &self.frontend_id
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn parse(&self, sources: &[(String, Vec<u8>)]) -> Result<SemanticIr, String> {
+        let selected = sources
+            .iter()
+            .filter(|(path, _)| self.selected_paths.contains(path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Err(format!(
+                "the {} selection contains no readable source files",
+                self.language
+            ));
+        }
+        let extracted = match self.language.as_str() {
+            "typescript" | "javascript" => extract_typescript_semantic_ir(&selected),
+            "python" => universal_project::extract_python_semantic_ir(&selected),
+            "go" => universal_project::extract_go_semantic_ir(&selected),
+            "java" => universal_project::extract_java_semantic_ir(&selected),
+            "rust" => universal_project::extract_rust_semantic_ir(&selected),
+            other => {
+                return Err(format!(
+                    "no built-in semantic frontend for restricted selection `{other}`"
+                ))
+            }
+        };
+        extracted.map_err(|error| error.to_string())
+    }
+}
+
 fn extract_module_ir_cached(
     source_fingerprint: &str,
     language: &str,
@@ -349,6 +408,7 @@ fn extract_module_ir_cached(
         "python" => universal_project::extract_python_semantic_ir(sources)?,
         "go" => universal_project::extract_go_semantic_ir(sources)?,
         "java" => universal_project::extract_java_semantic_ir(sources)?,
+        "rust" => universal_project::extract_rust_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
     let digest = ir_digest(&ir).map_err(|error| {
@@ -971,11 +1031,13 @@ fn module_output_cache_key(
 // ---------------------------------------------------------------------------
 
 /// In-memory per-file key layout. Bump when the material mixed into a key changes.
-const MODULE_FILE_CACHE_SCHEMA_VERSION: u32 = 1;
+/// Version 3 invalidates entries generated while optional-value rendering was
+/// context-insensitive.
+const MODULE_FILE_CACHE_SCHEMA_VERSION: u32 = 3;
 const MAX_MODULE_FILE_CACHE_ENTRIES: usize = 512;
 const MAX_MODULE_FILE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// On-disk per-file entry layout. Bump when the stored entry shape changes.
-const MODULE_FILE_DISK_SCHEMA_VERSION: u32 = 1;
+const MODULE_FILE_DISK_SCHEMA_VERSION: u32 = 3;
 const MAX_MODULE_FILE_DISK_ENTRIES: usize = 1024;
 const MAX_MODULE_FILE_DISK_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MODULE_FILE_DISK_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -2543,15 +2605,28 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
             python_expression(value, names)?,
             python_expression(collection, names)?
         ),
-        ExpressionKind::New { callee, arguments } => format!(
-            "{}({})",
-            python_expression(callee, names)?,
-            arguments
-                .iter()
-                .map(|argument| python_expression(argument, names))
-                .collect::<Option<Vec<_>>>()?
-                .join(", ")
-        ),
+        ExpressionKind::New { callee, arguments } => {
+            // `__some` is the Rust frontend's marker for an `Option` value: the
+            // IR `New` node carries the payload without inventing a type, and
+            // Python represents it by the payload itself (or None for absent).
+            if let ExpressionKind::Identifier { declaration_id } = &callee.kind {
+                if declaration_id == "__some" {
+                    let [argument] = arguments.as_slice() else {
+                        return None;
+                    };
+                    return python_expression(argument, names);
+                }
+            }
+            format!(
+                "{}({})",
+                python_expression(callee, names)?,
+                arguments
+                    .iter()
+                    .map(|argument| python_expression(argument, names))
+                    .collect::<Option<Vec<_>>>()?
+                    .join(", ")
+            )
+        }
         ExpressionKind::Conditional {
             condition,
             then_value,
@@ -2777,6 +2852,21 @@ fn rust_argument(expression: &Expression, names: &BTreeMap<String, String>) -> O
     rust_value_expression(expression, names)
 }
 
+/// Renders an already-optional value without unwrapping it. Used only for an
+/// optional function return, where the IR value itself has type `Option<T>`.
+fn rust_optional_expression(
+    expression: &Expression,
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
+    if let ExpressionKind::Identifier { declaration_id } = &expression.kind {
+        if names.contains_key(&format!("@opt:{declaration_id}")) {
+            return Some(format!("{}.clone()", names.get(declaration_id)?));
+        }
+        return None;
+    }
+    rust_expression(expression, names)
+}
+
 fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) -> Option<String> {
     Some(match &expression.kind {
         ExpressionKind::Literal { value } => match value {
@@ -2800,7 +2890,8 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
         },
         // Reading an optional outside a null comparison assumes the source narrowed it
         // (`if (x === null) return ...;`); a `None` here panics instead of silently
-        // computing with `null`. Comparisons render the bare `Option` below.
+        // computing with `null`. Direct optional returns use
+        // `rust_optional_expression`, which preserves the bare `Option`.
         ExpressionKind::Identifier { declaration_id }
             if names.contains_key(&format!("@opt:{declaration_id}")) =>
         {
@@ -3015,15 +3106,26 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         ),
-        ExpressionKind::New { callee, arguments } => format!(
-            "{}::new({})",
-            rust_expression(callee, names)?,
-            arguments
-                .iter()
-                .map(|argument| rust_argument(argument, names))
-                .collect::<Option<Vec<_>>>()?
-                .join(", ")
-        ),
+        ExpressionKind::New { callee, arguments } => {
+            // `__some` is the Rust frontend's marker for an `Option` value.
+            if let ExpressionKind::Identifier { declaration_id } = &callee.kind {
+                if declaration_id == "__some" {
+                    let [argument] = arguments.as_slice() else {
+                        return None;
+                    };
+                    return Some(format!("Some({})", rust_argument(argument, names)?));
+                }
+            }
+            format!(
+                "{}::new({})",
+                rust_expression(callee, names)?,
+                arguments
+                    .iter()
+                    .map(|argument| rust_argument(argument, names))
+                    .collect::<Option<Vec<_>>>()?
+                    .join(", ")
+            )
+        }
         ExpressionKind::Conditional {
             condition,
             then_value,
@@ -3473,8 +3575,10 @@ fn rust_block(
             StatementKind::Return { value } => match value {
                 Some(value) => {
                     // An optional return needs the Option variant: `None` for
-                    // unit and `Some(..)` for literals. Other expressions could
-                    // already be `Option`, which cannot be distinguished here.
+                    // unit and `Some(..)` for literals. Expressions already
+                    // typed `Option<T>` pass through unchanged: identifiers
+                    // marked `@opt`, calls returning `Option<T>`, and member
+                    // accesses. Everything else is refused.
                     let rendered = if return_ty
                         .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Optional(_)))
                     {
@@ -3484,6 +3588,38 @@ fn rust_block(
                             } => "None".to_string(),
                             ExpressionKind::Literal { .. } => {
                                 format!("Some({})", rust_expression(value, names)?)
+                            }
+                            ExpressionKind::Identifier { declaration_id }
+                                if names.contains_key(&format!("@opt:{declaration_id}")) =>
+                            {
+                                rust_optional_expression(value, names)?
+                            }
+                            ExpressionKind::Call { callee, .. } => {
+                                let ExpressionKind::Identifier { declaration_id } = &callee.kind
+                                else {
+                                    return None;
+                                };
+                                if *declaration_id == "__some" {
+                                    rust_expression(value, names)?
+                                } else if names.contains_key(&format!("@opt:{declaration_id}")) {
+                                    // The callee already returns `Option<T>`; its
+                                    // arguments still use ordinary value rendering.
+                                    rust_expression(value, names)?
+                                } else {
+                                    return None;
+                                }
+                            }
+                            ExpressionKind::Member { .. } => rust_expression(value, names)?,
+                            ExpressionKind::New { callee, .. } => {
+                                let ExpressionKind::Identifier { declaration_id } = &callee.kind
+                                else {
+                                    return None;
+                                };
+                                if *declaration_id == "__some" {
+                                    rust_expression(value, names)?
+                                } else {
+                                    return None;
+                                }
                             }
                             _ => return None,
                         }
@@ -5234,6 +5370,11 @@ fn emit_python_declaration(
             }
         },
         DeclarationKind::Function(function) => {
+            // Synthetic `__some` constructor marker from the Rust frontend:
+            // recognized inline by the backends, never emitted as a function.
+            if declaration.name == "__some" {
+                return Ok(());
+            }
             lines.push(python_function(declaration, function, names)?);
         }
         DeclarationKind::Class(class) => {
@@ -5581,7 +5722,11 @@ fn emit_rust_declaration(
             }
         },
         DeclarationKind::Function(function) => {
-            lines.push(rust_function(declaration, function, names)?);
+            // Synthetic `__some` constructor marker from the Rust frontend:
+            // recognized inline by the backends, never emitted as a function.
+            if declaration.name != "__some" {
+                lines.push(rust_function(declaration, function, names)?);
+            }
         }
         DeclarationKind::Class(class) => {
             lines.extend(rust_class(declaration, class, names, interfaces)?);
@@ -7173,6 +7318,37 @@ impl UniversalApplication {
                 })
                 .collect(),
         };
+        // A selection that narrows a single language group to a subset of its
+        // files must actually restrict conversion: route those files through
+        // a frontend that only sees the selected paths. Unrestricted
+        // selections keep the existing builtin pipeline byte-for-byte.
+        let restricted_frontend;
+        let external_frontend: Option<&dyn ExternalFrontend> = if selection.languages.len() == 1 {
+            // Restricted whenever the selection is not every convertible file
+            // in the project: either a subset of the language group's files,
+            // or one language selected out of a mixed-language project (where
+            // the builtin whole-project reader would refuse or over-read).
+            let all_translatable = inventory
+                .files
+                .iter()
+                .filter(|file| file.translatable)
+                .map(|file| file.relative_path.clone())
+                .collect::<BTreeSet<_>>();
+            let selected = selection
+                .selected_paths
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if selected != all_translatable {
+                restricted_frontend =
+                    RestrictedFilesFrontend::new(&selection.languages[0], selected);
+                Some(&restricted_frontend)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let is_cancelled = || false;
         let before_publish = || {};
         self.convert_typescript_module_for_spec_inner(
@@ -7183,7 +7359,7 @@ impl UniversalApplication {
             ConversionHooks {
                 is_cancelled: &is_cancelled,
                 before_publish: &before_publish,
-                external_frontend: None,
+                external_frontend,
                 external_resolver: None,
                 external_validator: None,
                 resolver_bundle_digest: None,

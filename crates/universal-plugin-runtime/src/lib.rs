@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-pub use universal_plugin_api::PluginSignature;
+pub use universal_plugin_api::{
+    FrontendConsumedFiles, FrontendScope, GeneratedFile, PluginSignature,
+};
 use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::preview1::{self, WasiP1Ctx};
@@ -2178,6 +2180,271 @@ impl PluginRunner {
             Self::Wasi(_) => Ok(()),
         }
     }
+}
+
+// ---- Multi-source / multi-target protocol helpers ----
+//
+// Additive, backwards-compatible wire fields for scoped frontends and
+// confined backends. The runtime frame itself (`id`/`method`/`params`/
+// `result`) is unchanged, and every helper tolerates the pre-existing shapes:
+// a request without scope fields yields an empty [`FrontendScope`], a
+// frontend result without `consumed_files` yields `None` (old plugins keep
+// working), and a backend result is still just `{"files": [...]}`.
+
+fn protocol_error(message: impl Into<String>) -> PluginRuntimeError {
+    PluginRuntimeError::Protocol(message.into())
+}
+
+fn map_api_error(error: universal_plugin_api::PluginError) -> PluginRuntimeError {
+    PluginRuntimeError::Protocol(error.to_string())
+}
+
+/// The names of the optional top-level `frontend.parse` scope fields.
+const FRONTEND_SCOPE_FIELDS: [&str; 4] = [
+    "component_id",
+    "group_id",
+    "language_id",
+    "semantic_profile",
+];
+
+fn params_object<'a>(
+    params: Option<&'a serde_json::Value>,
+    method: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, PluginRuntimeError> {
+    match params {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(object)) => Ok(Some(object)),
+        Some(_) => Err(protocol_error(format!(
+            "{method} params must be a JSON object"
+        ))),
+    }
+}
+
+fn optional_string_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    place: &str,
+    field: &str,
+) -> Result<Option<String>, PluginRuntimeError> {
+    match object.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(protocol_error(format!(
+            "{place} field `{field}` must be a string"
+        ))),
+    }
+}
+
+/// Build `frontend.parse` params: the legacy `{"files": [...]}` shape plus
+/// any present scope fields as optional top-level fields. With an empty
+/// scope the result is exactly the legacy request.
+pub fn frontend_parse_params(
+    files: &[universal_plugin_api::SourceFile],
+    scope: &FrontendScope,
+) -> Result<serde_json::Value, PluginRuntimeError> {
+    scope.validate().map_err(map_api_error)?;
+    let mut params = serde_json::json!({
+        "files": files
+            .iter()
+            .map(|file| serde_json::json!({"path": file.path, "contents": file.contents}))
+            .collect::<Vec<_>>()
+    });
+    let object = params.as_object_mut().expect("params object");
+    for (field, value) in [
+        ("component_id", &scope.component_id),
+        ("group_id", &scope.group_id),
+        ("language_id", &scope.language_id),
+        ("semantic_profile", &scope.semantic_profile),
+    ] {
+        if let Some(value) = value {
+            object.insert(field.to_string(), serde_json::json!(value));
+        }
+    }
+    Ok(params)
+}
+
+/// Read the optional scope of a `frontend.parse` request. Top-level fields
+/// (`component_id`, `group_id`, `language_id`, `semantic_profile`) win; a
+/// nested `"scope"` object is also accepted. Absent params or absent fields
+/// yield an empty scope, so legacy requests keep working unchanged.
+pub fn frontend_scope_from_params(
+    params: Option<&serde_json::Value>,
+) -> Result<FrontendScope, PluginRuntimeError> {
+    let Some(object) = params_object(params, "frontend.parse")? else {
+        return Ok(FrontendScope::default());
+    };
+    let mut scope = FrontendScope::default();
+    if let Some(nested) = object.get("scope") {
+        if !nested.is_null() {
+            scope = serde_json::from_value(nested.clone()).map_err(|error| {
+                protocol_error(format!("frontend.parse `scope` is invalid: {error}"))
+            })?;
+        }
+    }
+    for field in FRONTEND_SCOPE_FIELDS {
+        if let Some(value) = optional_string_field(object, "frontend.parse params", field)? {
+            match field {
+                "component_id" => scope.component_id = Some(value),
+                "group_id" => scope.group_id = Some(value),
+                "language_id" => scope.language_id = Some(value),
+                _ => scope.semantic_profile = Some(value),
+            }
+        }
+    }
+    scope.validate().map_err(map_api_error)?;
+    Ok(scope)
+}
+
+/// Read the optional nested `"scope"` echo of a `frontend.parse` result.
+/// `Ok(None)` means the plugin sent no scope echo (legacy behavior).
+pub fn frontend_scope_from_result(
+    result: &serde_json::Value,
+) -> Result<Option<FrontendScope>, PluginRuntimeError> {
+    let Some(nested) = result.get("scope") else {
+        return Ok(None);
+    };
+    if nested.is_null() {
+        return Ok(None);
+    }
+    let scope: FrontendScope = serde_json::from_value(nested.clone()).map_err(|error| {
+        protocol_error(format!("frontend.parse result `scope` is invalid: {error}"))
+    })?;
+    scope.validate().map_err(map_api_error)?;
+    Ok(Some(scope))
+}
+
+/// Read the optional top-level `consumed_files` claim of a `frontend.parse`
+/// result. `Ok(None)` means the plugin sent no claim (legacy behavior).
+pub fn frontend_consumed_files_from_result(
+    result: &serde_json::Value,
+) -> Result<Option<Vec<String>>, PluginRuntimeError> {
+    let Some(value) = result.get("consumed_files") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(entries) = value.as_array() else {
+        return Err(protocol_error(
+            "frontend.parse result `consumed_files` must be an array of strings",
+        ));
+    };
+    let mut consumed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(path) = entry.as_str() else {
+            return Err(protocol_error(
+                "frontend.parse result `consumed_files` must be an array of strings",
+            ));
+        };
+        consumed.push(path.to_string());
+    }
+    Ok(Some(consumed))
+}
+
+/// Validate a frontend result's `consumed_files` claim against the paths the
+/// host sent. Returns `Ok(None)` for a legacy plugin that sent no claim;
+/// otherwise the validated report, whose unconsumed files the caller must
+/// not ignore (see [`FrontendConsumedFiles::ensure_complete`]).
+pub fn validate_frontend_result_consumed_files(
+    sent_paths: &[String],
+    result: &serde_json::Value,
+) -> Result<Option<FrontendConsumedFiles>, PluginRuntimeError> {
+    let Some(consumed) = frontend_consumed_files_from_result(result)? else {
+        return Ok(None);
+    };
+    universal_plugin_api::validate_frontend_consumed_files(sent_paths, &consumed)
+        .map(Some)
+        .map_err(map_api_error)
+}
+
+/// Build `backend.generate` params: the legacy `{"ir", "target"}` shape plus
+/// the optional confined-output fields when they are known.
+pub fn backend_generate_params(
+    ir: &serde_json::Value,
+    target: &str,
+    output_id: Option<&str>,
+    output_directory: Option<&str>,
+) -> Result<serde_json::Value, PluginRuntimeError> {
+    if let Some(output_id) = output_id {
+        universal_plugin_api::validate_backend_output_id(output_id).map_err(map_api_error)?;
+    }
+    if let Some(output_directory) = output_directory {
+        universal_plugin_api::validate_backend_output_directory(output_directory)
+            .map_err(map_api_error)?;
+    }
+    let mut params = serde_json::json!({"ir": ir.clone(), "target": target});
+    let object = params.as_object_mut().expect("params object");
+    if let Some(output_id) = output_id {
+        object.insert("output_id".to_string(), serde_json::json!(output_id));
+    }
+    if let Some(output_directory) = output_directory {
+        object.insert(
+            "output_directory".to_string(),
+            serde_json::json!(output_directory),
+        );
+    }
+    Ok(params)
+}
+
+/// Read the optional `output_id` of a `backend.generate` request.
+pub fn backend_output_id_from_params(
+    params: Option<&serde_json::Value>,
+) -> Result<Option<String>, PluginRuntimeError> {
+    let Some(object) = params_object(params, "backend.generate")? else {
+        return Ok(None);
+    };
+    let output_id = optional_string_field(object, "backend.generate params", "output_id")?;
+    if let Some(output_id) = &output_id {
+        universal_plugin_api::validate_backend_output_id(output_id).map_err(map_api_error)?;
+    }
+    Ok(output_id)
+}
+
+/// Read the optional `output_directory` of a `backend.generate` request: the
+/// directory, relative to the staged output root, that this one target's
+/// files must stay under.
+pub fn backend_output_directory_from_params(
+    params: Option<&serde_json::Value>,
+) -> Result<Option<String>, PluginRuntimeError> {
+    let Some(object) = params_object(params, "backend.generate")? else {
+        return Ok(None);
+    };
+    let directory = optional_string_field(object, "backend.generate params", "output_directory")?;
+    if let Some(directory) = &directory {
+        universal_plugin_api::validate_backend_output_directory(directory)
+            .map_err(map_api_error)?;
+    }
+    Ok(directory)
+}
+
+/// Validate a `backend.generate` result's `files` against one confined
+/// `output_directory`, returning the files re-rooted relative to it. Every
+/// returned path must be safe, lie under the output directory, and be unique
+/// after re-rooting (see
+/// [`universal_plugin_api::validate_backend_output_confined`]).
+pub fn validate_backend_result_confined(
+    output_directory: &str,
+    result: &serde_json::Value,
+) -> Result<Vec<GeneratedFile>, PluginRuntimeError> {
+    let Some(entries) = result.get("files").and_then(serde_json::Value::as_array) else {
+        return Err(protocol_error("backend.generate result has no files array"));
+    };
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let relative_path = entry
+            .get("relative_path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| protocol_error("backend.generate file has no relative_path"))?;
+        let contents = entry
+            .get("contents")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| protocol_error("backend.generate file has no contents"))?;
+        files.push(GeneratedFile {
+            relative_path: relative_path.to_string(),
+            contents: contents.to_string(),
+        });
+    }
+    universal_plugin_api::validate_backend_output_confined(output_directory, &files)
+        .map_err(map_api_error)
 }
 
 fn fingerprint_files(files: &[(String, PathBuf, u64)]) -> Result<String, PluginRuntimeError> {

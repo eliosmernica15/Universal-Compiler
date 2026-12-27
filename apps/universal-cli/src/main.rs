@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, CreateTaskResult,
     DetailedTask, ErrorData, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
@@ -71,6 +73,7 @@ enum SourceLanguageSelection {
     Python,
     Go,
     Java,
+    Rust,
 }
 
 impl SourceLanguageSelection {
@@ -81,8 +84,9 @@ impl SourceLanguageSelection {
             "python" => Ok(Self::Python),
             "go" => Ok(Self::Go),
             "java" => Ok(Self::Java),
+            "rust" => Ok(Self::Rust),
             other => Err(format!(
-                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java"
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust"
             )),
         }
     }
@@ -94,6 +98,7 @@ impl SourceLanguageSelection {
             Self::Python => "python",
             Self::Go => "go",
             Self::Java => "java",
+            Self::Rust => "rust",
         }
     }
 
@@ -109,10 +114,12 @@ impl SourceLanguageSelection {
             Self::Python => extension == "py",
             Self::Go => extension == "go" && !path.ends_with("_test.go"),
             Self::Java => extension == "java",
+            Self::Rust => extension == "rs",
         }
     }
 }
 
+#[allow(dead_code)]
 fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> {
     match name {
         "TypeScript" => Some(SourceLanguageSelection::TypeScript),
@@ -120,6 +127,7 @@ fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> 
         "Python" => Some(SourceLanguageSelection::Python),
         "Go" => Some(SourceLanguageSelection::Go),
         "Java" | "Java/Kotlin" => Some(SourceLanguageSelection::Java),
+        "Rust" => Some(SourceLanguageSelection::Rust),
         _ => None,
     }
 }
@@ -251,7 +259,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            convert [path] --target <python|rust|go> [--target ...] [--source all-supported] [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
@@ -866,6 +874,17 @@ fn compatibility_report(source: &str, target: &str) -> (&'static str, &'static s
             );
         }
     }
+    if source.eq_ignore_ascii_case("rust")
+        && matches!(
+            target.to_ascii_lowercase().as_str(),
+            "python-dataclasses" | "rust-module" | "go-module"
+        )
+    {
+        return (
+            "partial",
+            "Typed Rust modules within the documented semantic subset convert to the requested module target; macros, traits/generics and other unmodeled constructs are refused with diagnostics.",
+        );
+    }
     if matches!(
         source.to_ascii_lowercase().as_str(),
         "javascript" | "js" | "go" | "java"
@@ -903,7 +922,10 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"go-modules","target":"go-module","status":"partial"},
         {"source":"java-modules","target":"python-dataclasses","status":"partial"},
         {"source":"java-modules","target":"rust-module","status":"partial"},
-        {"source":"java-modules","target":"go-module","status":"partial"}
+        {"source":"java-modules","target":"go-module","status":"partial"},
+        {"source":"rust-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"rust-modules","target":"rust-module","status":"partial"},
+        {"source":"rust-modules","target":"go-module","status":"partial"}
     ])
 }
 
@@ -929,7 +951,8 @@ fn implemented_frontends() -> serde_json::Value {
         {"id":"python","status":"partial","notes":"Typed modules, classes, dataclasses, enums and control flow; dynamic constructs are refused with location diagnostics."},
         {"id":"javascript","status":"partial","notes":"JSDoc-typed .js/.mjs through the TypeScript lowering; untyped JavaScript is refused."},
         {"id":"go","status":"partial","notes":"Typed Go subset with pointer receivers; unsupported constructs block conversion."},
-        {"id":"java","status":"partial","notes":"Typed Java subset (classes, enums, fields, methods, constructors, control flow, primitives and String); packages, imports, generics, inheritance, interfaces, lambdas, arrays, null and exceptions are refused with location diagnostics."}
+        {"id":"java","status":"partial","notes":"Typed Java subset (classes, enums, fields, methods, constructors, control flow, primitives and String); packages, imports, generics, inheritance, interfaces, lambdas, arrays, null and exceptions are refused with location diagnostics."},
+        {"id":"rust","status":"partial","notes":"Typed Rust subset through the builtin-rust frontend; macros, traits/generics and other unmodeled constructs are refused with location diagnostics."}
     ])
 }
 
@@ -5708,6 +5731,61 @@ fn target_ecosystems(spec: &universal_core::ArchitectureSpec) -> Vec<&'static st
     ecosystems.into_iter().collect()
 }
 
+/// Synthesizes a version-2 conversion specification from the wizard's
+/// resolved inventory selection and legacy target choices. Output
+/// directories keep the legacy `backend`/`shared` role names so the
+/// single-language multi-target layout stays byte-compatible.
+fn synthesized_conversion_spec(
+    project_name: &str,
+    resolution: &universal_project::SelectionResolution,
+    spec: &universal_core::ArchitectureSpec,
+    components_explicit: bool,
+    languages_explicit: bool,
+) -> universal_config::ConversionSpec {
+    let sources = if languages_explicit {
+        universal_config::SourceSelectionSpec {
+            selection: universal_config::SourceSelectionKind::Languages,
+            languages: resolution.languages.clone(),
+            components: Vec::new(),
+            unsupported_policy: universal_config::UnsupportedSourcePolicy::Fail,
+        }
+    } else if components_explicit {
+        universal_config::SourceSelectionSpec {
+            selection: universal_config::SourceSelectionKind::Components,
+            languages: Vec::new(),
+            components: resolution.components.clone(),
+            unsupported_policy: universal_config::UnsupportedSourcePolicy::Fail,
+        }
+    } else {
+        universal_config::SourceSelectionSpec::default()
+    };
+    universal_config::ConversionSpec {
+        schema_version: 2,
+        project_name: project_name.to_string(),
+        mode: "convert".to_string(),
+        sources,
+        conversion: universal_config::ConversionSettings {
+            mode: universal_config::ConversionMode::Fanout,
+            publication: universal_config::PublicationPolicy::Atomic,
+        },
+        outputs: spec
+            .targets
+            .iter()
+            .map(|(role, target)| universal_config::OutputSpec {
+                id: role.clone(),
+                language: target.language.clone(),
+                framework: target.framework.clone(),
+                platform: target.platform.clone(),
+                profile: None,
+                directory: role.clone(),
+                options: BTreeMap::new(),
+            })
+            .collect(),
+        output_strategy: "new-directory".to_string(),
+        legacy_targets: BTreeMap::new(),
+    }
+}
+
 fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), (i32, String)> {
     let analysis = app
         .analyze(root)
@@ -5718,68 +5796,109 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         .unwrap_or("universal-project")
         .to_string();
 
+    // Inventory-driven selection: components and language groups come from
+    // the shared project inventory, and the choices below resolve through
+    // SelectionRequest so they actually restrict the conversion.
+    let inventory = universal_project::read_project_inventory(root)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+    let group_supported = |group: &universal_project::LanguageGroup| {
+        universal_project::frontend_descriptor(&group.language).is_some()
+            || matches!(group.frontend_status.as_str(), "SEMANTIC" | "PARTIAL")
+    };
     println!("Detected source components:");
-    let has_semantic_frontend = |name: &str| {
-        matches!(
-            name,
-            "TypeScript" | "Python" | "JavaScript" | "Go" | "JavaScript/TypeScript"
-        )
-    };
-    let components = if analysis.data.languages.is_empty() {
-        vec![("TypeScript".to_string(), true)]
-    } else {
-        analysis
-            .data
-            .languages
+    for (index, component) in inventory.components.iter().enumerate() {
+        let languages = component
+            .language_groups
             .iter()
-            .map(|language| (language.name.clone(), has_semantic_frontend(&language.name)))
-            .collect()
-    };
-    for (index, (name, supported)) in components.iter().enumerate() {
+            .filter_map(|id| inventory.language_group(id))
+            .map(|group| {
+                format!(
+                    "{} [{}]",
+                    group.language,
+                    if group_supported(group) {
+                        "semantic frontend available"
+                    } else {
+                        "identified only; no semantic frontend"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let root_display = if component.root.is_empty() {
+            "."
+        } else {
+            component.root.as_str()
+        };
         println!(
-            "  {}. {} ({})",
+            "  {}. {} ({}) - {}",
             index + 1,
-            name,
-            if *supported {
-                "semantic frontend available"
+            component.id,
+            root_display,
+            if languages.is_empty() {
+                "no language groups".to_string()
             } else {
-                "identified only; no semantic frontend"
+                languages
             }
         );
     }
-    let source_selection = prompt_line(
+    println!("Language groups:");
+    for (index, group) in inventory.language_groups.iter().enumerate() {
+        println!(
+            "  {}. {} [{}] - {} file(s), components: {}",
+            index + 1,
+            group.language,
+            group.frontend_status,
+            group.files.len(),
+            group.component_ids.join(", ")
+        );
+    }
+    let component_selection = prompt_line(
         "Select source components (comma separated) [all]: ",
         Some(""),
     )
     .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
-    let source_selection = parse_multi_selection(&source_selection, components.len())
-        .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+    let component_selection =
+        parse_multi_selection(&component_selection, inventory.components.len())
+            .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+    let language_selection = prompt_line(
+        "Select source languages (comma separated) [all]: ",
+        Some(""),
+    )
+    .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
+    let language_selection =
+        parse_multi_selection(&language_selection, inventory.language_groups.len())
+            .map_err(|error| (EXIT_INVALID_ARGUMENT, error))?;
+    let components_explicit = component_selection.len() != inventory.components.len();
+    let languages_explicit = language_selection.len() != inventory.language_groups.len();
+    let selection_request = universal_project::SelectionRequest {
+        components: if components_explicit {
+            component_selection
+                .iter()
+                .map(|index| inventory.components[*index - 1].id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        languages: if languages_explicit {
+            language_selection
+                .iter()
+                .map(|index| inventory.language_groups[*index - 1].language.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        include: Vec::new(),
+        exclude: Vec::new(),
+        files: Vec::new(),
+    };
+    let resolution = selection_request
+        .resolve(&inventory)
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
     println!(
-        "Note: conversion processes the whole project root; this selection controls compatibility warnings and the suggested source language."
+        "Selected {} source file(s) in language(s): {}",
+        resolution.selected_paths.len(),
+        resolution.languages.join(", ")
     );
-    let convertible_selected = source_selection
-        .iter()
-        .any(|index| components[*index - 1].1);
-    if source_selection
-        .iter()
-        .any(|index| !components[*index - 1].1)
-    {
-        println!(
-            "Compatibility warning: semantic frontends currently exist only for TypeScript, Python, JavaScript (JSDoc), Go and Java source components."
-        );
-        let keep = prompt_line(
-            "Continue with the selected convertible components only? [y/N]: ",
-            Some("n"),
-        )
-        .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
-        if !matches!(keep.to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Ok(());
-        }
-    }
-    if !convertible_selected {
-        println!("No convertible source component was selected; nothing was generated.");
-        return Ok(());
-    }
 
     println!("Compatible target languages (all partial):");
     println!("  1. Python + Pydantic DTOs (TypeScript interfaces only)");
@@ -5811,20 +5930,108 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         }
     };
 
-    let source_language = if universal_application::is_module_spec(&spec) {
-        let suggested = source_selection
-            .iter()
-            .filter_map(|index| source_language_for_component(&components[*index - 1].0))
-            .collect::<BTreeSet<_>>();
-        let suggested = if suggested.len() == 1 {
-            suggested.into_iter().next()
+    // Route selection: mixed-language selections, multi-target module
+    // conversions, and selections narrowed by component/language run through
+    // the version-2 conversion service. A single-language, unrestricted,
+    // single-target module conversion (and every DTO conversion) keeps the
+    // existing legacy flow byte-for-byte.
+    let all_translatable_paths = inventory
+        .files
+        .iter()
+        .filter(|file| file.translatable)
+        .map(|file| file.relative_path.clone())
+        .collect::<BTreeSet<_>>();
+    let unrestricted = resolution
+        .selected_paths
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        == all_translatable_paths;
+    let use_v2 = universal_application::is_module_spec(&spec)
+        && (resolution.languages.len() > 1 || spec.targets.len() > 1 || !unrestricted);
+    let v2_spec = if use_v2 {
+        Some(synthesized_conversion_spec(
+            &project_name,
+            &resolution,
+            &spec,
+            components_explicit,
+            languages_explicit,
+        ))
+    } else {
+        None
+    };
+
+    // Compatibility matrix/preflight for module routes, shown before any
+    // output prompt or confirmation. Under the fail policy a blocked cell
+    // aborts the wizard without writing anything. DTO conversions predate
+    // the module-pair evidence list and keep their plan-preview flow.
+    if universal_application::is_module_spec(&spec) {
+        let outputs = match &v2_spec {
+            Some(v2) => v2.outputs.clone(),
+            None => universal_config::adapt_v1_spec(&spec).outputs,
+        };
+        let matrix = universal_application::compatibility_matrix(
+            &inventory,
+            &resolution,
+            &outputs,
+            universal_config::UnsupportedSourcePolicy::Fail,
+        );
+        println!("Compatibility matrix:");
+        if let Some(cells) = matrix["cells"].as_array() {
+            for cell in cells {
+                let diagnostics = cell["diagnostics"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                println!(
+                    "  {} -> {} [{}]{}",
+                    cell["source_language"].as_str().unwrap_or("-"),
+                    cell["target_id"].as_str().unwrap_or("-"),
+                    cell["status"].as_str().unwrap_or("-"),
+                    if diagnostics.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({diagnostics})")
+                    }
+                );
+            }
+        }
+        let blocked = matrix["blocked_cells"].as_u64().unwrap_or(0);
+        match universal_application::preflight_decision(
+            &matrix,
+            universal_config::UnsupportedSourcePolicy::Fail,
+        ) {
+            Ok(decision) => println!(
+                "Preflight: {} (blocked cells: {})",
+                decision["status"].as_str().unwrap_or("compatible"),
+                blocked
+            ),
+            Err(message) => {
+                println!("Preflight: refused (blocked cells: {blocked})");
+                return Err((EXIT_UNSUPPORTED, message));
+            }
+        }
+        if use_v2 {
+            println!(
+                "Note: version-2 multi-output conversion does not accept plugin prompts; use `convert --spec` for plugin dispatch."
+            );
+        }
+    }
+
+    let source_language = if universal_application::is_module_spec(&spec) && !use_v2 {
+        let suggested = if resolution.languages.len() == 1 {
+            SourceLanguageSelection::parse(&resolution.languages[0]).ok()
         } else {
             None
         };
         let prompt = match suggested {
             Some(language) => format!("Source language [{}]: ", language.id()),
             None => {
-                "Source language (typescript, javascript, python, go) [auto-detect]: ".to_string()
+                "Source language (typescript, javascript, python, go, java, rust) [auto-detect]: "
+                    .to_string()
             }
         };
         let answer =
@@ -5841,7 +6048,7 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         None
     };
 
-    let (resolver, validator) = if universal_application::is_module_spec(&spec) {
+    let (resolver, validator) = if universal_application::is_module_spec(&spec) && !use_v2 {
         let resolver_id = prompt_line("Dependency resolver plugin [none]: ", Some(""))
             .map_err(|error| (EXIT_INTERNAL_ERROR, error))?;
         let resolver = if resolver_id.trim().is_empty() {
@@ -5912,20 +6119,33 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         }
     }
 
-    let plan = match resolver.as_ref() {
-        Some(resolver) => app.create_plan_with_dependency_resolver(root, &spec, resolver),
-        None => app.create_plan(root, &spec),
-    }
-    .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
-    println!("Conversion plan preview:");
-    println!("  Plan ID: {}", plan.data.plan_id);
-    println!("  Compatibility: {}", plan.data.compatibility);
-    println!("  Operations: {}", plan.data.operations.len());
-    for feature in &plan.data.ir.unsupported_features {
-        println!("  Unsupported: {feature}");
-    }
-    for diagnostic in &plan.data.diagnostics {
-        println!("  {}: {}", diagnostic.code, diagnostic.message);
+    if use_v2 {
+        println!("Conversion plan preview:");
+        println!("  Mode: version-2 multi-output (fanout/atomic)");
+        if let Some(v2) = &v2_spec {
+            for output in &v2.outputs {
+                println!(
+                    "  Output {}: {} -> {}",
+                    output.id, output.language, output.directory
+                );
+            }
+        }
+    } else {
+        let plan = match resolver.as_ref() {
+            Some(resolver) => app.create_plan_with_dependency_resolver(root, &spec, resolver),
+            None => app.create_plan(root, &spec),
+        }
+        .map_err(|error| (EXIT_FAILED_PREFLIGHT, error.to_string()))?;
+        println!("Conversion plan preview:");
+        println!("  Plan ID: {}", plan.data.plan_id);
+        println!("  Compatibility: {}", plan.data.compatibility);
+        println!("  Operations: {}", plan.data.operations.len());
+        for feature in &plan.data.ir.unsupported_features {
+            println!("  Unsupported: {feature}");
+        }
+        for diagnostic in &plan.data.diagnostics {
+            println!("  {}: {}", diagnostic.code, diagnostic.message);
+        }
     }
 
     let default_output = default_scaffold_output(root);
@@ -5949,7 +6169,26 @@ fn run_conversion_wizard(app: &UniversalApplication, root: &Path) -> Result<(), 
         return Ok(());
     }
 
-    let (target, diagnostics, next_actions) = if universal_application::is_module_spec(&spec) {
+    let (target, diagnostics, next_actions) = if use_v2 {
+        let v2 = v2_spec
+            .as_ref()
+            .expect("v2 route carries a synthesized spec");
+        let result = app
+            .convert_module_for_conversion_spec(root, v2, &destination)
+            .map_err(|error| match error {
+                universal_application::ApplicationError::UnsafeOutput(_) => {
+                    (EXIT_OUTPUT_CONFLICT, error.to_string())
+                }
+                universal_application::ApplicationError::Unsupported(_) => {
+                    (EXIT_UNSUPPORTED, error.to_string())
+                }
+                universal_application::ApplicationError::Project(_) => {
+                    (EXIT_FAILED_PREFLIGHT, error.to_string())
+                }
+                _ => (EXIT_INTERNAL_ERROR, error.to_string()),
+            })?;
+        (result.data.target, result.diagnostics, result.next_actions)
+    } else if universal_application::is_module_spec(&spec) {
         let source_frontend = source_language.map(SourceLanguageFrontend::new);
         let frontend = source_frontend
             .as_ref()
@@ -6226,12 +6465,201 @@ fn preflight_plugin_selection(options: &ConversionPluginOptions) -> Result<(), s
     Ok(())
 }
 
+/// Maximum outputs one version-2 MCP conversion job may request.
+const MAX_V2_JOB_OUTPUTS: usize = 32;
+
+/// Validates a version-2 multi-output job request (`outputs` plus optional
+/// `sources` languages) before any job is queued. Version-1 plugin hooks and
+/// `source_language` are rejected: v2 jobs run through
+/// `convert_module_for_conversion_spec`, which has no plugin dispatch yet.
+fn v2_job_request(arguments: &serde_json::Value) -> Result<V2JobRequest, serde_json::Value> {
+    for hook in [
+        "source_language",
+        "frontend_plugin",
+        "backend_plugin",
+        "dependency_plugin",
+        "validator_plugin",
+    ] {
+        if arguments.get(hook).is_some_and(|value| !value.is_null()) {
+            return Err(error_value(
+                "unsupported_job",
+                &format!(
+                    "version-2 multi-output jobs do not accept `{hook}` (the version-1 plugin hooks); start a version-1 module job or use the CLI `--spec` form for plugin dispatch"
+                ),
+            ));
+        }
+    }
+    let items = arguments
+        .get("outputs")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| {
+            error_value(
+                "invalid_arguments",
+                "outputs must be an array of output objects",
+            )
+        })?;
+    if items.is_empty() || items.len() > MAX_V2_JOB_OUTPUTS {
+        return Err(error_value(
+            "invalid_arguments",
+            &format!(
+                "outputs must declare between 1 and {MAX_V2_JOB_OUTPUTS} entries, found {}",
+                items.len()
+            ),
+        ));
+    }
+    let mut outputs = Vec::with_capacity(items.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_directories = BTreeSet::new();
+    for item in items {
+        let object = item
+            .as_object()
+            .ok_or_else(|| error_value("invalid_arguments", "each output must be an object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "id" | "language" | "framework" | "directory") {
+                return Err(error_value(
+                    "invalid_arguments",
+                    &format!(
+                        "unknown output field `{key}`; expected id, language, framework, directory"
+                    ),
+                ));
+            }
+        }
+        let required = |name: &str| -> Result<String, serde_json::Value> {
+            let value = object
+                .get(name)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| {
+                    error_value(
+                        "invalid_arguments",
+                        &format!("output field `{name}` is required as a non-empty string"),
+                    )
+                })?;
+            Ok(value.to_string())
+        };
+        let id = required("id")?;
+        let language = required("language")?;
+        let directory = required("directory")?;
+        let framework = match object.get("framework") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(value)) if !value.trim().is_empty() => {
+                Some(value.clone())
+            }
+            Some(_) => {
+                return Err(error_value(
+                    "invalid_arguments",
+                    "output field `framework` must be a non-empty string when present",
+                ))
+            }
+        };
+        if framework
+            .as_deref()
+            .is_some_and(|framework| framework.starts_with("plugin:"))
+        {
+            return Err(error_value(
+                "unsupported_job",
+                "version-2 multi-output jobs do not dispatch plugin backends yet; use a built-in module target",
+            ));
+        }
+        if id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(error_value(
+                "invalid_arguments",
+                &format!("output id `{id}` is invalid; use 1-64 letters, digits, '-', '_' or '.'"),
+            ));
+        }
+        if !universal_core::is_safe_relative_path(&directory) {
+            return Err(error_value(
+                "invalid_arguments",
+                &format!(
+                    "output directory `{directory}` must be a safe relative path without absolute prefixes, traversal, or backslashes"
+                ),
+            ));
+        }
+        if !seen_ids.insert(id.clone()) {
+            return Err(error_value(
+                "invalid_arguments",
+                &format!("duplicate output id `{id}`"),
+            ));
+        }
+        if !seen_directories.insert(directory.to_ascii_lowercase()) {
+            return Err(error_value(
+                "invalid_arguments",
+                &format!("duplicate output directory `{directory}` (case-insensitive)"),
+            ));
+        }
+        outputs.push(universal_config::OutputSpec {
+            id,
+            language,
+            framework,
+            platform: None,
+            profile: None,
+            directory,
+            options: BTreeMap::new(),
+        });
+    }
+    let mut sources = Vec::new();
+    match arguments.get("sources") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(values)) => {
+            if values.is_empty() {
+                return Err(error_value(
+                    "invalid_arguments",
+                    "sources must be a non-empty array when present",
+                ));
+            }
+            for value in values {
+                let language =
+                    value
+                        .as_str()
+                        .filter(|v| !v.trim().is_empty())
+                        .ok_or_else(|| {
+                            error_value(
+                                "invalid_arguments",
+                                "each source language must be a non-empty string",
+                            )
+                        })?;
+                let canonical = universal_project::canonical_language_id(language)
+                    .ok_or_else(|| {
+                        error_value(
+                            "invalid_arguments",
+                            &format!("unknown source language `{language}`"),
+                        )
+                    })?
+                    .to_string();
+                if !sources.contains(&canonical) {
+                    sources.push(canonical);
+                }
+            }
+        }
+        Some(_) => {
+            return Err(error_value(
+                "invalid_arguments",
+                "sources must be an array of language ID strings",
+            ))
+        }
+    }
+    Ok(V2JobRequest { outputs, sources })
+}
+
+/// A validated version-2 multi-output job request. Kept in process memory
+/// only (like the raw v1 spec TOML) so persisted job records never leak it.
+#[derive(Clone, Debug)]
+struct V2JobRequest {
+    outputs: Vec<universal_config::OutputSpec>,
+    sources: Vec<String>,
+}
+
 struct McpJob {
     id: String,
     task_id: Option<String>,
     plan_id: Option<String>,
     spec_toml: String,
     plugin_options: ConversionPluginOptions,
+    v2_request: Option<V2JobRequest>,
     workspace: PathBuf,
     owner_process_id: u32,
     source: PathBuf,
@@ -6367,6 +6795,19 @@ struct McpJobExecution {
     id: String,
     workspace: PathBuf,
     plugin_options: ConversionPluginOptions,
+    conversion_spec: Option<universal_config::ConversionSpec>,
+}
+
+/// Everything the shared queueing tail needs for one validated job, whether
+/// it came from the version-1 spec form or the version-2 multi-output form.
+struct QueuedConversionJob {
+    source: PathBuf,
+    destination: PathBuf,
+    spec_toml: String,
+    plugin_options: ConversionPluginOptions,
+    v2_request: Option<V2JobRequest>,
+    spec: Option<universal_core::ArchitectureSpec>,
+    conversion_spec: Option<universal_config::ConversionSpec>,
 }
 
 impl Drop for ActiveMcpJobGuard {
@@ -6566,7 +7007,7 @@ fn send_job_progress(
 fn run_conversion_job(
     execution: McpJobExecution,
     source: PathBuf,
-    spec: universal_core::ArchitectureSpec,
+    spec: Option<universal_core::ArchitectureSpec>,
     destination: PathBuf,
     cancel_requested: Arc<AtomicBool>,
     progress: Option<tokio::sync::mpsc::UnboundedSender<JobProgressUpdate>>,
@@ -6578,6 +7019,7 @@ fn run_conversion_job(
         id,
         workspace,
         plugin_options,
+        conversion_spec,
     } = execution;
     let _active_guard = ActiveMcpJobGuard {
         active_jobs,
@@ -6620,64 +7062,92 @@ fn run_conversion_job(
         );
         return;
     }
-    let plan = match UniversalApplication.create_plan(&source, &spec) {
-        Ok(plan) => plan,
-        Err(error) => {
+    // Version-2 jobs have no version-1 plan: capture the source fingerprint
+    // before conversion and let the conversion service publish atomically.
+    // Cancellation is honored at the same safe pre-conversion boundaries.
+    let (plan_id, plan_fingerprint) = if let Some(v2) = &conversion_spec {
+        let _ = v2;
+        match file_fingerprint(&source) {
+            Ok(fingerprint) => (None, fingerprint),
+            Err(error) => {
+                complete_mcp_job(
+                    &registry,
+                    &id,
+                    "failed",
+                    None,
+                    Some(mcp_job_error(
+                        "source_fingerprint_failed",
+                        &error.to_string(),
+                    )),
+                );
+                return;
+            }
+        }
+    } else {
+        let spec_ref = spec.as_ref().expect("version-1 job carries its spec");
+        let plan = match UniversalApplication.create_plan(&source, spec_ref) {
+            Ok(plan) => plan,
+            Err(error) => {
+                complete_mcp_job(
+                    &registry,
+                    &id,
+                    "failed",
+                    None,
+                    Some(mcp_job_error("plan_failed", &error.to_string())),
+                );
+                return;
+            }
+        };
+        if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&workspace, &id) {
             complete_mcp_job(
                 &registry,
                 &id,
-                "failed",
-                None,
-                Some(mcp_job_error("plan_failed", &error.to_string())),
-            );
-            return;
-        }
-    };
-    if cancel_requested.load(Ordering::Acquire) || mcp_job_cache_cancelled(&workspace, &id) {
-        complete_mcp_job(
-            &registry,
-            &id,
-            "cancelled",
-            None,
-            Some(mcp_job_error(
                 "cancelled",
-                "job was cancelled after planning",
-            )),
-        );
-        return;
-    }
-    match file_fingerprint(&source) {
-        Ok(current_fingerprint) if current_fingerprint == plan.data.source_fingerprint => {}
-        Ok(_) => {
-            complete_mcp_job(
-                &registry,
-                &id,
-                "failed",
                 None,
                 Some(mcp_job_error(
-                    "source_changed",
-                    "source changed after planning; start a new job to use the updated source",
+                    "cancelled",
+                    "job was cancelled after planning",
                 )),
             );
             return;
         }
-        Err(error) => {
-            complete_mcp_job(
-                &registry,
-                &id,
-                "failed",
-                None,
-                Some(mcp_job_error(
-                    "source_fingerprint_failed",
-                    &error.to_string(),
-                )),
-            );
-            return;
+        match file_fingerprint(&source) {
+            Ok(current_fingerprint) if current_fingerprint == plan.data.source_fingerprint => {}
+            Ok(_) => {
+                complete_mcp_job(
+                    &registry,
+                    &id,
+                    "failed",
+                    None,
+                    Some(mcp_job_error(
+                        "source_changed",
+                        "source changed after planning; start a new job to use the updated source",
+                    )),
+                );
+                return;
+            }
+            Err(error) => {
+                complete_mcp_job(
+                    &registry,
+                    &id,
+                    "failed",
+                    None,
+                    Some(mcp_job_error(
+                        "source_fingerprint_failed",
+                        &error.to_string(),
+                    )),
+                );
+                return;
+            }
         }
-    }
+        (
+            Some(plan.data.plan_id.clone()),
+            plan.data.source_fingerprint.clone(),
+        )
+    };
     update_mcp_job(&registry, &id, |job| {
-        job.plan_id = Some(plan.data.plan_id.clone());
-        job.source_fingerprint = Some(plan.data.source_fingerprint.clone());
+        job.plan_id = plan_id.clone();
+        job.source_fingerprint = Some(plan_fingerprint.clone());
         if !job.cancel_requested.load(Ordering::Acquire) {
             job.status = "running".to_string();
             job.phase = "conversion".to_string();
@@ -6702,8 +7172,44 @@ fn run_conversion_job(
     let publish_registry = registry.clone();
     let publish_id = id.clone();
     let publish_progress = progress.clone();
+    // Only present for version-1 jobs; version-2 jobs dispatch above.
+    let spec_ref = spec.as_ref();
     let conversion: Result<serde_json::Value, universal_application::ApplicationError> =
-        if universal_application::is_module_spec(&spec) {
+        if let Some(v2) = &conversion_spec {
+            UniversalApplication
+                .convert_module_for_conversion_spec(&source, v2, &destination)
+                .map(|result| {
+                    let data = result.data;
+                    serde_json::json!({
+                        "ok": result.ok,
+                        "status": result.status,
+                        "schema_version": data.schema_version,
+                        "conversion": "v2-multi-output",
+                        "outputs": v2.outputs.iter().map(|output| serde_json::json!({
+                            "id": output.id,
+                            "language": output.language,
+                            "framework": output.framework,
+                            "directory": output.directory
+                        })).collect::<Vec<_>>(),
+                        "destination": data.destination,
+                        "source_fingerprint": data.source_fingerprint,
+                        "config_fingerprint": data.config_fingerprint,
+                        "output_fingerprint": data.output_fingerprint,
+                        "target": data.target,
+                        "declaration_count": data.declaration_count,
+                        "files": data.files,
+                        "ir_cache_status": data.ir_cache_status,
+                        "output_cache_status": data.output_cache_status,
+                        "output_cache_files": data.output_cache_files,
+                        "build_status": data.build_status,
+                        "test_status": data.test_status,
+                        "diagnostics": result.diagnostics,
+                        "next_actions": result.next_actions
+                    })
+                })
+        } else if universal_application::is_module_spec(
+            spec_ref.expect("version-1 job carries its spec"),
+        ) {
             // Plugin handles live only in this worker thread: they are created
             // here, used here, and dropped here. IDs were validated before the
             // job was created, but the workspace can change in between, so a
@@ -6799,9 +7305,9 @@ fn run_conversion_job(
             UniversalApplication
                 .convert_typescript_module_for_spec_cancellable_with_fingerprint_and_plugins(
                     &source,
-                    &spec,
+                    spec_ref.expect("version-1 job carries its spec"),
                     &destination,
-                    &plan.data.source_fingerprint,
+                    &plan_fingerprint,
                     plugins,
                     || {
                         cancel_requested.load(Ordering::Acquire)
@@ -6841,9 +7347,9 @@ fn run_conversion_job(
             UniversalApplication
                 .convert_typescript_dtos_for_spec_cancellable_with_fingerprint(
                     &source,
-                    &spec,
+                    spec_ref.expect("version-1 job carries its spec"),
                     &destination,
-                    &plan.data.source_fingerprint,
+                    &plan_fingerprint,
                     || {
                         cancel_requested.load(Ordering::Acquire)
                             || mcp_job_cache_cancelled(&workspace, &publish_id)
@@ -7467,6 +7973,24 @@ impl McpServer {
                 "MCP new-output conversion is disabled; restart with --allow-new-output to enable it",
             );
         }
+        if arguments
+            .get("outputs")
+            .is_some_and(|value| !value.is_null())
+        {
+            let request = match v2_job_request(arguments) {
+                Ok(request) => request,
+                Err(error) => return error,
+            };
+            return self.start_v2_conversion_job(
+                arguments,
+                request,
+                StartConversionOptions {
+                    progress,
+                    completion,
+                    task_id,
+                },
+            );
+        }
         let Some(toml) = arguments.get("toml").and_then(|value| value.as_str()) else {
             return error_value("invalid_arguments", "toml is required as a string");
         };
@@ -7509,6 +8033,113 @@ impl McpServer {
             Err(error) => return error_value("invalid_output", &error),
         };
 
+        self.queue_conversion_job(
+            QueuedConversionJob {
+                source,
+                destination,
+                spec_toml: toml.to_string(),
+                plugin_options,
+                v2_request: None,
+                spec: Some(spec),
+                conversion_spec: None,
+            },
+            StartConversionOptions {
+                progress,
+                completion,
+                task_id,
+            },
+        )
+    }
+
+    /// Version-2 multi-output job: the request was already validated by
+    /// [`v2_job_request`]; resolve workspace-confined paths, synthesize the
+    /// version-2 conversion specification, and queue through the same tail
+    /// as version-1 jobs so authorization and capacity rules are identical.
+    fn start_v2_conversion_job(
+        &self,
+        arguments: &serde_json::Value,
+        request: V2JobRequest,
+        options: StartConversionOptions,
+    ) -> serde_json::Value {
+        let source = match self
+            .resolve_allowed_path(arguments.get("source").and_then(|value| value.as_str()))
+        {
+            Ok(path) if path.is_dir() => path,
+            Ok(_) => return error_value("invalid_source", "source must be an existing directory"),
+            Err(error) => return error_value("path_denied", &error),
+        };
+        let Some(output) = arguments.get("output").and_then(|value| value.as_str()) else {
+            return error_value("invalid_arguments", "output is required as a path string");
+        };
+        let destination = match self.resolve_new_output_path(output) {
+            Ok(path) => path,
+            Err(error) if error.contains("already exists") => {
+                return error_value("output_conflict", &error)
+            }
+            Err(error) if error.contains("outside") => return error_value("path_denied", &error),
+            Err(error) => return error_value("invalid_output", &error),
+        };
+        let project_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "mcp-v2-conversion".to_string());
+        let sources = if request.sources.is_empty() {
+            universal_config::SourceSelectionSpec::default()
+        } else {
+            universal_config::SourceSelectionSpec {
+                selection: universal_config::SourceSelectionKind::Languages,
+                languages: request.sources.clone(),
+                components: Vec::new(),
+                unsupported_policy: universal_config::UnsupportedSourcePolicy::Fail,
+            }
+        };
+        let conversion_spec = universal_config::ConversionSpec {
+            schema_version: 2,
+            project_name,
+            mode: "convert".to_string(),
+            sources,
+            conversion: universal_config::ConversionSettings {
+                mode: universal_config::ConversionMode::Fanout,
+                publication: universal_config::PublicationPolicy::Atomic,
+            },
+            outputs: request.outputs.clone(),
+            output_strategy: "new-directory".to_string(),
+            legacy_targets: BTreeMap::new(),
+        };
+        self.queue_conversion_job(
+            QueuedConversionJob {
+                source,
+                destination,
+                spec_toml: String::new(),
+                plugin_options: ConversionPluginOptions::default(),
+                v2_request: Some(request),
+                spec: None,
+                conversion_spec: Some(conversion_spec),
+            },
+            options,
+        )
+    }
+
+    fn queue_conversion_job(
+        &self,
+        queued: QueuedConversionJob,
+        options: StartConversionOptions,
+    ) -> serde_json::Value {
+        let StartConversionOptions {
+            progress,
+            completion,
+            task_id,
+        } = options;
+        let QueuedConversionJob {
+            source,
+            destination,
+            spec_toml,
+            plugin_options,
+            v2_request,
+            spec,
+            conversion_spec,
+        } = queued;
         if self.active_jobs.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_MCP_JOBS {
             self.active_jobs.fetch_sub(1, Ordering::AcqRel);
             return error_value(
@@ -7538,7 +8169,8 @@ impl McpServer {
             id: job_id.clone(),
             task_id,
             plan_id: None,
-            spec_toml: toml.to_string(),
+            spec_toml,
+            v2_request,
             plugin_options: plugin_options.clone(),
             workspace: self.allowed_root.clone(),
             owner_process_id: std::process::id(),
@@ -7617,6 +8249,7 @@ impl McpServer {
                         id: worker_id,
                         workspace: worker_workspace,
                         plugin_options: worker_plugins,
+                        conversion_spec,
                     },
                     source,
                     spec,
@@ -7807,13 +8440,14 @@ impl McpServer {
         let Some(id) = arguments.get("job_id").and_then(|value| value.as_str()) else {
             return error_value("invalid_arguments", "job_id is required as a string");
         };
-        let (source, destination, spec_toml, plugin_options) = match self.jobs.lock() {
+        let (source, destination, spec_toml, plugin_options, v2_request) = match self.jobs.lock() {
             Ok(jobs) => match jobs.get(id) {
                 Some(job) if job.status == "failed" && job.phase == "complete" => (
                     job.source.clone(),
                     job.destination.clone(),
                     job.spec_toml.clone(),
                     job.plugin_options.clone(),
+                    job.v2_request.clone(),
                 ),
                 Some(_) => {
                     return error_value(
@@ -7837,7 +8471,42 @@ impl McpServer {
                 .to_string_lossy()
                 .into(),
         );
-        arguments.insert("toml".to_string(), spec_toml.into());
+        if let Some(request) = v2_request {
+            arguments.insert(
+                "outputs".to_string(),
+                serde_json::Value::Array(
+                    request
+                        .outputs
+                        .iter()
+                        .map(|output| {
+                            let mut entry = serde_json::json!({
+                                "id": output.id,
+                                "language": output.language,
+                                "directory": output.directory,
+                            });
+                            if let Some(framework) = &output.framework {
+                                entry["framework"] = framework.clone().into();
+                            }
+                            entry
+                        })
+                        .collect(),
+                ),
+            );
+            if !request.sources.is_empty() {
+                arguments.insert(
+                    "sources".to_string(),
+                    serde_json::Value::Array(
+                        request
+                            .sources
+                            .iter()
+                            .map(|language| language.clone().into())
+                            .collect(),
+                    ),
+                );
+            }
+        } else {
+            arguments.insert("toml".to_string(), spec_toml.into());
+        }
         self.start_conversion_job(&serde_json::Value::Object(arguments))
     }
 
@@ -8744,6 +9413,12 @@ struct PluginBackend {
     process: std::cell::RefCell<universal_plugin_runtime::PluginRunner>,
 }
 
+/// Directory under the staged output root that one plugin backend's files
+/// must stay under. The pipeline writes external-backend files beneath a
+/// `backend/` segment, so the adapter confines this dispatch there and
+/// re-roots the validated result back to the pipeline's expected shape.
+const PLUGIN_BACKEND_OUTPUT_DIRECTORY: &str = "backend";
+
 impl universal_application::ExternalBackend for PluginBackend {
     fn id(&self) -> &str {
         &self.plugin_id
@@ -8762,31 +9437,33 @@ impl universal_application::ExternalBackend for PluginBackend {
         ir: &universal_core::SemanticIr,
     ) -> Result<Vec<universal_plugin_api::GeneratedFile>, String> {
         let mut process = self.process.borrow_mut();
-        let params = serde_json::json!({
-            "ir": serde_json::to_value(ir).map_err(|error| error.to_string())?,
-            "target": self.plugin_id
-        });
+        let ir_value = serde_json::to_value(ir).map_err(|error| error.to_string())?;
+        let params = universal_plugin_runtime::backend_generate_params(
+            &ir_value,
+            &self.plugin_id,
+            None,
+            Some(PLUGIN_BACKEND_OUTPUT_DIRECTORY),
+        )
+        .map_err(|error| error.to_string())?;
         let response = process
             .request("backend.generate", Some(&params))
             .map_err(|error| error.to_string())?;
-        let files = response["files"]
-            .as_array()
-            .ok_or_else(|| "plugin response has no files array".to_string())?;
-        files
-            .iter()
-            .map(|file| {
-                Ok(universal_plugin_api::GeneratedFile {
-                    relative_path: file["relative_path"]
-                        .as_str()
-                        .ok_or_else(|| "plugin file has no relative_path".to_string())?
-                        .to_string(),
-                    contents: file["contents"]
-                        .as_str()
-                        .ok_or_else(|| "plugin file has no contents".to_string())?
-                        .to_string(),
-                })
+        // Confined validation: every returned path must lie under the claimed
+        // output directory. Legacy plugins that return unprefixed paths are
+        // rejected here, then the validated files are re-rooted back under
+        // `backend/` for the pipeline's staging writer.
+        let confined = universal_plugin_runtime::validate_backend_result_confined(
+            PLUGIN_BACKEND_OUTPUT_DIRECTORY,
+            &response,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(confined
+            .into_iter()
+            .map(|file| universal_plugin_api::GeneratedFile {
+                relative_path: format!("{PLUGIN_BACKEND_OUTPUT_DIRECTORY}/{}", file.relative_path),
+                contents: file.contents,
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -8853,16 +9530,35 @@ impl universal_application::ExternalFrontend for PluginFrontend {
         let mut process = self.process.borrow_mut();
         let files = sources
             .iter()
-            .map(|(path, contents)| {
-                serde_json::json!({
-                    "path": path,
-                    "contents": String::from_utf8_lossy(contents)
-                })
+            .map(|(path, contents)| universal_plugin_api::SourceFile {
+                path: path.clone(),
+                contents: String::from_utf8_lossy(contents).into_owned(),
             })
             .collect::<Vec<_>>();
+        let sent_paths = files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        // Empty scope: params are byte-identical to the legacy {"files": [...]}
+        // shape, so existing plugins keep working unchanged.
+        let params = universal_plugin_runtime::frontend_parse_params(
+            &files,
+            &universal_plugin_api::FrontendScope::default(),
+        )
+        .map_err(|error| error.to_string())?;
         let response = process
-            .request("frontend.parse", Some(&serde_json::json!({"files": files})))
+            .request("frontend.parse", Some(&params))
             .map_err(|error| error.to_string())?;
+        // If the plugin claims consumed files, every claim must name a sent
+        // file exactly, and every sent file must be claimed.
+        if let Some(claim) = universal_plugin_runtime::validate_frontend_result_consumed_files(
+            &sent_paths,
+            &response,
+        )
+        .map_err(|error| error.to_string())?
+        {
+            claim.ensure_complete().map_err(|error| error.to_string())?;
+        }
         universal_core::SemanticIr::from_json_value(&response["ir"])
             .map_err(|error| format!("plugin returned invalid semantic IR: {error}"))
     }
@@ -8890,6 +9586,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Python => "builtin-python",
             SourceLanguageSelection::Go => "builtin-go",
             SourceLanguageSelection::Java => "builtin-java",
+            SourceLanguageSelection::Rust => "builtin-rust",
         }
     }
 
@@ -8918,6 +9615,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             }
             SourceLanguageSelection::Go => universal_project::extract_go_semantic_ir(&selected),
             SourceLanguageSelection::Java => universal_project::extract_java_semantic_ir(&selected),
+            SourceLanguageSelection::Rust => universal_project::extract_rust_semantic_ir(&selected),
         };
         extracted.map_err(|error| error.to_string())
     }
@@ -9549,8 +10247,8 @@ fn mcp_tools() -> serde_json::Value {
         },
         {
             "name":"universal_start_conversion",
-            "description":"Start a bounded background conversion into a new directory under the MCP startup root. DTO and semantic module conversion specs are supported. Module conversion can dispatch a source language and installed frontend, backend, dependency-resolver and validator plugins through the same application services as the CLI. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
+            "description":"Start a bounded background conversion into a new directory under the MCP startup root. Version-1 form: DTO and semantic module specs (toml), with optional source_language and installed plugin selectors for module jobs. Version-2 form: outputs (1-32 {id, language, framework?, directory} entries, unique ids, safe relative directories) plus optional sources language IDs instead of toml; generated atomically via the multi-output service. Version-2 jobs reject source_language/plugin selectors. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",
@@ -10219,7 +10917,7 @@ impl McpSdkHandler {
             }
             return Ok(None);
         }
-        if arguments.get("toml").is_some() {
+        if arguments.get("toml").is_some() || arguments.get("outputs").is_some() {
             return Ok(None);
         }
         let supports_form = context
@@ -11189,6 +11887,7 @@ mod tests {
             task_id: None,
             plan_id: None,
             spec_toml: String::new(),
+            v2_request: None,
             plugin_options: ConversionPluginOptions::default(),
             workspace: root.clone(),
             owner_process_id: std::process::id(),
@@ -11253,6 +11952,7 @@ mod tests {
             task_id: None,
             plan_id: Some("plan-id".to_string()),
             plugin_options: ConversionPluginOptions::default(),
+            v2_request: None,
             spec_toml: "private conversion config".to_string(),
             workspace: workspace.clone(),
             owner_process_id: 0,
@@ -11307,6 +12007,7 @@ mod tests {
             id: "mcp-live-job".to_string(),
             task_id: None,
             plugin_options: ConversionPluginOptions::default(),
+            v2_request: None,
             plan_id: None,
             spec_toml: String::new(),
             workspace: workspace.clone(),
@@ -11355,6 +12056,7 @@ mod tests {
                 McpJob {
                     id: "queued-job".to_string(),
                     plugin_options: ConversionPluginOptions::default(),
+                    v2_request: None,
                     task_id: None,
                     plan_id: None,
                     spec_toml: String::new(),

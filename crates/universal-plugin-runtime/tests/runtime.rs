@@ -1,9 +1,13 @@
 use ed25519_dalek::{Signer, SigningKey};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use universal_plugin_api::SourceFile;
 use universal_plugin_runtime::{
-    bundle_fingerprint, bundle_signing_digest, classify_entrypoint, plugin_signature_payload,
-    signature_key_id, verify_plugin_signature, DynamicPluginManifest, PluginEntrypointKind,
+    backend_generate_params, backend_output_directory_from_params, backend_output_id_from_params,
+    bundle_fingerprint, bundle_signing_digest, classify_entrypoint, frontend_parse_params,
+    frontend_scope_from_params, frontend_scope_from_result, plugin_signature_payload,
+    signature_key_id, validate_backend_result_confined, validate_frontend_result_consumed_files,
+    verify_plugin_signature, DynamicPluginManifest, FrontendScope, PluginEntrypointKind,
     PluginProcess, PluginRunner, PluginRuntimeError, PluginSignature, PluginStore, PluginTrust,
     WasiPlugin, WasiSandboxLimits, DEFAULT_PLUGIN_REQUEST_TIMEOUT, DEFAULT_WASI_FUEL,
     DEFAULT_WASI_MEMORY_LIMIT, MAX_PLUGIN_MESSAGE_BYTES, WASM_MODULE_HEADER,
@@ -1272,6 +1276,219 @@ fn version_history_junctions_are_refused_and_never_redirect_retention() {
     assert_eq!(store.history("fixture-plugin").unwrap().len(), 1);
 
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn source_file(path: &str, contents: &str) -> SourceFile {
+    SourceFile {
+        path: path.to_string(),
+        contents: contents.to_string(),
+    }
+}
+
+#[test]
+fn scoped_frontend_echo_and_consumed_files_validate_against_sent_paths() {
+    let mut process =
+        PluginProcess::spawn(&fixture_executable(), DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+    let scope = FrontendScope {
+        component_id: Some("payments".to_string()),
+        group_id: Some("payments-python".to_string()),
+        language_id: Some("python".to_string()),
+        semantic_profile: Some("python-3.11".to_string()),
+    };
+    let files = vec![
+        source_file("src/a.py", "a = 1\n"),
+        source_file("src/b.py", "b = 2\n"),
+    ];
+    let sent: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+
+    // Without a scope the request keeps its exact legacy shape.
+    assert_eq!(
+        frontend_parse_params(&files, &FrontendScope::default()).unwrap(),
+        serde_json::json!({"files": [
+            {"path": "src/a.py", "contents": "a = 1\n"},
+            {"path": "src/b.py", "contents": "b = 2\n"}
+        ]})
+    );
+
+    let params = frontend_parse_params(&files, &scope).unwrap();
+    assert_eq!(frontend_scope_from_params(Some(&params)).unwrap(), scope);
+    let result = process.request("frontend.parse", Some(&params)).unwrap();
+    assert_eq!(frontend_scope_from_result(&result).unwrap(), Some(scope));
+    let report = validate_frontend_result_consumed_files(&sent, &result)
+        .unwrap()
+        .expect("a scoped fixture claims the files it consumed");
+    assert!(report.is_complete());
+    assert_eq!(report.consumed, sent);
+
+    // A legacy unscoped plugin result carries no scope and no claim.
+    let legacy = process
+        .request(
+            "frontend.parse",
+            Some(&serde_json::json!({"files": [{"path": "src/a.py", "contents": "a = 1\n"}]})),
+        )
+        .unwrap();
+    assert_eq!(frontend_scope_from_result(&legacy).unwrap(), None);
+    assert!(
+        validate_frontend_result_consumed_files(&["src/a.py".to_string()], &legacy)
+            .unwrap()
+            .is_none()
+    );
+
+    process.shutdown().unwrap();
+}
+
+#[test]
+fn frontend_consumed_claim_on_an_unsent_file_is_rejected() {
+    let mut process =
+        PluginProcess::spawn(&fixture_executable(), DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+    let files = vec![source_file("src/a.py", "UNIVERSAL_CLAIM_UNSENT\n")];
+    let scope = FrontendScope {
+        language_id: Some("python".to_string()),
+        ..FrontendScope::default()
+    };
+    let params = frontend_parse_params(&files, &scope).unwrap();
+    let result = process.request("frontend.parse", Some(&params)).unwrap();
+    let error =
+        validate_frontend_result_consumed_files(&["src/a.py".to_string()], &result).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Protocol(message) if message.contains("was not sent")),
+        "{error}"
+    );
+    process.shutdown().unwrap();
+}
+
+#[test]
+fn frontend_partial_consumption_is_reported_not_silently_complete() {
+    let mut process =
+        PluginProcess::spawn(&fixture_executable(), DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+    let files = vec![
+        source_file("src/a.py", "UNIVERSAL_CONSUMED_PARTIAL\n"),
+        source_file("src/b.py", "b = 2\n"),
+    ];
+    let params = frontend_parse_params(&files, &FrontendScope::default()).unwrap();
+    let result = process.request("frontend.parse", Some(&params)).unwrap();
+    let sent = vec!["src/a.py".to_string(), "src/b.py".to_string()];
+    let report = validate_frontend_result_consumed_files(&sent, &result)
+        .unwrap()
+        .expect("the fixture claims consumed files");
+    assert_eq!(report.consumed, vec!["src/a.py".to_string()]);
+    assert_eq!(report.unconsumed, vec!["src/b.py".to_string()]);
+    assert!(!report.is_complete());
+    assert!(report.ensure_complete().is_err());
+    process.shutdown().unwrap();
+}
+
+#[test]
+fn confined_backend_output_is_validated_against_its_output_directory() {
+    let mut process =
+        PluginProcess::spawn(&fixture_executable(), DEFAULT_PLUGIN_REQUEST_TIMEOUT).unwrap();
+
+    // Legacy dispatch: no output fields, files under the legacy `backend/`.
+    let legacy_params = serde_json::json!({"ir": {"modules": []}, "target": "fixture-target"});
+    assert!(backend_output_directory_from_params(Some(&legacy_params))
+        .unwrap()
+        .is_none());
+    assert!(backend_output_id_from_params(Some(&legacy_params))
+        .unwrap()
+        .is_none());
+    let legacy = process
+        .request("backend.generate", Some(&legacy_params))
+        .unwrap();
+    let files = validate_backend_result_confined("backend", &legacy).unwrap();
+    assert_eq!(files[0].relative_path, "fixture.txt");
+
+    // Scoped dispatch: the file is generated under `out/rust` and re-rooted.
+    let params = backend_generate_params(
+        &serde_json::json!({"modules": []}),
+        "fixture-target",
+        Some("rust"),
+        Some("out/rust"),
+    )
+    .unwrap();
+    assert_eq!(
+        backend_output_id_from_params(Some(&params))
+            .unwrap()
+            .as_deref(),
+        Some("rust")
+    );
+    assert_eq!(
+        backend_output_directory_from_params(Some(&params))
+            .unwrap()
+            .as_deref(),
+        Some("out/rust")
+    );
+    let result = process.request("backend.generate", Some(&params)).unwrap();
+    assert_eq!(result["output_id"], "rust");
+    assert_eq!(result["output_directory"], "out/rust");
+    let files = validate_backend_result_confined("out/rust", &result).unwrap();
+    assert_eq!(files[0].relative_path, "fixture.txt");
+
+    // A safe relative path outside the assigned output directory is rejected
+    // by confinement even though plain path validation accepts it.
+    let params = backend_generate_params(
+        &serde_json::json!({}),
+        "escape-output",
+        Some("rust"),
+        Some("out/rust"),
+    )
+    .unwrap();
+    let result = process.request("backend.generate", Some(&params)).unwrap();
+    let error = validate_backend_result_confined("out/rust", &result).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Protocol(message) if message.contains("outside its output directory")),
+        "{error}"
+    );
+
+    // Case-colliding outputs inside the directory are rejected after
+    // re-rooting.
+    let params = backend_generate_params(
+        &serde_json::json!({}),
+        "collision-output",
+        Some("rust"),
+        Some("out/rust"),
+    )
+    .unwrap();
+    let result = process.request("backend.generate", Some(&params)).unwrap();
+    let error = validate_backend_result_confined("out/rust", &result).unwrap_err();
+    assert!(
+        matches!(&error, PluginRuntimeError::Protocol(message) if message.contains("collide")),
+        "{error}"
+    );
+
+    process.shutdown().unwrap();
+}
+
+#[test]
+fn scoped_protocol_params_reject_malformed_fields() {
+    assert_eq!(
+        frontend_scope_from_params(None).unwrap(),
+        FrontendScope::default()
+    );
+    assert!(frontend_scope_from_params(Some(&serde_json::json!({"component_id": 3}))).is_err());
+    assert!(
+        frontend_scope_from_params(Some(&serde_json::json!({"language_id": "has space"}))).is_err()
+    );
+    assert!(
+        frontend_scope_from_params(Some(&serde_json::json!({"scope": {"unknown": "x"}}))).is_err()
+    );
+    assert!(backend_output_directory_from_params(Some(
+        &serde_json::json!({"output_directory": "../outside"})
+    ))
+    .is_err());
+    assert!(backend_output_id_from_params(Some(&serde_json::json!({"output_id": ""}))).is_err());
+    assert!(validate_backend_result_confined(
+        "backend",
+        &serde_json::json!({"files": "not-an-array"})
+    )
+    .is_err());
+    assert!(frontend_parse_params(
+        &[source_file("src/a.py", "x")],
+        &FrontendScope {
+            component_id: Some("a/b".to_string()),
+            ..FrontendScope::default()
+        }
+    )
+    .is_err());
 }
 
 // ---- WASI sandbox ----

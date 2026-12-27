@@ -22,6 +22,7 @@ pub use frontend_registry::{
     run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
 };
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
+mod rust_semantic;
 pub use inventory::{
     canonical_language_id, frontend_status, read_module_sources_for_selection,
     read_project_inventory, read_project_inventory_with_options, EncodingStatus,
@@ -32,6 +33,7 @@ pub use inventory::{
     PROJECT_SOURCE_INVENTORY_SCHEMA_VERSION, SUPPORTED_SOURCE_LANGUAGES,
 };
 pub use java_semantic::{extract_java_semantic_ir, read_java_sources};
+pub use rust_semantic::{extract_rust_semantic_ir, read_rust_sources};
 mod typescript_semantic;
 pub use typescript_semantic::{extract_typescript_semantic_ir, read_typescript_sources};
 
@@ -130,6 +132,7 @@ pub enum SourceLanguage {
     Python,
     Go,
     Java,
+    Rust,
 }
 
 impl SourceLanguage {
@@ -139,6 +142,7 @@ impl SourceLanguage {
             Self::Python => "python",
             Self::Go => "go",
             Self::Java => "java",
+            Self::Rust => "rust",
         }
     }
 
@@ -149,6 +153,7 @@ impl SourceLanguage {
             "python" => Some(Self::Python),
             "go" => Some(Self::Go),
             "java" => Some(Self::Java),
+            "rust" => Some(Self::Rust),
             _ => None,
         }
     }
@@ -163,11 +168,13 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let python = read_python_sources(path)?;
     let go = read_go_sources(path)?;
     let java = read_java_sources(path)?;
+    let rust = read_rust_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
         (SourceLanguage::Go, go),
         (SourceLanguage::Java, java),
+        (SourceLanguage::Rust, rust),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -175,7 +182,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go or Java source files were found".to_string(),
+            "no TypeScript, Python, Go, Java or Rust source files were found".to_string(),
         )),
         1 => Ok(present.remove(0)),
         _ => Err(ProjectError::Unsupported(

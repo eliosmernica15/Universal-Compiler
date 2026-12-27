@@ -72,8 +72,9 @@ approve destructive operations.
 `universal_start_conversion` accepts optional module-conversion selectors in addition to
 `source`/`output`/`toml`:
 
-- `source_language`: `typescript`, `javascript`, `python` or `go`; selects the built-in
-  frontend for that language, matching the CLI's `--source-language`.
+- `source_language`: `typescript`, `javascript`, `python`, `go`, `java` or `rust`; selects
+  the built-in frontend for that language (`builtin-rust` for Rust), matching the CLI's
+  `--source-language`.
 - `frontend_plugin`: installed language-frontend plugin ID. Mutually exclusive with
   `source_language`.
 - `backend_plugin`: installed target-backend plugin ID. Required when the spec target is
@@ -85,6 +86,33 @@ Plugin IDs are checked against the installed plugin store before a job is create
 runs the plugins in its worker thread through the same application service as the CLI; a
 plugin failure fails the job with `plugin_dispatch_failed`. Retrying a failed job reuses
 the same selectors. DTO conversion rejects every plugin selector with `unsupported_job`.
+
+## Version-2 multi-output jobs
+
+`universal_start_conversion` also accepts a version-2 form instead of `toml`. Pass `source`
+and `output` as usual, plus:
+
+- `outputs`: an array of 1 to 32 objects, each `{id, language, framework?, directory}`.
+  IDs must be unique; directories must be unique case-insensitively and must be safe relative
+  paths (no absolute prefixes, traversal, or backslashes). Plugin backends
+  (`framework: "plugin:<id>"`) are rejected for now.
+- `sources` (optional): an array of canonical source language IDs
+  (`typescript`, `javascript`, `python`, `go`, `java`, `rust`) restricting the conversion to
+  those language groups. Omit it to convert every supported source group.
+
+The request is validated before any job is queued; violations return `invalid_arguments`
+with a specific message and create no job and no output. Version-2 jobs run through the same
+multi-output conversion service as the CLI (`convert_module_for_conversion_spec`, fanout with
+atomic publication), under the same workspace confinement, `--allow-new-output` gate, job
+capacity, cancellation, and persisted-status rules as version-1 jobs. The job result carries
+`conversion: "v2-multi-output"`, the outputs list, and the per-target cache/status fields.
+
+Honest limitation: version-2 jobs do **not** accept the version-1 plugin hooks
+(`source_language`, `frontend_plugin`, `backend_plugin`, `dependency_plugin`,
+`validator_plugin`) yet. Combining them with `outputs` is rejected with `unsupported_job`;
+use a version-1 module job (or the CLI `--spec` form) for plugin dispatch. Cancellation of a
+version-2 job is honored at the pre-conversion boundaries; the multi-output service itself
+publishes atomically.
 
 ## Workspace authorization
 
@@ -123,7 +151,7 @@ Current tools (38):
 - `universal_create_conversion_plan` (stable alias of `universal_create_plan`)
 - `universal_get_plan`
 - `universal_get_ir_summary`
-- `universal_start_conversion` (new-directory DTO or module conversion; optional `source_language`/plugin selectors for module jobs; requires `--allow-new-output`)
+- `universal_start_conversion` (new-directory DTO or module conversion; optional `source_language`/plugin selectors for version-1 module jobs, or `outputs`/`sources` for version-2 multi-output jobs; requires `--allow-new-output`)
 - `universal_list_jobs`
 - `universal_get_job_status`
 - `universal_get_job_result`

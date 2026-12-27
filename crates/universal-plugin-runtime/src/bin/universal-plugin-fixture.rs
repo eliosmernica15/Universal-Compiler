@@ -98,7 +98,7 @@ fn main() {
                 };
                 let span =
                     serde_json::json!({"source_id": source_id, "start_byte": 0, "end_byte": 10});
-                Ok(serde_json::json!({
+                let mut result = serde_json::json!({
                     "ir": {
                         "metadata": {
                             "schema_version": 1,
@@ -133,7 +133,55 @@ fn main() {
                     "diagnostics": [],
                     "features": ["fixture-frontend"],
                     "capabilities": ["frontend.parse"]
-                }))
+                });
+                // Scoped dispatch (additive): echo any scope fields the host
+                // sent (top-level, or nested under `scope`) and claim exactly
+                // the sent files as consumed. Unscoped legacy requests get
+                // the original result shape unchanged.
+                let sent_paths: Vec<String> = files
+                    .iter()
+                    .filter_map(|file| file["path"].as_str().map(str::to_string))
+                    .collect();
+                let mut scope_echo = serde_json::Map::new();
+                for field in [
+                    "component_id",
+                    "group_id",
+                    "language_id",
+                    "semantic_profile",
+                ] {
+                    if let Some(value) = request["params"][field].as_str() {
+                        scope_echo.insert(field.to_string(), serde_json::json!(value));
+                    }
+                }
+                if let Some(nested) = request["params"]["scope"].as_object() {
+                    for field in [
+                        "component_id",
+                        "group_id",
+                        "language_id",
+                        "semantic_profile",
+                    ] {
+                        if scope_echo.contains_key(field) {
+                            continue;
+                        }
+                        if let Some(value) = nested.get(field).and_then(|v| v.as_str()) {
+                            scope_echo.insert(field.to_string(), serde_json::json!(value));
+                        }
+                    }
+                }
+                if !scope_echo.is_empty() {
+                    result["scope"] = serde_json::Value::Object(scope_echo);
+                    result["consumed_files"] = serde_json::json!(sent_paths);
+                }
+                // Host-validation probes: claim a file that was never sent,
+                // or consume only part of what was sent.
+                if contents.contains("UNIVERSAL_CLAIM_UNSENT") {
+                    let mut claimed = sent_paths.clone();
+                    claimed.push("not-sent.fixture".to_string());
+                    result["consumed_files"] = serde_json::json!(claimed);
+                } else if contents.contains("UNIVERSAL_CONSUMED_PARTIAL") {
+                    result["consumed_files"] = serde_json::json!([first.clone()]);
+                }
+                Ok(result)
             }
             "dependency.resolve" => {
                 let source_ecosystem = request["params"]["source_ecosystem"]
@@ -305,27 +353,62 @@ fn main() {
             "pid" => Ok(serde_json::json!({"pid": std::process::id()})),
             "backend.generate" => {
                 let target = request["params"]["target"].as_str().unwrap_or("");
-                if target.contains("escape") {
-                    Ok(serde_json::json!({
+                // Confined-output dispatch (additive): when the host sends
+                // `output_directory`, files are generated under it and the
+                // output identity is echoed. Without it the legacy
+                // `backend/` prefix and result shape are unchanged.
+                let output_id = request["params"]["output_id"].as_str();
+                let output_directory = request["params"]["output_directory"].as_str();
+                let under_output = |name: &str| match output_directory {
+                    Some(directory) if !directory.is_empty() => {
+                        format!("{directory}/{name}")
+                    }
+                    _ => format!("backend/{name}"),
+                };
+                let mut result = if target.contains("malformed") {
+                    serde_json::json!({"files": "not-an-array"})
+                } else if target.contains("escape-output") {
+                    // One confined file and one safe relative path that is
+                    // nevertheless outside the assigned output directory.
+                    serde_json::json!({
+                        "files": [
+                            {"relative_path": under_output("src/lib.rs"), "contents": "confined\n"},
+                            {"relative_path": "other/evil.rs", "contents": "escaped\n"}
+                        ]
+                    })
+                } else if target.contains("collision-output") {
+                    serde_json::json!({
+                        "files": [
+                            {"relative_path": under_output("Models.rs"), "contents": "first\n"},
+                            {"relative_path": under_output("models.rs"), "contents": "second\n"}
+                        ]
+                    })
+                } else if target.contains("escape") {
+                    serde_json::json!({
                         "files": [{"relative_path": "../escape.txt", "contents": "escaped\n"}]
-                    }))
+                    })
                 } else if target.contains("collision") {
-                    Ok(serde_json::json!({
+                    serde_json::json!({
                         "files": [
                             {"relative_path": "backend/Models.txt", "contents": "first\n"},
                             {"relative_path": "backend/models.txt", "contents": "second\n"}
                         ]
-                    }))
-                } else if target.contains("malformed") {
-                    Ok(serde_json::json!({"files": "not-an-array"}))
+                    })
                 } else {
-                    Ok(serde_json::json!({
+                    serde_json::json!({
                         "files": [{
-                            "relative_path": "backend/fixture.txt",
+                            "relative_path": under_output("fixture.txt"),
                             "contents": "generated by fixture\n"
                         }]
-                    }))
+                    })
+                };
+                if let Some(output_id) = output_id {
+                    result["output_id"] = serde_json::json!(output_id);
                 }
+                if let Some(output_directory) = output_directory {
+                    result["output_directory"] = serde_json::json!(output_directory);
+                }
+                Ok(result)
             }
             "conformance.run" => Ok(serde_json::json!({
                 "cases": [

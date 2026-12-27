@@ -210,14 +210,21 @@ fn wizard_converts_a_project_through_multi_select_targets() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // Convert, select the TypeScript component, choose the Rust module target,
-    // accept the suggested source language, decline dependency-resolver and
-    // validator plugins, accept the default output directory, and confirm.
+    // Convert, accept all inventory components and language groups, choose
+    // the Rust module target, accept the suggested source language, decline
+    // dependency-resolver and validator plugins, accept the default output
+    // directory, and confirm. (Prompt sequence changed deliberately for the
+    // inventory-driven wizard: components then languages are prompted before
+    // targets; assertion intent is unchanged.)
+    // Lines: convert, all components, all languages, Rust module target,
+    // suggested source language, no resolver, no validator, default output,
+    // confirm.
+    let input = ["2", "", "", "4", "", "", "", "", "y"].join("\n") + "\n";
     child
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(b"2\n2\n4\n\n\n\n\ny\n")
+        .write_all(input.as_bytes())
         .unwrap();
     let output = child.wait_with_output().unwrap();
 
@@ -228,7 +235,11 @@ fn wizard_converts_a_project_through_multi_select_targets() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Detected source components:"), "{stdout}");
+    assert!(stdout.contains("Language groups:"), "{stdout}");
+    assert!(stdout.contains("Selected 1 source file(s)"), "{stdout}");
     assert!(stdout.contains("Compatible target languages"), "{stdout}");
+    assert!(stdout.contains("Compatibility matrix:"), "{stdout}");
+    assert!(stdout.contains("Preflight:"), "{stdout}");
     assert!(stdout.contains("Dependency mapping:"), "{stdout}");
     assert!(stdout.contains("express (npm -> cargo)"), "{stdout}");
     assert!(stdout.contains("Conversion plan preview:"), "{stdout}");
@@ -238,6 +249,93 @@ fn wizard_converts_a_project_through_multi_select_targets() {
         root.file_name().unwrap().to_string_lossy()
     ));
     assert!(generated.join("backend/models.rs").is_file());
+
+    std::fs::remove_dir_all(&generated).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wizard_converts_a_mixed_project_through_the_v2_route() {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        ".universal-wizard-mixed-test-{}-{nonce}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("app.ts"),
+        "export function answer(): number {\n  return 42;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("service.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
+    // A manifest makes the working directory itself the project root, so the
+    // wizard goes straight to the operation menu instead of prompting for a
+    // project path (which would consume the first scripted answer).
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"wizard-mixed","private":true}"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_universal"))
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Convert; accept all components and languages; choose the Rust module
+    // target; the mixed selection takes the version-2 route, so no
+    // source-language/plugin prompts follow; accept the default output and
+    // confirm.
+    let input = ["2", "", "", "4", "", "y"].join("\n") + "\n";
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "wizard failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Detected source components:"), "{stdout}");
+    assert!(stdout.contains("Language groups:"), "{stdout}");
+    assert!(stdout.contains("typescript"), "{stdout}");
+    assert!(stdout.contains("python"), "{stdout}");
+    assert!(stdout.contains("Compatibility matrix:"), "{stdout}");
+    assert!(stdout.contains("Preflight:"), "{stdout}");
+    assert!(stdout.contains("Conversion completed"), "{stdout}");
+    let generated = root.parent().unwrap().join(format!(
+        "{}-universal-output",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    // Each language group is its own subproject under the selected target
+    // directory (the legacy `backend` role names the version-2 output).
+    assert!(
+        generated
+            .join("backend/typescript/backend/lib.rs")
+            .is_file(),
+        "missing TypeScript group output: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        generated.join("backend/python/backend/lib.rs").is_file(),
+        "missing Python group output"
+    );
 
     std::fs::remove_dir_all(&generated).unwrap();
     std::fs::remove_dir_all(root).unwrap();
