@@ -90,6 +90,7 @@ is a standalone `models.rs`; the product compiles it only through the explicit
 | TypeScript modules → Go module | Go target section; `go_backend.rs`, `length.rs`. |
 | Python modules → Rust module | Columns Py-Rs; `apps/universal-cli/tests/behavior.rs`. |
 | Python modules → Go module | Go target section; `go_backend.rs::python_app_converted_to_go_matches_python`. |
+| Python modules → Python dataclasses | Identity lowering through the shared IR; generated Python is executed against the original in `behavior.rs::python_to_python_preserves_behavior`. |
 | JavaScript (JSDoc) modules → Python dataclasses | JavaScript source section; `js_frontend.rs`. |
 | JavaScript (JSDoc) modules → Rust module | `js_frontend.rs`. |
 | JavaScript (JSDoc) modules → Go module | `js_frontend.rs`. |

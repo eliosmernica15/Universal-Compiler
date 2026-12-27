@@ -490,10 +490,30 @@ fn acceptance_fixture_selection_is_respected() {
         .selected_paths
         .contains(&"web/src/app.test.ts".to_string()));
 
-    // A language that exists but has no wired frontend resolves to nothing.
-    assert!(SourceSelection::LanguageIds(vec!["javascript".to_string()])
+    // JavaScript has a PARTIAL (JSDoc) frontend: explicitly selecting it
+    // resolves its non-generated files so the frontend can accept typed
+    // input or refuse untyped input, instead of the language being silently
+    // dropped from mixed selections.
+    let javascript = SourceSelection::LanguageIds(vec!["javascript".to_string()])
         .resolve(&inventory)
-        .is_err());
+        .unwrap();
+    assert!(
+        javascript
+            .selected_paths
+            .contains(&"web/src/util.js".to_string()),
+        "{:?}",
+        javascript.selected_paths
+    );
+    assert!(
+        !javascript
+            .selected_paths
+            .iter()
+            .any(|path| path.contains("bundle.min.js")),
+        "{:?}",
+        javascript.selected_paths
+    );
+
+    // A language with no wired frontend resolves to nothing.
     assert!(SourceSelection::LanguageIds(vec!["ruby".to_string()])
         .resolve(&inventory)
         .is_err());

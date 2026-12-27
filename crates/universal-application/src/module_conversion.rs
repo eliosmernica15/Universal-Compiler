@@ -6040,6 +6040,16 @@ fn validate_external_frontend_ir(
             )));
         }
     }
+    let declarations: usize = ir
+        .modules
+        .iter()
+        .map(|module| module.declarations.len())
+        .sum();
+    if declarations == 0 {
+        return Err(ApplicationError::Unsupported(
+            "frontend produced no declarations from the selected sources".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -7857,6 +7867,11 @@ impl UniversalApplication {
             .iter()
             .map(|module| module.declarations.len())
             .sum();
+        if declaration_count == 0 {
+            return Err(ApplicationError::Unsupported(
+                "frontend produced no declarations from the selected sources".to_string(),
+            ));
+        }
         // Project-wide conversion model: what the source project contains,
         // what is convertible, and what this conversion does not handle.
         let project_inventory = build_project_inventory(source, &ir, &inventory_sources)?;

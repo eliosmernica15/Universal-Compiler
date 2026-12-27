@@ -174,6 +174,68 @@ fn python_to_rust_preserves_in_range_integer_loop_recursion_and_string_behavior(
 }
 
 #[test]
+fn python_to_python_preserves_behavior() {
+    // Python sources lower through the shared IR into the Python dataclasses
+    // backend. The generated module must print exactly what the original
+    // Python prints for the same calls.
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let output = root.join("python");
+    let result = convert(
+        &fixture.join("app"),
+        &fixture.join("specs/python.toml"),
+        &output,
+    );
+    assert!(
+        result.status.success(),
+        "conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    // Oracle: the real Python interpreter on the original source.
+    let oracle_driver = root.join("driver.py");
+    std::fs::write(&oracle_driver, python_driver()).unwrap();
+    std::fs::copy(fixture.join("app/calc.py"), root.join("calc.py")).unwrap();
+    let oracle = Command::new("python3")
+        .args(["-B"])
+        .arg(&oracle_driver)
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        oracle.status.success(),
+        "python oracle failed: {}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+
+    // Generated Python: run the same driver inside the published backend.
+    let backend = output.join("backend");
+    let generated_driver = backend.join("driver.py");
+    std::fs::write(&generated_driver, python_driver()).unwrap();
+    let generated = Command::new("python3")
+        .args(["-B"])
+        .arg("driver.py")
+        .env_remove("PYTHONPATH")
+        .current_dir(&backend)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "generated python failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    assert_eq!(
+        out_lines(&generated),
+        out_lines(&oracle),
+        "generated Python behaves differently from the Python source"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn python_hazards_are_refused_and_publish_nothing() {
     let fixture = fixture_dir();
     // Each construct has Python semantics that Rust would silently change.
