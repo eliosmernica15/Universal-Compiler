@@ -22,7 +22,7 @@ use universal_core::{
 };
 
 use crate::{
-    canonical_language_id, extract_go_semantic_ir, extract_java_semantic_ir,
+    canonical_language_id, extract_c_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
     extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
     frontend_status, ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
 };
@@ -274,6 +274,39 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "modules and imports",
         ],
     },
+    FrontendDescriptor {
+        language_id: "c",
+        frontend_id: "builtin-c",
+        display_name: "C semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "c-semantic-v1",
+        extensions: &["c"],
+        parser_dependency: "tree-sitter-c 0.24",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, c_frontend",
+        supported_features: &[
+            "typed free functions",
+            "const char * strings",
+            "file-scope const variables",
+            "control flow",
+            "calls between defined functions",
+        ],
+        known_unsupported: &[
+            "pointers (except const char *)",
+            "arrays, structs, unions and enums",
+            "typedefs and named types",
+            "plain char",
+            "casts and sizeof",
+            "switch, goto and do-while",
+            "macros and preprocessor directives beyond #include",
+            "mutable globals",
+            "integer division",
+            "string comparison",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -297,6 +330,7 @@ fn extract_for_language(
         "go" => extract_go_semantic_ir(sources),
         "java" => extract_java_semantic_ir(sources),
         "rust" => extract_rust_semantic_ir(sources),
+        "c" => extract_c_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

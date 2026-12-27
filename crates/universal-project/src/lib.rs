@@ -12,11 +12,13 @@ use universal_core::{
 };
 use walkdir::WalkDir;
 
+mod c_semantic;
 mod frontend_registry;
 mod go_semantic;
 mod inventory;
 mod java_semantic;
 mod javascript_jsdoc;
+pub use c_semantic::{extract_c_semantic_ir, read_c_sources};
 pub use frontend_registry::{
     assemble_project_ir, descriptor_catalog, frontend_descriptor, frontend_descriptors,
     run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
@@ -133,6 +135,7 @@ pub enum SourceLanguage {
     Go,
     Java,
     Rust,
+    C,
 }
 
 impl SourceLanguage {
@@ -143,6 +146,7 @@ impl SourceLanguage {
             Self::Go => "go",
             Self::Java => "java",
             Self::Rust => "rust",
+            Self::C => "c",
         }
     }
 
@@ -154,6 +158,7 @@ impl SourceLanguage {
             "go" => Some(Self::Go),
             "java" => Some(Self::Java),
             "rust" => Some(Self::Rust),
+            "c" => Some(Self::C),
             _ => None,
         }
     }
@@ -169,12 +174,14 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let go = read_go_sources(path)?;
     let java = read_java_sources(path)?;
     let rust = read_rust_sources(path)?;
+    let c = read_c_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
         (SourceLanguage::Go, go),
         (SourceLanguage::Java, java),
         (SourceLanguage::Rust, rust),
+        (SourceLanguage::C, c),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -182,7 +189,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go, Java or Rust source files were found".to_string(),
+            "no TypeScript, Python, Go, Java, Rust or C source files were found".to_string(),
         )),
         1 => Ok(present.remove(0)),
         _ => Err(ProjectError::Unsupported(

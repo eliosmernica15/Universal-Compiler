@@ -70,7 +70,8 @@ pub const STATUS_IDENTIFIED: &str = "IDENTIFIED";
 pub const STATUS_UNSUPPORTED: &str = "UNSUPPORTED";
 
 /// Languages whose semantic frontends are wired into the module reader.
-pub const SUPPORTED_SOURCE_LANGUAGES: &[&str] = &["typescript", "python", "go", "java", "rust"];
+pub const SUPPORTED_SOURCE_LANGUAGES: &[&str] =
+    &["typescript", "python", "go", "java", "rust", "c"];
 
 /// Every canonical language ID the detector can emit.
 pub const KNOWN_LANGUAGE_IDS: &[&str] = &[
@@ -137,7 +138,7 @@ pub fn canonical_language_id(language: &str) -> Option<&'static str> {
 /// any source/target pair converts.
 pub fn frontend_status(language: &str) -> &'static str {
     match canonical_language_id(language) {
-        Some("typescript" | "python" | "go" | "java" | "rust") => STATUS_SEMANTIC,
+        Some("typescript" | "python" | "go" | "java" | "rust" | "c") => STATUS_SEMANTIC,
         Some("javascript") => STATUS_PARTIAL,
         Some(_) => STATUS_IDENTIFIED,
         None => STATUS_UNSUPPORTED,
@@ -153,6 +154,7 @@ fn semantic_profile(language: &str) -> &'static str {
         "go" => "go-semantic-v1",
         "java" => "java-semantic-v1",
         "rust" => "rust-semantic-v1",
+        "c" => "c-semantic-v1",
         _ => "identified-v1",
     }
 }
@@ -223,6 +225,7 @@ fn frontend_accepts(language: &str, relative: &str) -> bool {
         "go" => extension == "go" && !name.ends_with("_test.go"),
         "java" => extension == "java",
         "rust" => extension == "rs",
+        "c" => extension == "c",
         _ => true,
     }
 }
@@ -1029,6 +1032,7 @@ pub fn read_module_sources_for_selection(
         crate::SourceLanguage::Go => crate::read_go_sources(path)?,
         crate::SourceLanguage::Java => crate::read_java_sources(path)?,
         crate::SourceLanguage::Rust => crate::read_rust_sources(path)?,
+        crate::SourceLanguage::C => crate::read_c_sources(path)?,
     };
     let selected = resolution
         .selected_paths

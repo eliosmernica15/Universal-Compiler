@@ -30,7 +30,8 @@ command. Extension-based identification is never presented as parsing or convers
 | JavaScript | Yes (`.js`, `.jsx`, `.mjs`, `.cjs`) | Only after JSDoc normalization to TypeScript text (`.js`/`.mjs` are conversion inputs) | PARTIAL (JSDoc-typed only) | Yes | `apps/universal-cli/tests/js_frontend.rs::jsdoc_typed_javascript_matches_node_in_python_rust_and_go`; untyped or partially typed JavaScript is refused. |
 | Go | Yes (`.go`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/go_frontend.rs::go_source_matches_real_go_in_python_rust_and_go`; one package, typed subset. |
 | Rust | Yes (`.rs`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/rust_frontend.rs::rust_source_matches_real_rustc_in_python_rust_and_go`; `frontend_properties.rs::rust_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md` (no macros, generics, impl/traits, match, indexing or attributes). |
-| C / C++ | Yes (C: `.c`, `.h`; C++: `.cpp`, `.cc`, `.cxx`, `.hpp`) | No | No | No | IDENTIFIED ONLY. |
+| C | Yes (`.c`, `.h`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/c_frontend.rs::c_source_matches_generated_python_rust_and_go`; bounded subset (functions, primitives, `const char *`, file-scope consts; no pointers/arrays/structs/macros) documented in the `SEMANTIC-COMPATIBILITY.md` C source section. Only `.c` files are frontend inputs; `.h` files are identified only. |
+| C++ | Yes (`.cpp`, `.cc`, `.cxx`, `.hpp`) | No | No | No | IDENTIFIED ONLY. |
 | C# | Yes (`.cs`) | No | No | No | IDENTIFIED ONLY. |
 | Java | Yes (`.java`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/java_frontend.rs::java_source_matches_real_java_in_python_rust_and_go`; `frontend_properties.rs::java_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md`. |
 | Kotlin | Yes (`.kt`) | No | No | No | IDENTIFIED ONLY. |
@@ -103,6 +104,9 @@ is a standalone `models.rs`; the product compiles it only through the explicit
 | Rust modules → Python dataclasses | Rust source section; `rust_frontend.rs`. |
 | Rust modules → Rust module | Rust source section; `rust_frontend.rs` (round trip through the same IR). |
 | Rust modules → Go module | Rust source section; `rust_frontend.rs` (guarded on a Go toolchain). |
+| C modules → Python dataclasses | C source section; `c_frontend.rs`. |
+| C modules → Rust module | `c_frontend.rs`. |
+| C modules → Go module | `c_frontend.rs`. |
 
 The per-construct columns, restrictions (`R`), rejections (`X`) and missing support
 (`N`) are authoritative in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).

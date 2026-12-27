@@ -255,6 +255,35 @@ that stay in range (and use exactly representable float values) behave
 identically. Verified against rustc as the oracle in
 `apps/universal-cli/tests/rust_frontend.rs`; refusals publish nothing.
 
+## C source language
+
+C is parsed with Tree-sitter C (the MIT-licensed `tree-sitter-c` 0.24 grammar)
+in-process; no C compiler is invoked by the compiler, and `cc` acts only as
+the test oracle when present. Accepted: function definitions and prototypes
+(prototypes are skipped); file-scope `const` variables with literal
+initializers used in their defining file; `void`, the `int`/`long` family
+(including unsigned spellings), `float`/`double`, `_Bool`/`bool`, and
+read-only `const char *` as the IR string; typed locals with initializers;
+`=`, `+=`, `-=`, `*=`, `/=` and `%=` over matching types; `++`/`--` as
+statements and loop updates; `if`/`else`, `while`, three-clause `for`
+(lowered to a `while` with the update appended, like the Java frontend),
+`return`, `break`, `continue`; arithmetic/comparison/`&&`/`||`/`!` over
+matching operand types (float-only `/`); calls to functions defined in the
+project; and `?:` expressions.
+
+Refused with file:line:column (nothing is published): pointers other than
+`const char *`, arrays, structs, unions, enums, typedefs and other named
+types, plain `char`, casts, `sizeof`, `switch`, `goto`, `do`, comma
+expressions, macros and preprocessor directives other than `#include`,
+mutable globals, uninitialized locals, multiple declarators, integer
+division, float `%`, bitwise/shift operators, string comparison, mixed
+int/float operands, `continue` inside a `for` with an update (it would skip
+the update in the targets), and calls to undefined functions. C integers
+wrap on overflow while the backends fail loudly; programs that stay in
+range behave identically. Verified against the generated Python/Rust/Go
+drivers (and `cc` as oracle where available) in
+`apps/universal-cli/tests/c_frontend.rs`; refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

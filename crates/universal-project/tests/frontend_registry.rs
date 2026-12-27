@@ -53,10 +53,18 @@ fn four_language_fixture() -> std::path::PathBuf {
 }
 
 #[test]
-fn registry_declares_six_bounded_frontends_with_honest_statuses() {
+fn registry_declares_seven_bounded_frontends_with_honest_statuses() {
     let descriptors = frontend_descriptors();
-    assert_eq!(descriptors.len(), 6);
-    for language in ["typescript", "javascript", "python", "go", "java", "rust"] {
+    assert_eq!(descriptors.len(), 7);
+    for language in [
+        "typescript",
+        "javascript",
+        "python",
+        "go",
+        "java",
+        "rust",
+        "c",
+    ] {
         let descriptor = frontend_descriptor(language).expect("registered frontend");
         assert_eq!(descriptor.status, FrontendStatus::Partial);
         assert_eq!(
@@ -65,7 +73,7 @@ fn registry_declares_six_bounded_frontends_with_honest_statuses() {
         );
     }
     let catalog = descriptor_catalog();
-    assert_eq!(catalog["frontends"].as_array().unwrap().len(), 6);
+    assert_eq!(catalog["frontends"].as_array().unwrap().len(), 7);
     assert_eq!(catalog["status_vocabulary"].as_array().unwrap().len(), 8);
 }
 

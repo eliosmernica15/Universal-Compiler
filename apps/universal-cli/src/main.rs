@@ -74,6 +74,7 @@ enum SourceLanguageSelection {
     Go,
     Java,
     Rust,
+    C,
 }
 
 impl SourceLanguageSelection {
@@ -85,8 +86,9 @@ impl SourceLanguageSelection {
             "go" => Ok(Self::Go),
             "java" => Ok(Self::Java),
             "rust" => Ok(Self::Rust),
+            "c" => Ok(Self::C),
             other => Err(format!(
-                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust"
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c"
             )),
         }
     }
@@ -99,6 +101,7 @@ impl SourceLanguageSelection {
             Self::Go => "go",
             Self::Java => "java",
             Self::Rust => "rust",
+            Self::C => "c",
         }
     }
 
@@ -115,6 +118,7 @@ impl SourceLanguageSelection {
             Self::Go => extension == "go" && !path.ends_with("_test.go"),
             Self::Java => extension == "java",
             Self::Rust => extension == "rs",
+            Self::C => extension == "c",
         }
     }
 }
@@ -128,6 +132,7 @@ fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> 
         "Go" => Some(SourceLanguageSelection::Go),
         "Java" | "Java/Kotlin" => Some(SourceLanguageSelection::Java),
         "Rust" => Some(SourceLanguageSelection::Rust),
+        "C" => Some(SourceLanguageSelection::C),
         _ => None,
     }
 }
@@ -259,7 +264,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            convert [path] --target <python|rust|go> [--target ...] [--source all-supported] [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
@@ -914,6 +919,7 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"typescript-modules","target":"go-module","status":"partial"},
         {"source":"python-modules","target":"rust-module","status":"partial"},
         {"source":"python-modules","target":"go-module","status":"partial"},
+        {"source":"python-modules","target":"python-dataclasses","status":"partial"},
         {"source":"javascript-modules","target":"python-dataclasses","status":"partial"},
         {"source":"javascript-modules","target":"rust-module","status":"partial"},
         {"source":"javascript-modules","target":"go-module","status":"partial"},
@@ -925,7 +931,10 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"java-modules","target":"go-module","status":"partial"},
         {"source":"rust-modules","target":"python-dataclasses","status":"partial"},
         {"source":"rust-modules","target":"rust-module","status":"partial"},
-        {"source":"rust-modules","target":"go-module","status":"partial"}
+        {"source":"rust-modules","target":"go-module","status":"partial"},
+        {"source":"c-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"c-modules","target":"rust-module","status":"partial"},
+        {"source":"c-modules","target":"go-module","status":"partial"}
     ])
 }
 
@@ -952,7 +961,8 @@ fn implemented_frontends() -> serde_json::Value {
         {"id":"javascript","status":"partial","notes":"JSDoc-typed .js/.mjs through the TypeScript lowering; untyped JavaScript is refused."},
         {"id":"go","status":"partial","notes":"Typed Go subset with pointer receivers; unsupported constructs block conversion."},
         {"id":"java","status":"partial","notes":"Typed Java subset (classes, enums, fields, methods, constructors, control flow, primitives and String); packages, imports, generics, inheritance, interfaces, lambdas, arrays, null and exceptions are refused with location diagnostics."},
-        {"id":"rust","status":"partial","notes":"Typed Rust subset through the builtin-rust frontend; macros, traits/generics and other unmodeled constructs are refused with location diagnostics."}
+        {"id":"rust","status":"partial","notes":"Typed Rust subset through the builtin-rust frontend; macros, traits/generics and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"c","status":"partial","notes":"Typed C subset through the builtin-c frontend (functions, primitives, const char*, file-scope consts); pointers, arrays, structs, macros and other unmodeled constructs are refused with location diagnostics."}
     ])
 }
 
@@ -9587,6 +9597,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Go => "builtin-go",
             SourceLanguageSelection::Java => "builtin-java",
             SourceLanguageSelection::Rust => "builtin-rust",
+            SourceLanguageSelection::C => "builtin-c",
         }
     }
 
@@ -9616,6 +9627,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Go => universal_project::extract_go_semantic_ir(&selected),
             SourceLanguageSelection::Java => universal_project::extract_java_semantic_ir(&selected),
             SourceLanguageSelection::Rust => universal_project::extract_rust_semantic_ir(&selected),
+            SourceLanguageSelection::C => universal_project::extract_c_semantic_ir(&selected),
         };
         extracted.map_err(|error| error.to_string())
     }
@@ -10248,7 +10260,7 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_start_conversion",
             "description":"Start a bounded background conversion into a new directory under the MCP startup root. Version-1 form: DTO and semantic module specs (toml), with optional source_language and installed plugin selectors for module jobs. Version-2 form: outputs (1-32 {id, language, framework?, directory} entries, unique ids, safe relative directories) plus optional sources language IDs instead of toml; generated atomically via the multi-output service. Version-2 jobs reject source_language/plugin selectors. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",

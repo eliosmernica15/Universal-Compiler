@@ -2780,6 +2780,9 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::Rust => {
                                 universal_project::extract_rust_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::C => {
+                                universal_project::extract_c_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),
