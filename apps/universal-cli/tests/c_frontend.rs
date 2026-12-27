@@ -147,8 +147,9 @@ fn c_source_matches_generated_python_rust_and_go() {
         ]
         .join("\n");
         std::fs::write(oracle_dir.join("calc.h"), format!("{prototypes}\n")).unwrap();
+        let oracle_name = if cfg!(windows) { "oracle.exe" } else { "oracle" };
         let compile = Command::new("cc")
-            .args(["-std=c11", "-O2", "-o", "oracle", "calc.c", "main.c"])
+            .args(["-std=c11", "-O2", "-o", oracle_name, "calc.c", "main.c"])
             .current_dir(&oracle_dir)
             .output()
             .unwrap();
@@ -157,10 +158,7 @@ fn c_source_matches_generated_python_rust_and_go() {
             "cc oracle failed: {}",
             String::from_utf8_lossy(&compile.stderr)
         );
-        let run = Command::new("./oracle")
-            .current_dir(&oracle_dir)
-            .output()
-            .unwrap();
+        let run = Command::new(oracle_dir.join(oracle_name)).output().unwrap();
         assert_eq!(expected, lines(run, "cc oracle"));
     }
 
