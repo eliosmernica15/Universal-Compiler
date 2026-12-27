@@ -1,0 +1,57 @@
+{
+  "build_status": "not-run",
+  "config_fingerprint": "d8b2ddfb576574c2a4f2e08ca725958eaebdf719ed0cdd0504ecf77dffe3afd0",
+  "declaration_count": 4,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "operation": "typescript-to-rust-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "compiler_version": "0.4.0",
+      "id": "typescript",
+      "kind": "builtin"
+    },
+    "validator": null
+  },
+  "project_inventory": {
+    "artifact": "project-inventory.json",
+    "counts": {
+      "convertible-source": 1,
+      "declarations": 4,
+      "dependencies": 0,
+      "environment-references": 0,
+      "handled-files": 1,
+      "modules": 1,
+      "source": 1
+    },
+    "handled": [
+      "converted 1 source modules (4 declarations) to the selected target backends",
+      "regenerated the target package/module structure"
+    ],
+    "not_handled": [
+      "runtime configuration and environment values were not migrated or validated",
+      "test files were converted as source but no test was executed",
+      "dependencies were not installed",
+      "source lockfiles were not reused"
+    ]
+  },
+  "schema_version": 1,
+  "semantic_ir_schema_version": 1,
+  "source_fingerprint": "ab474c063e2b9af2c230ae306e3601b9a99c9adb6236a51f853f333bf9d0d3b3",
+  "status": "converted",
+  "target": "rust-module",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "rust-module"
+    }
+  ],
+  "test_status": "not-run",
+  "unsupported_features": [
+    "TypeScript constructs outside the supported frontend subset"
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

@@ -1,0 +1,9 @@
+[
+  {
+    "code": "mixed-source-conversion",
+    "message": "Each language group was generated as its own subproject under every selected target; component boundaries are preserved.",
+    "remediation": "Review per-group manifests before integrating generated code.",
+    "severity": "warning",
+    "stage": "planning"
+  }
+]

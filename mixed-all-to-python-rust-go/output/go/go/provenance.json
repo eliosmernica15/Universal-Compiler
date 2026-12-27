@@ -1,0 +1,30 @@
+{
+  "config_fingerprint": "fb71e0e0f33a6528a64ea353f270a3c46b07a4fe90026fa996a4dfcb7c1df799",
+  "declaration_count": 4,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "ir_digest": "3257fb92e8c6987c0e5a3f6488820b440e5a21df1b6d662832ff2ff3cad2a204",
+  "ir_version": "1.0",
+  "operation": "typescript-to-go-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "compiler_version": "0.4.0",
+      "id": "go",
+      "kind": "builtin"
+    },
+    "validator": null
+  },
+  "schema_version": 1,
+  "source": "typescript-semantic-ir",
+  "source_fingerprint": "8528322d6aded267979030cc27e42a9520ecca9e5d5aad1ac65fe9ef78b68665",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "go-module"
+    }
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

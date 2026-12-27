@@ -1,0 +1,30 @@
+{
+  "config_fingerprint": "8dd07c7666de6b4ec2e58c84eae7627d2333d6b3b178ab21a7ba526e6be2ecdc",
+  "declaration_count": 6,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "ir_digest": "8486a4aab59154cd6e911cb4cab2b3872c1b817bbfc9fbf817692fb96b5bfafc",
+  "ir_version": "1.0",
+  "operation": "typescript-to-python-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "compiler_version": "0.4.0",
+      "id": "typescript",
+      "kind": "builtin"
+    },
+    "validator": null
+  },
+  "schema_version": 1,
+  "source": "typescript-semantic-ir",
+  "source_fingerprint": "ca06b1ae22447f6f4e4f8ac2cedc20bede0346962baf014d3654fd12c76b4abd",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "python-dataclasses"
+    }
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

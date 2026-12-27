@@ -1,0 +1,67 @@
+{
+  "config_fingerprint": "906fb6443e9fa184052dec8c2f2e5e2aa18f0ff9de5794e6d323805b22b38dc9",
+  "declaration_count": 24,
+  "groups": [
+    {
+      "component_id": "component:.",
+      "files": [
+        "go/pricing.go"
+      ],
+      "frontend_id": "builtin-go",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:go",
+      "language": "go"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "java/Money.java"
+      ],
+      "frontend_id": "builtin-java",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:java",
+      "language": "java"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "javascript/pricing.js"
+      ],
+      "frontend_id": "builtin-javascript",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:javascript",
+      "language": "javascript"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "rust/cart.rs"
+      ],
+      "frontend_id": "builtin-rust",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:rust",
+      "language": "rust"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "typescript/cart.ts"
+      ],
+      "frontend_id": "builtin-typescript",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:typescript",
+      "language": "typescript"
+    }
+  ],
+  "operation": "mixed-source-multi-target",
+  "project_ir_schema_version": 1,
+  "schema_version": 1,
+  "source_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "targets": [
+    {
+      "directory": "python",
+      "id": "python",
+      "target": "python-dataclasses-module"
+    }
+  ]
+}

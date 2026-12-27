@@ -1,0 +1,58 @@
+{
+  "build_status": "not-run",
+  "config_fingerprint": "43a3f958ea2e6a2f78283ce59cc3582b6d48cb1751fd48c26355ae1e4c24129b",
+  "declaration_count": 6,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "operation": "typescript-to-python-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "bundle_sha256": null,
+      "id": "builtin-typescript",
+      "kind": "external",
+      "version": "0.4.0"
+    },
+    "validator": null
+  },
+  "project_inventory": {
+    "artifact": "project-inventory.json",
+    "counts": {
+      "convertible-source": 1,
+      "declarations": 6,
+      "dependencies": 0,
+      "environment-references": 0,
+      "handled-files": 1,
+      "modules": 1,
+      "source": 1
+    },
+    "handled": [
+      "converted 1 source modules (6 declarations) to the selected target backends",
+      "regenerated the target package/module structure"
+    ],
+    "not_handled": [
+      "runtime configuration and environment values were not migrated or validated",
+      "test files were converted as source but no test was executed",
+      "dependencies were not installed",
+      "source lockfiles were not reused"
+    ]
+  },
+  "schema_version": 1,
+  "semantic_ir_schema_version": 1,
+  "source_fingerprint": "909c2fc98953b26dc9cfc8c8d8b1c6beee405a5b99ca596288fcac439cee39c3",
+  "status": "converted",
+  "target": "python-dataclasses",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "python-dataclasses"
+    }
+  ],
+  "test_status": "not-run",
+  "unsupported_features": [
+    "TypeScript constructs outside the supported frontend subset"
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

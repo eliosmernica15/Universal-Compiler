@@ -1,0 +1,9 @@
+[
+  {
+    "code": "partial-module-conversion",
+    "message": "Only declarations representable in the selected target were converted.",
+    "remediation": "Review the frontend support boundary before integration.",
+    "severity": "warning",
+    "stage": "lowering"
+  }
+]

@@ -1,0 +1,417 @@
+{
+  "components": [
+    {
+      "dependencies": [],
+      "id": "component:.",
+      "kind": "repository",
+      "language_groups": [
+        "group:.:c",
+        "group:.:cpp",
+        "group:.:csharp",
+        "group:.:go",
+        "group:.:java",
+        "group:.:javascript",
+        "group:.:kotlin",
+        "group:.:python",
+        "group:.:rust",
+        "group:.:swift",
+        "group:.:typescript"
+      ],
+      "manifest_evidence": [],
+      "name": "src",
+      "parent_id": null,
+      "root": "",
+      "workspace_member": false
+    }
+  ],
+  "contracts": [],
+  "dependencies": [],
+  "diagnostics": [
+    {
+      "code": "pruned-directory",
+      "message": "dependency/build directory `__pycache__` was not scanned",
+      "remediation": null,
+      "severity": "info",
+      "stage": "project-inventory"
+    }
+  ],
+  "files": [
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "c/legacy.c",
+          "value": "c"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "ea0ba7b727e5b6df90c2210cb02775d6cef9c629546b939ca97b9dc9e384dacb",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:c",
+      "id": "file:c/legacy.c",
+      "kind": "identified-only-source",
+      "language": "c",
+      "relative_path": "c/legacy.c",
+      "size_bytes": 48,
+      "translatable": false
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "cpp/legacy.cpp",
+          "value": "cpp"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "b8066c14109dcc40c401560d03c593d5b231a05935e7acf15e97794fed156892",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:cpp",
+      "id": "file:cpp/legacy.cpp",
+      "kind": "identified-only-source",
+      "language": "cpp",
+      "relative_path": "cpp/legacy.cpp",
+      "size_bytes": 94,
+      "translatable": false
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "csharp/Legacy.cs",
+          "value": "cs"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "ed5d02e5ef6ba4e47f5534977ded84eab488a7189e9d36911cf7895e9782c9ee",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:csharp",
+      "id": "file:csharp/Legacy.cs",
+      "kind": "identified-only-source",
+      "language": "csharp",
+      "relative_path": "csharp/Legacy.cs",
+      "size_bytes": 46,
+      "translatable": false
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "go/pricing.go",
+          "value": "go"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "f20323f6c9027f82c3d247cbecd5ffef2f687199e9d4e440af40dc514f436d4e",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:go",
+      "id": "file:go/pricing.go",
+      "kind": "supported-source",
+      "language": "go",
+      "relative_path": "go/pricing.go",
+      "size_bytes": 362,
+      "translatable": true
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "java/Money.java",
+          "value": "java"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "becaa04cf132656ed11755480dece34a59057cc97bf79dbe77ca52d9bee050b2",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:java",
+      "id": "file:java/Money.java",
+      "kind": "supported-source",
+      "language": "java",
+      "relative_path": "java/Money.java",
+      "size_bytes": 541,
+      "translatable": true
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "javascript/pricing.js",
+          "value": "js"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "bcb729ce74c95ac88e369a5f0e87c6565d07e2fa6dc565cbcec2aa17566f1bdd",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:javascript",
+      "id": "file:javascript/pricing.js",
+      "kind": "identified-only-source",
+      "language": "javascript",
+      "relative_path": "javascript/pricing.js",
+      "size_bytes": 640,
+      "translatable": false
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "kotlin/Legacy.kt",
+          "value": "kt"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "5097d8efc234b53736ef5a529b64a0e2453ecbe33f455d3d9699ce5fe7be9588",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:kotlin",
+      "id": "file:kotlin/Legacy.kt",
+      "kind": "identified-only-source",
+      "language": "kotlin",
+      "relative_path": "kotlin/Legacy.kt",
+      "size_bytes": 50,
+      "translatable": false
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "python/inventory.py",
+          "value": "py"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "9f4c41e9668468d652b351d91301e9a7dc9ce0cc1626ccb30a043bb11012ea6a",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:python",
+      "id": "file:python/inventory.py",
+      "kind": "supported-source",
+      "language": "python",
+      "relative_path": "python/inventory.py",
+      "size_bytes": 381,
+      "translatable": true
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "rust/cart.rs",
+          "value": "rs"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "7f948a0948b28084cc6e57f85e28c74e43b5de676986dc3b1dc1e4d4a6bc6ef4",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:rust",
+      "id": "file:rust/cart.rs",
+      "kind": "supported-source",
+      "language": "rust",
+      "relative_path": "rust/cart.rs",
+      "size_bytes": 471,
+      "translatable": true
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "swift/Legacy.swift",
+          "value": "swift"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "53feea239595d0e4b11047771fd13edaae6e88260f7e4b559fe53023fab2b840",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:swift",
+      "id": "file:swift/Legacy.swift",
+      "kind": "identified-only-source",
+      "language": "swift",
+      "relative_path": "swift/Legacy.swift",
+      "size_bytes": 68,
+      "translatable": false
+    },
+    {
+      "classification_evidence": [
+        {
+          "confidence": 65,
+          "kind": "extension",
+          "path": "typescript/cart.ts",
+          "value": "ts"
+        }
+      ],
+      "component_id": "component:.",
+      "content_digest": "4e01ee9f9f245da3a9db3e2efae62ea058c023fb3f7327e5d7eb8c9ee7d4d251",
+      "encoding_status": "utf-8",
+      "group_id": "group:.:typescript",
+      "id": "file:typescript/cart.ts",
+      "kind": "supported-source",
+      "language": "typescript",
+      "relative_path": "typescript/cart.ts",
+      "size_bytes": 640,
+      "translatable": true
+    }
+  ],
+  "fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "language_groups": [
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:c/legacy.c"
+      ],
+      "frontend_status": "IDENTIFIED",
+      "id": "group:.:c",
+      "language": "c",
+      "manifest_roots": [],
+      "semantic_profile": "identified-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:cpp/legacy.cpp"
+      ],
+      "frontend_status": "IDENTIFIED",
+      "id": "group:.:cpp",
+      "language": "cpp",
+      "manifest_roots": [],
+      "semantic_profile": "identified-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:csharp/Legacy.cs"
+      ],
+      "frontend_status": "IDENTIFIED",
+      "id": "group:.:csharp",
+      "language": "csharp",
+      "manifest_roots": [],
+      "semantic_profile": "identified-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:go/pricing.go"
+      ],
+      "frontend_status": "SEMANTIC",
+      "id": "group:.:go",
+      "language": "go",
+      "manifest_roots": [],
+      "semantic_profile": "go-semantic-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:java/Money.java"
+      ],
+      "frontend_status": "SEMANTIC",
+      "id": "group:.:java",
+      "language": "java",
+      "manifest_roots": [],
+      "semantic_profile": "java-semantic-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:javascript/pricing.js"
+      ],
+      "frontend_status": "PARTIAL",
+      "id": "group:.:javascript",
+      "language": "javascript",
+      "manifest_roots": [],
+      "semantic_profile": "javascript-jsdoc-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:kotlin/Legacy.kt"
+      ],
+      "frontend_status": "IDENTIFIED",
+      "id": "group:.:kotlin",
+      "language": "kotlin",
+      "manifest_roots": [],
+      "semantic_profile": "identified-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:python/inventory.py"
+      ],
+      "frontend_status": "SEMANTIC",
+      "id": "group:.:python",
+      "language": "python",
+      "manifest_roots": [],
+      "semantic_profile": "python-semantic-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:rust/cart.rs"
+      ],
+      "frontend_status": "SEMANTIC",
+      "id": "group:.:rust",
+      "language": "rust",
+      "manifest_roots": [],
+      "semantic_profile": "rust-semantic-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:swift/Legacy.swift"
+      ],
+      "frontend_status": "IDENTIFIED",
+      "id": "group:.:swift",
+      "language": "swift",
+      "manifest_roots": [],
+      "semantic_profile": "identified-v1"
+    },
+    {
+      "component_ids": [
+        "component:."
+      ],
+      "files": [
+        "file:typescript/cart.ts"
+      ],
+      "frontend_status": "SEMANTIC",
+      "id": "group:.:typescript",
+      "language": "typescript",
+      "manifest_roots": [],
+      "semantic_profile": "typescript-semantic-v1"
+    }
+  ],
+  "project_graph": {
+    "component_ids": [
+      "component:."
+    ],
+    "edges": []
+  },
+  "project_root": {
+    "name": "src",
+    "path": "//?/C:/Users/Admin/Desktop/Universal-Compiler-main/test/src"
+  },
+  "schema_version": 1
+}

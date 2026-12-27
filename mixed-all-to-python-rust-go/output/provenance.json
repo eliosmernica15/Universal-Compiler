@@ -1,0 +1,87 @@
+{
+  "config_fingerprint": "78c0c9d78e5896c404a53b68a8699b2cb51de726d047c78d35e5934a823211c3",
+  "declaration_count": 28,
+  "groups": [
+    {
+      "component_id": "component:.",
+      "files": [
+        "go/pricing.go"
+      ],
+      "frontend_id": "builtin-go",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:go",
+      "language": "go"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "java/Money.java"
+      ],
+      "frontend_id": "builtin-java",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:java",
+      "language": "java"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "javascript/pricing.js"
+      ],
+      "frontend_id": "builtin-javascript",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:javascript",
+      "language": "javascript"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "python/inventory.py"
+      ],
+      "frontend_id": "builtin-python",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:python",
+      "language": "python"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "rust/cart.rs"
+      ],
+      "frontend_id": "builtin-rust",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:rust",
+      "language": "rust"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "typescript/cart.ts"
+      ],
+      "frontend_id": "builtin-typescript",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:typescript",
+      "language": "typescript"
+    }
+  ],
+  "operation": "mixed-source-multi-target",
+  "project_ir_schema_version": 1,
+  "schema_version": 1,
+  "source_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "targets": [
+    {
+      "directory": "python",
+      "id": "python",
+      "target": "python-dataclasses-module"
+    },
+    {
+      "directory": "rust",
+      "id": "rust",
+      "target": "rust-module"
+    },
+    {
+      "directory": "go",
+      "id": "go",
+      "target": "go-module"
+    }
+  ]
+}

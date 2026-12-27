@@ -1,0 +1,899 @@
+{
+  "build_status": "not-run",
+  "compatibility_matrix": {
+    "allows_full_conversion": true,
+    "blocked_cells": 0,
+    "cells": [
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-go",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "generics",
+          "interfaces",
+          "maps",
+          "multi-value returns",
+          "multiple packages",
+          "imports",
+          "integer division/modulo"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "go",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed functions",
+          "structs",
+          "pointer receivers",
+          "switch",
+          "exceptions via panic"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-go",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "generics",
+          "interfaces",
+          "maps",
+          "multi-value returns",
+          "multiple packages",
+          "imports",
+          "integer division/modulo"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "go",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed functions",
+          "structs",
+          "pointer receivers",
+          "switch",
+          "exceptions via panic"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-go",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "generics",
+          "interfaces",
+          "maps",
+          "multi-value returns",
+          "multiple packages",
+          "imports",
+          "integer division/modulo"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "go",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed functions",
+          "structs",
+          "pointer receivers",
+          "switch",
+          "exceptions via panic"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-java",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "packages",
+          "imports",
+          "generics",
+          "inheritance",
+          "interfaces",
+          "lambdas",
+          "arrays",
+          "null",
+          "exceptions",
+          "overloads"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "java",
+        "status": "PARTIAL",
+        "supported_features": [
+          "classes",
+          "enums",
+          "fields",
+          "constructors",
+          "methods",
+          "static methods",
+          "control flow",
+          "primitives and String"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-java",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "packages",
+          "imports",
+          "generics",
+          "inheritance",
+          "interfaces",
+          "lambdas",
+          "arrays",
+          "null",
+          "exceptions",
+          "overloads"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "java",
+        "status": "PARTIAL",
+        "supported_features": [
+          "classes",
+          "enums",
+          "fields",
+          "constructors",
+          "methods",
+          "static methods",
+          "control flow",
+          "primitives and String"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-java",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "packages",
+          "imports",
+          "generics",
+          "inheritance",
+          "interfaces",
+          "lambdas",
+          "arrays",
+          "null",
+          "exceptions",
+          "overloads"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "java",
+        "status": "PARTIAL",
+        "supported_features": [
+          "classes",
+          "enums",
+          "fields",
+          "constructors",
+          "methods",
+          "static methods",
+          "control flow",
+          "primitives and String"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-javascript",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "untyped JavaScript",
+          "CommonJS require",
+          "@typedef",
+          "dynamic values"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "javascript",
+        "status": "PARTIAL",
+        "supported_features": [
+          "JSDoc-typed functions",
+          "simple arrows",
+          "nullable JSDoc types"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-javascript",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "untyped JavaScript",
+          "CommonJS require",
+          "@typedef",
+          "dynamic values"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "javascript",
+        "status": "PARTIAL",
+        "supported_features": [
+          "JSDoc-typed functions",
+          "simple arrows",
+          "nullable JSDoc types"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-javascript",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "untyped JavaScript",
+          "CommonJS require",
+          "@typedef",
+          "dynamic values"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "javascript",
+        "status": "PARTIAL",
+        "supported_features": [
+          "JSDoc-typed functions",
+          "simple arrows",
+          "nullable JSDoc types"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-python",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "dynamic imports",
+          "decorators beyond dataclass",
+          "defaults",
+          "*args/**kwargs",
+          "comprehensions",
+          "generators",
+          "untyped parameters"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "python",
+        "status": "PARTIAL",
+        "supported_features": [
+          "modules",
+          "relative imports",
+          "typed functions",
+          "classes",
+          "dataclasses",
+          "enums",
+          "Protocol",
+          "TypeVar/Generic",
+          "control flow",
+          "literal match"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-python",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "dynamic imports",
+          "decorators beyond dataclass",
+          "defaults",
+          "*args/**kwargs",
+          "comprehensions",
+          "generators",
+          "untyped parameters"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "python",
+        "status": "PARTIAL",
+        "supported_features": [
+          "modules",
+          "relative imports",
+          "typed functions",
+          "classes",
+          "dataclasses",
+          "enums",
+          "Protocol",
+          "TypeVar/Generic",
+          "control flow",
+          "literal match"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-python",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "dynamic imports",
+          "decorators beyond dataclass",
+          "defaults",
+          "*args/**kwargs",
+          "comprehensions",
+          "generators",
+          "untyped parameters"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "python",
+        "status": "PARTIAL",
+        "supported_features": [
+          "modules",
+          "relative imports",
+          "typed functions",
+          "classes",
+          "dataclasses",
+          "enums",
+          "Protocol",
+          "TypeVar/Generic",
+          "control flow",
+          "literal match"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-rust",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "macros",
+          "generics",
+          "traits and impl blocks",
+          "lifetimes and references beyond &str parameters",
+          "closures",
+          "async and unsafe",
+          "attributes (including #[derive])",
+          "match",
+          "indexing and slicing",
+          "casts",
+          "const/static items",
+          "modules and imports"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "rust",
+        "status": "PARTIAL",
+        "supported_features": [
+          "named-field structs",
+          "unit enums",
+          "type aliases",
+          "typed free functions",
+          "&str parameters",
+          "Vec<T> and Option<T>",
+          "control flow",
+          "struct literals"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-rust",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "macros",
+          "generics",
+          "traits and impl blocks",
+          "lifetimes and references beyond &str parameters",
+          "closures",
+          "async and unsafe",
+          "attributes (including #[derive])",
+          "match",
+          "indexing and slicing",
+          "casts",
+          "const/static items",
+          "modules and imports"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "rust",
+        "status": "PARTIAL",
+        "supported_features": [
+          "named-field structs",
+          "unit enums",
+          "type aliases",
+          "typed free functions",
+          "&str parameters",
+          "Vec<T> and Option<T>",
+          "control flow",
+          "struct literals"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-rust",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "macros",
+          "generics",
+          "traits and impl blocks",
+          "lifetimes and references beyond &str parameters",
+          "closures",
+          "async and unsafe",
+          "attributes (including #[derive])",
+          "match",
+          "indexing and slicing",
+          "casts",
+          "const/static items",
+          "modules and imports"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "rust",
+        "status": "PARTIAL",
+        "supported_features": [
+          "named-field structs",
+          "unit enums",
+          "type aliases",
+          "typed free functions",
+          "&str parameters",
+          "Vec<T> and Option<T>",
+          "control flow",
+          "struct literals"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-typescript",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "any",
+          "decorators",
+          "dynamic imports",
+          "mixed data+method interfaces",
+          "switch fallthrough"
+        ],
+        "output_directory": "python",
+        "output_id": "python",
+        "source_language": "typescript",
+        "status": "PARTIAL",
+        "supported_features": [
+          "interfaces",
+          "aliases",
+          "enums",
+          "classes",
+          "generics",
+          "typed functions",
+          "control flow",
+          "relative imports",
+          "async",
+          "exceptions"
+        ],
+        "target_id": "python-dataclasses-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-typescript",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "any",
+          "decorators",
+          "dynamic imports",
+          "mixed data+method interfaces",
+          "switch fallthrough"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "typescript",
+        "status": "PARTIAL",
+        "supported_features": [
+          "interfaces",
+          "aliases",
+          "enums",
+          "classes",
+          "generics",
+          "typed functions",
+          "control flow",
+          "relative imports",
+          "async",
+          "exceptions"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
+        "frontend_id": "builtin-typescript",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "any",
+          "decorators",
+          "dynamic imports",
+          "mixed data+method interfaces",
+          "switch fallthrough"
+        ],
+        "output_directory": "go",
+        "output_id": "go",
+        "source_language": "typescript",
+        "status": "PARTIAL",
+        "supported_features": [
+          "interfaces",
+          "aliases",
+          "enums",
+          "classes",
+          "generics",
+          "typed functions",
+          "control flow",
+          "relative imports",
+          "async",
+          "exceptions"
+        ],
+        "target_id": "go-module",
+        "tested_pair": true
+      }
+    ],
+    "frontend_catalog": [
+      {
+        "canonical": "typescript",
+        "conformance_suite": "frontend_properties, ts_behavior, ts_async, ts_nullable",
+        "display_name": "TypeScript / TSX semantic frontend",
+        "extensions": [
+          "ts",
+          "tsx"
+        ],
+        "frontend_id": "builtin-typescript",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "any",
+          "decorators",
+          "dynamic imports",
+          "mixed data+method interfaces",
+          "switch fallthrough"
+        ],
+        "language_id": "typescript",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-typescript 0.23",
+        "parser_license": "MIT",
+        "semantic_profile": "typescript-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "interfaces",
+          "aliases",
+          "enums",
+          "classes",
+          "generics",
+          "typed functions",
+          "control flow",
+          "relative imports",
+          "async",
+          "exceptions"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": true
+      },
+      {
+        "canonical": "javascript",
+        "conformance_suite": "frontend_properties, js_frontend, ts_nullable",
+        "display_name": "JavaScript (JSDoc-typed) frontend",
+        "extensions": [
+          "js",
+          "jsx",
+          "mjs",
+          "cjs"
+        ],
+        "frontend_id": "builtin-javascript",
+        "inventory_status": "PARTIAL",
+        "known_unsupported": [
+          "untyped JavaScript",
+          "CommonJS require",
+          "@typedef",
+          "dynamic values"
+        ],
+        "language_id": "javascript",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-typescript 0.23 (JSDoc normalization)",
+        "parser_license": "MIT",
+        "semantic_profile": "javascript-jsdoc-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "JSDoc-typed functions",
+          "simple arrows",
+          "nullable JSDoc types"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": true
+      },
+      {
+        "canonical": "python",
+        "conformance_suite": "frontend_properties, behavior, python_multipackage",
+        "display_name": "Python semantic frontend",
+        "extensions": [
+          "py"
+        ],
+        "frontend_id": "builtin-python",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "dynamic imports",
+          "decorators beyond dataclass",
+          "defaults",
+          "*args/**kwargs",
+          "comprehensions",
+          "generators",
+          "untyped parameters"
+        ],
+        "language_id": "python",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-python 0.25",
+        "parser_license": "MIT",
+        "semantic_profile": "python-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "modules",
+          "relative imports",
+          "typed functions",
+          "classes",
+          "dataclasses",
+          "enums",
+          "Protocol",
+          "TypeVar/Generic",
+          "control flow",
+          "literal match"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": true
+      },
+      {
+        "canonical": "go",
+        "conformance_suite": "frontend_properties, go_frontend, go_backend",
+        "display_name": "Go semantic frontend",
+        "extensions": [
+          "go"
+        ],
+        "frontend_id": "builtin-go",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "generics",
+          "interfaces",
+          "maps",
+          "multi-value returns",
+          "multiple packages",
+          "imports",
+          "integer division/modulo"
+        ],
+        "language_id": "go",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-go 0.25",
+        "parser_license": "MIT",
+        "semantic_profile": "go-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed functions",
+          "structs",
+          "pointer receivers",
+          "switch",
+          "exceptions via panic"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": false
+      },
+      {
+        "canonical": "java",
+        "conformance_suite": "frontend_properties, java_frontend",
+        "display_name": "Java semantic frontend",
+        "extensions": [
+          "java"
+        ],
+        "frontend_id": "builtin-java",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "packages",
+          "imports",
+          "generics",
+          "inheritance",
+          "interfaces",
+          "lambdas",
+          "arrays",
+          "null",
+          "exceptions",
+          "overloads"
+        ],
+        "language_id": "java",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-java 0.23",
+        "parser_license": "MIT",
+        "semantic_profile": "java-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "classes",
+          "enums",
+          "fields",
+          "constructors",
+          "methods",
+          "static methods",
+          "control flow",
+          "primitives and String"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": false
+      },
+      {
+        "canonical": "rust",
+        "conformance_suite": "frontend_properties, rust_frontend",
+        "display_name": "Rust semantic frontend",
+        "extensions": [
+          "rs"
+        ],
+        "frontend_id": "builtin-rust",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "macros",
+          "generics",
+          "traits and impl blocks",
+          "lifetimes and references beyond &str parameters",
+          "closures",
+          "async and unsafe",
+          "attributes (including #[derive])",
+          "match",
+          "indexing and slicing",
+          "casts",
+          "const/static items",
+          "modules and imports"
+        ],
+        "language_id": "rust",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-rust 0.24",
+        "parser_license": "MIT",
+        "semantic_profile": "rust-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "named-field structs",
+          "unit enums",
+          "type aliases",
+          "typed free functions",
+          "&str parameters",
+          "Vec<T> and Option<T>",
+          "control flow",
+          "struct literals"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": false
+      }
+    ],
+    "inventory_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+    "outputs": [
+      "python",
+      "rust",
+      "go"
+    ],
+    "schema_version": 1,
+    "selected_components": [
+      "component:."
+    ],
+    "selected_languages": [
+      "go",
+      "java",
+      "javascript",
+      "python",
+      "rust",
+      "typescript"
+    ],
+    "unsupported_policy": "fail"
+  },
+  "config_fingerprint": "78c0c9d78e5896c404a53b68a8699b2cb51de726d047c78d35e5934a823211c3",
+  "declaration_count": 28,
+  "groups": [
+    {
+      "component_id": "component:.",
+      "files": [
+        "go/pricing.go"
+      ],
+      "frontend_id": "builtin-go",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:go",
+      "language": "go"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "java/Money.java"
+      ],
+      "frontend_id": "builtin-java",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:java",
+      "language": "java"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "javascript/pricing.js"
+      ],
+      "frontend_id": "builtin-javascript",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:javascript",
+      "language": "javascript"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "python/inventory.py"
+      ],
+      "frontend_id": "builtin-python",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:python",
+      "language": "python"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "rust/cart.rs"
+      ],
+      "frontend_id": "builtin-rust",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:rust",
+      "language": "rust"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "typescript/cart.ts"
+      ],
+      "frontend_id": "builtin-typescript",
+      "frontend_version": "0.4.0",
+      "group_id": "group:.:typescript",
+      "language": "typescript"
+    }
+  ],
+  "operation": "mixed-source-multi-target",
+  "schema_version": 1,
+  "source_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "status": "converted",
+  "targets": [
+    {
+      "directory": "python",
+      "id": "python",
+      "target": "python-dataclasses-module"
+    },
+    {
+      "directory": "rust",
+      "id": "rust",
+      "target": "rust-module"
+    },
+    {
+      "directory": "go",
+      "id": "go",
+      "target": "go-module"
+    }
+  ],
+  "test_status": "not-run",
+  "unsupported_features": [
+    "cross-language calls are preserved as separate subprojects, not merged"
+  ]
+}

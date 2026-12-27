@@ -1,0 +1,30 @@
+{
+  "config_fingerprint": "ca1bd6aa37d8d7260a9c29e8fcbf8fd93765a67da624117b9d96da798fd46bba",
+  "declaration_count": 4,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "ir_digest": "3257fb92e8c6987c0e5a3f6488820b440e5a21df1b6d662832ff2ff3cad2a204",
+  "ir_version": "1.0",
+  "operation": "typescript-to-python-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "compiler_version": "0.4.0",
+      "id": "go",
+      "kind": "builtin"
+    },
+    "validator": null
+  },
+  "schema_version": 1,
+  "source": "typescript-semantic-ir",
+  "source_fingerprint": "8528322d6aded267979030cc27e42a9520ecca9e5d5aad1ac65fe9ef78b68665",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "python-dataclasses"
+    }
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

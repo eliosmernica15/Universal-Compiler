@@ -1,0 +1,30 @@
+{
+  "config_fingerprint": "c96c4c16f28768088c1343371f5861ee391bac6ebbf21b66ceff6a8c6894aafc",
+  "declaration_count": 5,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "ir_digest": "7596a422e83c2c1554940eee76484625b90d6283a5ec3659b34677b852303c11",
+  "ir_version": "1.0",
+  "operation": "typescript-to-rust-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "compiler_version": "0.4.0",
+      "id": "rust",
+      "kind": "builtin"
+    },
+    "validator": null
+  },
+  "schema_version": 1,
+  "source": "typescript-semantic-ir",
+  "source_fingerprint": "1446b90bcf2baf94d664076d8b6bf2dc6af843bff44f4372fee5aeafeec8ed3f",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "rust-module"
+    }
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

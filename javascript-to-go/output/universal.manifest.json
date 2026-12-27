@@ -1,0 +1,58 @@
+{
+  "build_status": "not-run",
+  "config_fingerprint": "fc1a0d10f4b66821ed75ac3c07d15ae6bf83ee9d2e3b6e28f0afbe3a7711667b",
+  "declaration_count": 4,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "operation": "typescript-to-go-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "bundle_sha256": null,
+      "id": "builtin-javascript",
+      "kind": "external",
+      "version": "0.4.0"
+    },
+    "validator": null
+  },
+  "project_inventory": {
+    "artifact": "project-inventory.json",
+    "counts": {
+      "convertible-source": 1,
+      "declarations": 4,
+      "dependencies": 0,
+      "environment-references": 0,
+      "handled-files": 1,
+      "modules": 1,
+      "source": 1
+    },
+    "handled": [
+      "converted 1 source modules (4 declarations) to the selected target backends",
+      "regenerated the target package/module structure"
+    ],
+    "not_handled": [
+      "runtime configuration and environment values were not migrated or validated",
+      "test files were converted as source but no test was executed",
+      "dependencies were not installed",
+      "source lockfiles were not reused"
+    ]
+  },
+  "schema_version": 1,
+  "semantic_ir_schema_version": 1,
+  "source_fingerprint": "f40b700a50cf0d1631d7c31bd9ba3c030969cedf0acca3bfa2336ec2bd2ae455",
+  "status": "converted",
+  "target": "go-module",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "go-module"
+    }
+  ],
+  "test_status": "not-run",
+  "unsupported_features": [
+    "TypeScript constructs outside the supported frontend subset"
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}

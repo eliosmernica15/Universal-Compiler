@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "project_kind": "package",
+  "nested_project_boundaries": [],
+  "workspace_manifests": [],
+  "workspace_members": [],
+  "module_graph": [
+    {
+      "module": "cart.rs",
+      "declarations": 5,
+      "imports": []
+    }
+  ],
+  "entry_points": [],
+  "dependency_graph": {
+    "direct_dependencies": [],
+    "workspace_members": [],
+    "manifests": [],
+    "local_edges": [],
+    "cycles": [],
+    "resolved": [],
+    "unsupported": [],
+    "details": {
+      "cycles": [],
+      "dependencies": [],
+      "dependency_edges": [],
+      "local_edges": [],
+      "manifests": [],
+      "packages": [],
+      "schema_version": 1,
+      "unsupported": []
+    }
+  },
+  "application_roles": [
+    "library"
+  ],
+  "files": [
+    {
+      "path": "cart.rs",
+      "kind": "source",
+      "disposition": "convertible-source",
+      "handled": true,
+      "reason": "converted to the selected target backends"
+    }
+  ],
+  "assets_and_resources": [],
+  "configuration_files": [],
+  "environment_references": [],
+  "test_files": [],
+  "build_and_packaging_files": [],
+  "framework_architecture": [],
+  "external_api_contracts": [],
+  "counts": {
+    "convertible-source": 1,
+    "declarations": 5,
+    "dependencies": 0,
+    "environment-references": 0,
+    "handled-files": 1,
+    "modules": 1,
+    "source": 1
+  },
+  "handled": [
+    "converted 1 source modules (5 declarations) to the selected target backends",
+    "regenerated the target package/module structure"
+  ],
+  "not_handled": [
+    "runtime configuration and environment values were not migrated or validated",
+    "test files were converted as source but no test was executed",
+    "dependencies were not installed",
+    "source lockfiles were not reused"
+  ]
+}

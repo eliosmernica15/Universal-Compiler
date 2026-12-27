@@ -1,0 +1,31 @@
+{
+  "config_fingerprint": "5e13ac376107391e36ce4caa812d0c80625d3c2d70de2cc95259da0e552e8e53",
+  "declaration_count": 5,
+  "dependency_mappings": [],
+  "dependency_resolver": null,
+  "ir_digest": "9ff3ba65fef16acdb3715d3f45f6e58eee696d34d2586c2be3f77b47fe84a1d6",
+  "ir_version": "1.0",
+  "operation": "typescript-to-python-module",
+  "plugins": {
+    "backend": null,
+    "dependency_resolver": null,
+    "frontend": {
+      "bundle_sha256": null,
+      "id": "builtin-java",
+      "kind": "external",
+      "version": "0.4.0"
+    },
+    "validator": null
+  },
+  "schema_version": 1,
+  "source": "typescript-semantic-ir",
+  "source_fingerprint": "d862a785d5d0774a4262aec2257b99f18cc69c02af1af7409a2b05bb4344ec1c",
+  "targets": [
+    {
+      "role": "backend",
+      "target": "python-dataclasses"
+    }
+  ],
+  "validation_status": "not-run",
+  "validator": null
+}
