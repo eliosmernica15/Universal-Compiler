@@ -113,6 +113,93 @@ What a signature proves: the signature was produced by the private key matching 
 
 `validator.validate` runs after generation and before publication with at most 512 staged files, 1 MiB per file and 8 MiB total, sent as read-only content over the protocol. Validators never receive a writable output path. The host rejects paths that are not in the staged set, unknown severities or statuses, malformed codes/messages, zero line/column values, and more than 256 diagnostics. Publication policy is the host's: `status = failed`, any `error`-severity finding, or any finding with `blocks_publication = true` blocks publication, so a plugin cannot downgrade an error by clearing the flag. Warnings without the flag may be published and are recorded in the result, manifest, provenance, diagnostics and report. A blocked conversion returns an error before the destination is created and its staging directory is removed.
 
+### Scoped frontends and confined backends (multi-source / multi-target)
+
+Two additive, backwards-compatible protocol extensions support one selected
+source component/group per frontend dispatch and one confined target output
+per backend dispatch. Neither changes the frame (`id`/`method`/`params`/
+`result`), the versions, or the trust distinction: native plugins stay
+**TRUSTED/UNSANDBOXED** and WASI plugins stay **SANDBOXED** while hosted by
+wasmtime; the new fields carry data and paths, never filesystem grants.
+
+`frontend.parse` params may carry optional top-level scope fields identifying
+the selected component/language group the sent files belong to. A nested
+`"scope"` object with the same fields is also accepted by the runtime helper:
+
+```json
+{
+  "files": [{"path": "src/models.py", "contents": "class User: pass\n"}],
+  "component_id": "payments",
+  "group_id": "payments-python",
+  "language_id": "python",
+  "semantic_profile": "python-3.11"
+}
+```
+
+A scoped-aware frontend answers with the usual `ir` plus an optional nested
+`scope` echo and a top-level `consumed_files` claim listing exactly the sent
+relative paths it consumed:
+
+```json
+{
+  "ir": { "metadata": {}, "modules": [] },
+  "scope": {"component_id": "payments", "language_id": "python"},
+  "consumed_files": ["src/models.py"],
+  "diagnostics": [], "features": [], "capabilities": ["frontend.parse"]
+}
+```
+
+`backend.generate` params may carry optional `output_id` (the stable id of the
+single target output) and `output_directory` (the safe relative directory,
+under the staged output root, that this output's files must stay under):
+
+```json
+{"ir": {}, "target": "acme-rust-backend", "output_id": "rust", "output_directory": "out/rust"}
+```
+
+The confined backend result keeps the legacy `files` shape (generated paths
+include the output directory prefix) and may echo `output_id` /
+`output_directory` at the top level:
+
+```json
+{"files": [{"relative_path": "out/rust/src/lib.rs", "contents": "..."}],
+ "output_id": "rust", "output_directory": "out/rust"}
+```
+
+Host validation (`universal-plugin-api`, re-exported and adapted for the wire
+by `universal-plugin-runtime`):
+
+- `validate_frontend_consumed_files(sent_paths, consumed)` rejects consumed
+  paths that are unsafe, duplicated, colliding case-insensitively, or not
+  exactly a sent path (a case-insensitive alias is rejected as not sent).
+  Sent files left unclaimed are returned in the report's `unconsumed` list —
+  reported, not silently OK; `ensure_complete()` rejects partial consumption.
+- `validate_backend_output_confined(output_directory, files)` rejects unsafe
+  output directories and any generated path that is not strictly under the
+  output directory (segment-wise, case-insensitive), any duplicate or
+  case-colliding path after re-rooting, and files over the count/size bounds
+  (1024 files, 1 MiB per file, 8 MiB total). It returns the files re-rooted
+  relative to the output directory. `output_directory = "."` confines files
+  to the output root.
+- Scope fields and `output_id` must be 1–128 byte tokens without whitespace,
+  path separators, drive prefixes or control characters
+  (`FrontendScope::validate`, `validate_backend_output_id`).
+
+Compatibility: every new field is optional. An old plugin that ignores scope
+fields and sends no `consumed_files` keeps working (the runtime helpers
+return `None` for an absent claim); an old host that reads only `ir`/`files`
+tolerates the additive result fields. The CLI adapters in
+`apps/universal-cli/src/main.rs` (`PluginFrontend::parse`,
+`PluginBackend::generate`) currently send the legacy shapes and read only
+`ir`/`files`; sending scope/output fields there is orchestrator follow-up
+once the application traits carry component/output context (the runtime
+builders `frontend_parse_params`/`backend_generate_params` and the validators
+above are the exact helpers to call). The fixture plugin implements scoped
+echo, an unsent-file claim (`UNIVERSAL_CLAIM_UNSENT` content), partial
+consumption (`UNIVERSAL_CONSUMED_PARTIAL`), an output-escaping backend
+(`escape-output` target) and a case-colliding backend (`collision-output`
+target); runtime tests prove the host helpers reject each bad shape.
+
 ## Provider kinds (framework frontend, build provider, formatter provider)
 
 These three kinds are **not dispatched at runtime**. Their manifests can be

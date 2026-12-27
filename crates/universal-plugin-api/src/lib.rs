@@ -387,6 +387,192 @@ pub fn validate_generated_files(files: &[GeneratedFile]) -> Result<(), PluginErr
     Ok(())
 }
 
+/// Validate a safe relative backend output directory (`.` means the output
+/// root itself). The directory names where one target's files belong; it is
+/// data only and grants no filesystem access.
+pub fn validate_backend_output_directory(output_directory: &str) -> Result<(), PluginError> {
+    validate_relative_path(output_directory, true).map_err(|_| {
+        PluginError::InvalidInput(format!(
+            "backend output directory is not a safe relative path: {output_directory:?}"
+        ))
+    })
+}
+
+/// Validate a scoped identifier carried by the dynamic plugin protocol
+/// (frontend scope fields and backend `output_id`): a short, single token
+/// with no whitespace, path separators, drive prefixes or control characters.
+fn validate_scoped_identifier(field: &str, value: &str) -> Result<(), PluginError> {
+    if value.is_empty()
+        || value.len() > MAX_SCOPED_IDENTIFIER_BYTES
+        || value.contains(['/', '\\', ':', '\0'])
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(PluginError::InvalidInput(format!(
+            "{field} must be a 1-{MAX_SCOPED_IDENTIFIER_BYTES}-byte token without whitespace, path separators or control characters: {value:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a backend `output_id` sent in `backend.generate` params: the
+/// stable identifier of the single target output being generated.
+pub fn validate_backend_output_id(output_id: &str) -> Result<(), PluginError> {
+    validate_scoped_identifier("output_id", output_id)
+}
+
+/// Outcome of [`validate_frontend_consumed_files`]: the files the frontend
+/// claimed to consume, and the sent files it did not claim. Unconsumed files
+/// are reported rather than treated as success; call
+/// [`FrontendConsumedFiles::ensure_complete`] when a dispatch must account
+/// for every sent file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontendConsumedFiles {
+    pub consumed: Vec<String>,
+    pub unconsumed: Vec<String>,
+}
+
+impl FrontendConsumedFiles {
+    /// True when every sent file was claimed as consumed.
+    pub fn is_complete(&self) -> bool {
+        self.unconsumed.is_empty()
+    }
+
+    /// Reject the dispatch when any sent file was left unconsumed.
+    pub fn ensure_complete(&self) -> Result<(), PluginError> {
+        if self.unconsumed.is_empty() {
+            return Ok(());
+        }
+        Err(PluginError::InvalidInput(format!(
+            "frontend did not consume every sent file; unconsumed: {:?}",
+            self.unconsumed
+        )))
+    }
+}
+
+/// Validate a frontend plugin's `consumed_files` claim against the exact
+/// paths the host sent in one scoped `frontend.parse` dispatch.
+///
+/// Every consumed path must be a safe relative path, must match a sent path
+/// exactly (a case-insensitive alias is rejected as a path that was not
+/// sent), and must not be duplicated. Sent files the frontend did not claim
+/// are returned in [`FrontendConsumedFiles::unconsumed`] instead of being
+/// silently accepted.
+pub fn validate_frontend_consumed_files(
+    sent_paths: &[String],
+    consumed: &[String],
+) -> Result<FrontendConsumedFiles, PluginError> {
+    if sent_paths.len() > MAX_FRONTEND_FILES {
+        return Err(PluginError::InvalidInput(format!(
+            "frontend dispatch sent more than {MAX_FRONTEND_FILES} files"
+        )));
+    }
+    let mut sent_exact = std::collections::BTreeSet::new();
+    let mut sent_keys = std::collections::BTreeSet::new();
+    for path in sent_paths {
+        validate_relative_path(path, false)?;
+        if !sent_keys.insert(path_collision_key(path)) {
+            return Err(PluginError::InvalidInput(format!(
+                "sent paths collide on a case-insensitive filesystem: {path:?}"
+            )));
+        }
+        sent_exact.insert(path.clone());
+    }
+    let mut claimed_exact = std::collections::BTreeSet::new();
+    let mut claimed_keys = std::collections::BTreeSet::new();
+    for path in consumed {
+        validate_relative_path(path, false)?;
+        if !claimed_keys.insert(path_collision_key(path)) {
+            return Err(PluginError::InvalidInput(format!(
+                "frontend claimed a consumed file twice: {path:?}"
+            )));
+        }
+        if !sent_exact.contains(path) {
+            return Err(PluginError::InvalidInput(format!(
+                "frontend claimed a consumed file that was not sent: {path:?}"
+            )));
+        }
+        claimed_exact.insert(path.clone());
+    }
+    let unconsumed = sent_paths
+        .iter()
+        .filter(|path| !claimed_exact.contains(*path))
+        .cloned()
+        .collect();
+    Ok(FrontendConsumedFiles {
+        consumed: consumed.to_vec(),
+        unconsumed,
+    })
+}
+
+/// Validate generated files returned for one backend `output_directory` and
+/// return them re-rooted relative to that directory.
+///
+/// Every generated path must pass [`GeneratedFile::validate_path`], must lie
+/// strictly under `output_directory` (compared segment by segment,
+/// case-insensitively, so `Backend/x` is under `backend` on a
+/// case-insensitive filesystem), and must not collide with another returned
+/// path after re-rooting. File counts and sizes are bounded by
+/// [`MAX_BACKEND_OUTPUT_FILES`], [`MAX_BACKEND_OUTPUT_FILE_BYTES`] and
+/// [`MAX_BACKEND_OUTPUT_TOTAL_BYTES`]. `output_directory = "."` confines
+/// files to the output root itself.
+pub fn validate_backend_output_confined(
+    output_directory: &str,
+    files: &[GeneratedFile],
+) -> Result<Vec<GeneratedFile>, PluginError> {
+    validate_backend_output_directory(output_directory)?;
+    if files.len() > MAX_BACKEND_OUTPUT_FILES {
+        return Err(PluginError::InvalidInput(format!(
+            "backend generated more than {MAX_BACKEND_OUTPUT_FILES} files"
+        )));
+    }
+    let output_segments: Vec<String> = if output_directory == "." {
+        Vec::new()
+    } else {
+        output_directory
+            .split(['/', '\\'])
+            .map(path_collision_key)
+            .collect()
+    };
+    let mut total_bytes = 0usize;
+    let mut confined = Vec::with_capacity(files.len());
+    for file in files {
+        file.validate_path()?;
+        if file.contents.len() > MAX_BACKEND_OUTPUT_FILE_BYTES {
+            return Err(PluginError::InvalidInput(format!(
+                "generated file exceeds the {MAX_BACKEND_OUTPUT_FILE_BYTES}-byte limit: {:?}",
+                file.relative_path
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(file.contents.len());
+        if total_bytes > MAX_BACKEND_OUTPUT_TOTAL_BYTES {
+            return Err(PluginError::InvalidInput(format!(
+                "generated files exceed the {MAX_BACKEND_OUTPUT_TOTAL_BYTES}-byte total limit"
+            )));
+        }
+        let segments: Vec<&str> = file.relative_path.split(['/', '\\']).collect();
+        let under_output = segments.len() > output_segments.len()
+            && segments
+                .iter()
+                .take(output_segments.len())
+                .zip(output_segments.iter())
+                .all(|(segment, output)| path_collision_key(segment) == *output);
+        if !under_output {
+            return Err(PluginError::InvalidInput(format!(
+                "generated file is outside its output directory {output_directory:?}: {:?}",
+                file.relative_path
+            )));
+        }
+        confined.push(GeneratedFile {
+            relative_path: segments[output_segments.len()..].join("/"),
+            contents: file.contents.clone(),
+        });
+    }
+    validate_generated_files(&confined)?;
+    Ok(confined)
+}
+
 /// Conservative key for the case-insensitive, separator-insensitive comparison
 /// performed by NTFS and the default macOS filesystem. Unicode uppercase is an
 /// over-approximation of the platform case table, so it can reject a pair that
@@ -394,6 +580,20 @@ pub fn validate_generated_files(files: &[GeneratedFile]) -> Result<(), PluginErr
 fn path_collision_key(path: &str) -> String {
     path.replace('\\', "/").to_uppercase()
 }
+
+/// Maximum length of one scoped-frontend identifier (`component_id`,
+/// `group_id`, `language_id`, `semantic_profile`) or backend `output_id`.
+pub const MAX_SCOPED_IDENTIFIER_BYTES: usize = 128;
+/// Maximum number of files in one scoped frontend dispatch.
+pub const MAX_FRONTEND_FILES: usize = 4096;
+/// Maximum number of files one confined backend dispatch may return.
+pub const MAX_BACKEND_OUTPUT_FILES: usize = 1024;
+/// Maximum size of one generated file accepted by
+/// [`validate_backend_output_confined`].
+pub const MAX_BACKEND_OUTPUT_FILE_BYTES: usize = 1024 * 1024;
+/// Maximum combined size of all generated files accepted by
+/// [`validate_backend_output_confined`].
+pub const MAX_BACKEND_OUTPUT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 const MAX_RELATIVE_PATH_BYTES: usize = 4096;
 
@@ -469,6 +669,149 @@ pub fn validate_project_snapshot(snapshot: &ProjectSnapshot) -> Result<(), Plugi
         }
     }
     Ok(())
+}
+
+/// Optional scope of one `frontend.parse` dispatch in the dynamic plugin
+/// protocol, identifying the selected source component/language group the
+/// sent files belong to.
+///
+/// Every field is optional and additive: a host that knows no scope sends
+/// none (the pre-multi-source request shape), and a plugin that does not
+/// understand scope ignores the fields. A field that is present must be a
+/// valid scoped identifier (see [`FrontendScope::validate`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontendScope {
+    pub component_id: Option<String>,
+    pub group_id: Option<String>,
+    pub language_id: Option<String>,
+    pub semantic_profile: Option<String>,
+}
+
+impl FrontendScope {
+    /// True when no scope field is present (the legacy unscoped dispatch).
+    pub fn is_empty(&self) -> bool {
+        self.component_id.is_none()
+            && self.group_id.is_none()
+            && self.language_id.is_none()
+            && self.semantic_profile.is_none()
+    }
+
+    /// Validate every present field as a single scoped identifier token.
+    pub fn validate(&self) -> Result<(), PluginError> {
+        for (field, value) in [
+            ("component_id", &self.component_id),
+            ("group_id", &self.group_id),
+            ("language_id", &self.language_id),
+            ("semantic_profile", &self.semantic_profile),
+        ] {
+            if let Some(value) = value {
+                validate_scoped_identifier(field, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for FrontendScope {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let present = [
+            &self.component_id,
+            &self.group_id,
+            &self.language_id,
+            &self.semantic_profile,
+        ]
+        .iter()
+        .filter(|value| value.is_some())
+        .count();
+        let mut state = serializer.serialize_struct("FrontendScope", present)?;
+        if let Some(value) = &self.component_id {
+            state.serialize_field("component_id", value)?;
+        }
+        if let Some(value) = &self.group_id {
+            state.serialize_field("group_id", value)?;
+        }
+        if let Some(value) = &self.language_id {
+            state.serialize_field("language_id", value)?;
+        }
+        if let Some(value) = &self.semantic_profile {
+            state.serialize_field("semantic_profile", value)?;
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for FrontendScope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ScopeVisitor;
+
+        const FIELDS: &[&str] = &[
+            "component_id",
+            "group_id",
+            "language_id",
+            "semantic_profile",
+        ];
+
+        impl<'de> Visitor<'de> for ScopeVisitor {
+            type Value = FrontendScope;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a frontend scope object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<FrontendScope, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut component_id: Option<Option<String>> = None;
+                let mut group_id: Option<Option<String>> = None;
+                let mut language_id: Option<Option<String>> = None;
+                let mut semantic_profile: Option<Option<String>> = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "component_id" => {
+                            if component_id.is_some() {
+                                return Err(A::Error::duplicate_field("component_id"));
+                            }
+                            component_id = Some(map.next_value()?);
+                        }
+                        "group_id" => {
+                            if group_id.is_some() {
+                                return Err(A::Error::duplicate_field("group_id"));
+                            }
+                            group_id = Some(map.next_value()?);
+                        }
+                        "language_id" => {
+                            if language_id.is_some() {
+                                return Err(A::Error::duplicate_field("language_id"));
+                            }
+                            language_id = Some(map.next_value()?);
+                        }
+                        "semantic_profile" => {
+                            if semantic_profile.is_some() {
+                                return Err(A::Error::duplicate_field("semantic_profile"));
+                            }
+                            semantic_profile = Some(map.next_value()?);
+                        }
+                        other => return Err(A::Error::unknown_field(other, FIELDS)),
+                    }
+                }
+                Ok(FrontendScope {
+                    component_id: component_id.flatten(),
+                    group_id: group_id.flatten(),
+                    language_id: language_id.flatten(),
+                    semantic_profile: semantic_profile.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("FrontendScope", FIELDS, ScopeVisitor)
+    }
 }
 
 pub trait LanguageFrontend: Plugin {
@@ -897,6 +1240,186 @@ mod tests {
             r#"{"algorithm":"ed25519","key_id":"aa","public_key":"bb","signature":"cc","extra":1}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn frontend_scope_round_trips_and_rejects_invalid_identifiers() {
+        let scope = FrontendScope {
+            component_id: Some("payments".to_string()),
+            group_id: Some("payments-python".to_string()),
+            language_id: Some("python".to_string()),
+            semantic_profile: Some("python-3.11".to_string()),
+        };
+        scope.validate().unwrap();
+        let json = serde_json::to_value(&scope).unwrap();
+        assert_eq!(json["component_id"], "payments");
+        assert_eq!(json["semantic_profile"], "python-3.11");
+        let parsed: FrontendScope = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, scope);
+
+        // Absent fields stay absent on the wire and in the value.
+        let empty = FrontendScope::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), serde_json::json!({}));
+        let parsed: FrontendScope = serde_json::from_str("{}").unwrap();
+        assert!(parsed.is_empty());
+
+        // Unknown fields are rejected instead of ignored.
+        assert!(serde_json::from_str::<FrontendScope>(r#"{"component":"x"}"#).is_err());
+
+        for invalid in [
+            FrontendScope {
+                component_id: Some(String::new()),
+                ..FrontendScope::default()
+            },
+            FrontendScope {
+                group_id: Some("a/b".to_string()),
+                ..FrontendScope::default()
+            },
+            FrontendScope {
+                language_id: Some("py\\thon".to_string()),
+                ..FrontendScope::default()
+            },
+            FrontendScope {
+                semantic_profile: Some("has space".to_string()),
+                ..FrontendScope::default()
+            },
+            FrontendScope {
+                component_id: Some("x".repeat(MAX_SCOPED_IDENTIFIER_BYTES + 1)),
+                ..FrontendScope::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn consumed_files_claim_must_match_sent_paths_exactly() {
+        let sent = vec![
+            "src/a.py".to_string(),
+            "src/b.py".to_string(),
+            "src/c.py".to_string(),
+        ];
+
+        let complete = validate_frontend_consumed_files(
+            &sent,
+            &[
+                "src/c.py".to_string(),
+                "src/a.py".to_string(),
+                "src/b.py".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(complete.is_complete());
+        complete.ensure_complete().unwrap();
+
+        // Sent-but-unconsumed files are reported, not silently OK.
+        let partial = validate_frontend_consumed_files(&sent, &["src/a.py".to_string()]).unwrap();
+        assert!(!partial.is_complete());
+        assert_eq!(
+            partial.unconsumed,
+            vec!["src/b.py".to_string(), "src/c.py".to_string()]
+        );
+        assert!(partial.ensure_complete().is_err());
+
+        for claimed in [
+            // A file the host never sent.
+            vec!["src/a.py".to_string(), "src/never-sent.py".to_string()],
+            // A case-insensitive alias of a sent path is not the sent path.
+            vec!["SRC/A.PY".to_string()],
+            // Duplicate claims.
+            vec!["src/a.py".to_string(), "src/a.py".to_string()],
+            // A path escaping the project.
+            vec!["../outside.py".to_string()],
+        ] {
+            assert!(
+                validate_frontend_consumed_files(&sent, &claimed).is_err(),
+                "accepted {claimed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backend_output_must_be_confined_to_its_output_directory() {
+        let files = vec![
+            GeneratedFile {
+                relative_path: "out/rust/src/lib.rs".to_string(),
+                contents: "fn main() {}\n".to_string(),
+            },
+            GeneratedFile {
+                relative_path: "Out/Rust/Cargo.toml".to_string(),
+                contents: "[package]\n".to_string(),
+            },
+        ];
+        let confined = validate_backend_output_confined("out/rust", &files).unwrap();
+        assert_eq!(confined[0].relative_path, "src/lib.rs");
+        assert_eq!(confined[1].relative_path, "Cargo.toml");
+
+        // The output root itself confines any safe relative path.
+        let root = validate_backend_output_confined(".", &files[..1]).unwrap();
+        assert_eq!(root[0].relative_path, "out/rust/src/lib.rs");
+
+        for (directory, generated) in [
+            // Safe path, but under a different output directory.
+            (
+                "out/rust",
+                vec![GeneratedFile {
+                    relative_path: "out/python/main.py".to_string(),
+                    contents: String::new(),
+                }],
+            ),
+            // The output directory itself is not a file under it.
+            (
+                "out/rust",
+                vec![GeneratedFile {
+                    relative_path: "out/rust".to_string(),
+                    contents: String::new(),
+                }],
+            ),
+            // Case-colliding paths inside the output directory.
+            (
+                "out/rust",
+                vec![
+                    GeneratedFile {
+                        relative_path: "out/rust/Models.rs".to_string(),
+                        contents: String::new(),
+                    },
+                    GeneratedFile {
+                        relative_path: "out/rust/models.rs".to_string(),
+                        contents: String::new(),
+                    },
+                ],
+            ),
+            // Traversal out of the output directory.
+            (
+                "out/rust",
+                vec![GeneratedFile {
+                    relative_path: "../escape.rs".to_string(),
+                    contents: String::new(),
+                }],
+            ),
+        ] {
+            assert!(
+                validate_backend_output_confined(directory, &generated).is_err(),
+                "accepted {directory:?} {generated:?}"
+            );
+        }
+
+        // An unsafe output directory is refused before any file is checked.
+        assert!(validate_backend_output_confined("../outside", &files).is_err());
+        assert!(validate_backend_output_confined("", &files).is_err());
+        assert!(validate_backend_output_directory("out/rust").is_ok());
+        assert!(validate_backend_output_directory(".").is_ok());
+
+        // Oversized single file contents are bounded.
+        let oversized = vec![GeneratedFile {
+            relative_path: "out/rust/big.rs".to_string(),
+            contents: "x".repeat(MAX_BACKEND_OUTPUT_FILE_BYTES + 1),
+        }];
+        assert!(validate_backend_output_confined("out/rust", &oversized).is_err());
+        assert!(validate_backend_output_id("rust").is_ok());
+        assert!(validate_backend_output_id("").is_err());
+        assert!(validate_backend_output_id("../rust").is_err());
     }
 
     #[test]

@@ -276,6 +276,37 @@ against the submitted file paths. Unknown fields, an invalid schema, or a span
 that references a file the host did not send are rejected. The other result
 fields are informational and are not trusted.
 
+Optional multi-source scope (additive): params may carry top-level
+`component_id`, `group_id`, `language_id` and `semantic_profile` identifying
+the selected component/language group the `files` belong to, and the result
+may carry a nested `scope` echo plus a top-level `consumed_files` array:
+
+```json
+{"files": [{"path": "src/models.py", "contents": "..."}],
+ "component_id": "payments", "group_id": "payments-python",
+ "language_id": "python", "semantic_profile": "python-3.11"}
+```
+
+```json
+{"ir": {}, "scope": {"language_id": "python"},
+ "consumed_files": ["src/models.py"], "diagnostics": [], "features": [], "capabilities": []}
+```
+
+Rules enforced by the host (`universal_plugin_api::FrontendScope`,
+`validate_frontend_consumed_files`; wire adapters in
+`universal_plugin_runtime`):
+
+- Each scope field, when present, is a 1–128 byte token: no whitespace, path
+  separators, drive prefixes or control characters.
+- `consumed_files` entries must be safe relative paths, must match a sent
+  path exactly (a case-insensitive alias counts as not sent), and must not
+  duplicate or collide case-insensitively.
+- Sent files missing from `consumed_files` are reported as unconsumed; a
+  complete-conversion host must reject them (`FrontendConsumedFiles::
+  ensure_complete`) instead of silently dropping them.
+- Omitting scope and `consumed_files` entirely is the legacy shape and stays
+  valid: older plugins keep working unchanged.
+
 ### 2.3 `backend.generate`
 
 Params carry the validated IR and the plugin target:
@@ -293,6 +324,43 @@ Result:
 Every path must be relative, must not contain `..`, a drive prefix or NUL, and
 must be unique on a case-insensitive filesystem. Module conversion expects paths
 under `backend/`; the host re-roots them into the selected target role directory.
+
+Optional multi-target confinement (additive): params may carry `output_id`
+(the stable id of the single target output being generated) and
+`output_directory` (the safe relative directory, under the staged output
+root, that this output's files must stay under):
+
+```json
+{"ir": {}, "target": "acme-rust-backend", "output_id": "rust", "output_directory": "out/rust"}
+```
+
+Generate paths under that directory and optionally echo both fields at the
+top level of the result:
+
+```json
+{"files": [{"relative_path": "out/rust/src/lib.rs", "contents": "..."}],
+ "output_id": "rust", "output_directory": "out/rust"}
+```
+
+Rules enforced by the host
+(`universal_plugin_api::validate_backend_output_confined`;
+`universal_plugin_runtime::validate_backend_result_confined`):
+
+- `output_directory` must be a safe relative path (`"."` means the output
+  root); `output_id` must be a 1–128 byte token as in section 2.2.
+- Every generated path must lie strictly under `output_directory`
+  (segment-wise, case-insensitive, separator-normalized). A safe relative
+  path outside it — even without `..` — is rejected.
+- After re-rooting relative to `output_directory`, paths must be unique on a
+  case-insensitive filesystem.
+- Bounds: at most 1024 files, 1 MiB per file, 8 MiB total.
+- Omitting both fields is the legacy shape: plain generated-path validation
+  applies exactly as before.
+
+The repository fixture (`target = "escape-output"` / `"collision-output"`,
+frontend content markers `UNIVERSAL_CLAIM_UNSENT` /
+`UNIVERSAL_CONSUMED_PARTIAL`) produces the bad shapes above so plugin authors
+can verify that a host rejects them.
 
 ### 2.4 `dependency.resolve`
 
@@ -528,6 +596,13 @@ The `universal-plugin-conformance` crate provides fixture runners:
 - `check_backend(&plugin, cases)` with `BackendExpectation::{Generated, Error}`.
 - `check_framework_frontend`, `check_dependency_mapper`, `check_validator`,
   `check_build_provider`, `check_formatter_provider` with `ExpectedOutput`.
+- `check_frontend_scope(&FrontendScope)` and
+  `check_frontend_consumed_files(sent, consumed, require_complete)` for the
+  scoped frontend claim (section 2.2).
+- `check_confined_backend(&plugin, cases)` with `ConfinedBackendCase` (which
+  adds `output_directory`) and the standalone
+  `check_backend_output_confined(output_directory, files)` for the confined
+  backend contract (section 2.3).
 - `check_signature(signature, trusted_key_ids, require_signature)` checks the
   signature encoding and key identity against a trusted key list. It cannot do
   Ed25519 verification without the bundle digest; the host runtime does that at
@@ -609,8 +684,10 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
   an unsupported operation; it never silently negotiates a different schema.
 - Additive optional fields are preferred. Removing fields, changing meanings, or
   tightening required fields requires a version bump. The manifest `signature`
-  object and the trust-policy `trusted_keys`/`require_signatures`/`keys` fields
-  are additive and optional.
+  object, the trust-policy `trusted_keys`/`require_signatures`/`keys` fields,
+  the `frontend.parse` scope fields/`scope` echo/`consumed_files` claim, and
+  the `backend.generate` `output_id`/`output_directory` fields are additive
+  and optional: a peer that omits them keeps the legacy valid shapes.
 - Dynamic manifests and plugin responses use `deny_unknown_fields`, so extra
   fields are a protocol error rather than being ignored.
 - The semantic IR has its own `SEMANTIC_IR_VERSION` and strict deserialization;
@@ -632,6 +709,8 @@ but no product pipeline calls it. Do not describe those kinds as integrated.
 | `response exceeds the ... limit` | Stream smaller results; one message is capped at 1 MiB. |
 | `plugin returned invalid semantic IR` | Emit the versioned IR schema and validate it before responding. |
 | `validator referenced a path outside the staged output` | Report only paths the host sent in the request. |
+| `frontend claimed a consumed file that was not sent` | Claim only exact paths from the `files` you were sent in `consumed_files`. |
+| `generated file is outside its output directory` | Generate every file under the `output_directory` the host assigned to this output. |
 | `dependency resolver reported duplicate mappings` | One mapping per source dependency per request. |
 | `plugin ... has no signature but the trust policy requires one` | Sign the bundle or remove `require_signatures`/`keys` from the policy. |
 | `signed by key ... which is not listed in trusted_keys` | Add the publisher key to the policy, or sign with a trusted key. |

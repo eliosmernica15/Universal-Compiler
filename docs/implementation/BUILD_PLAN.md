@@ -1044,8 +1044,8 @@ decisions, not shipped capabilities.
 | F | One-source multi-target fan-out | VERIFIED | One analysis -> 3+ independent target projects in one atomic operation; byte-identical repeats. Evidence: `multi_output.rs`. |
 | G | Mixed-source one-target conversion | VERIFIED (bounded) | Supported groups convert per-language into confined subprojects under one target; boundaries preserved, cross-language calls not merged; untested pairs refused. Evidence: `multi_output.rs::mixed_*`. |
 | H | Mixed-source multi-target fan-out | VERIFIED (bounded) | Same pipeline for every selected output; N x M matrix + fail-closed preflight gate publication. |
-| I | CLI/MCP/API parity | IN PROGRESS | `inventory`, matrix `compatibility`, `convert --target` shorthand, MCP `universal_get_project_inventory` / `universal_get_compatibility_matrix`. Wizard multi-select parity remains. |
-| J | Plugins, language expansion and production hardening | IN PROGRESS | Existing plugin runtime (native + WASI), signing, Java frontend included; further languages per demand. |
+| I | CLI/MCP/API parity | IN PROGRESS | `inventory`, matrix `compatibility`, `convert --target` shorthand, MCP `universal_get_project_inventory` / `universal_get_compatibility_matrix`. Wizard multi-select parity remains. Plugin CLI wiring for scoped/confined dispatches is pending (see the Milestone J checkpoint below). |
+| J | Plugins, language expansion and production hardening | IN PROGRESS | Existing plugin runtime (native + WASI), signing, Java frontend included; scoped-frontend and confined-backend protocol types, host validators, fixture modes and conformance checkers landed in `universal-plugin-api`/`universal-plugin-runtime`/`universal-plugin-conformance` (additive, legacy shapes unchanged). Pending: CLI adapter wiring in `apps/universal-cli/src/main.rs` and application trait context; further languages per demand. |
 
 ## Checkpoint: multi-source/multi-target engine waves G/H/I (2026-12-25)
 
@@ -1059,3 +1059,56 @@ decisions, not shipped capabilities.
   `universal_get_compatibility_matrix` (38 tools total).
 - Remaining: wizard multi-select parity, MCP conversion jobs over v2 specs,
   framework adapters, further languages (Rust source frontend next per plan 19.2).
+
+## Checkpoint: multi-source/multi-target engine - Milestone J plugin protocol (2026-12-26)
+
+Master plan section 14 / Phase 10 plugin bundle, implemented additively in the
+plugin crates only (no manifest, CLI, application or core change):
+
+- **Scoped frontend protocol:** `universal_plugin_api::FrontendScope`
+  (`component_id`, `group_id`, `language_id`, `semantic_profile`, all optional)
+  with strict serde round-trip and identifier validation;
+  `validate_frontend_consumed_files(sent, consumed)` rejects unsafe, duplicate,
+  case-colliding or unsent consumed paths and reports sent-but-unconsumed
+  files (`FrontendConsumedFiles::unconsumed` / `ensure_complete`) instead of
+  silently accepting them. Runtime wire helpers: `frontend_parse_params`
+  (legacy shape when scope is empty), `frontend_scope_from_params` (top-level
+  fields, nested `scope` also accepted), `frontend_scope_from_result`,
+  `frontend_consumed_files_from_result`,
+  `validate_frontend_result_consumed_files` (`Ok(None)` for legacy plugins).
+- **Confined backend protocol:** optional `output_id` / `output_directory`
+  params (`backend_generate_params`, `backend_output_id_from_params`,
+  `backend_output_directory_from_params`); `validate_backend_output_confined`
+  requires every generated path strictly under the output directory
+  (segment-wise, case-insensitive), rejects duplicates/case collisions after
+  re-rooting and bounds count/size (1024 files, 1 MiB/file, 8 MiB total), and
+  returns files re-rooted relative to the output directory
+  (`validate_backend_result_confined` for wire results).
+- **Fixture modes** (`universal-plugin-fixture`): scoped frontend echo +
+  consumed claim; `UNIVERSAL_CLAIM_UNSENT` (claims an unsent file);
+  `UNIVERSAL_CONSUMED_PARTIAL` (partial consumption); backend targets
+  `escape-output` (safe path outside its output directory) and
+  `collision-output` (case-colliding paths). Legacy targets/shapes unchanged.
+- **Conformance:** `check_frontend_scope`, `check_frontend_consumed_files`,
+  `check_confined_backend` (`ConfinedBackendCase`), and
+  `check_backend_output_confined` added; existing runners unchanged.
+- **Docs:** `docs/PLUGINS.md` and `docs/PLUGIN-DEVELOPMENT.md` protocol
+  sections describe the exact JSON shapes, validation rules and the unchanged
+  native (TRUSTED/UNSANDBOXED) vs WASI (SANDBOXED) distinction.
+- **Pending orchestrator follow-up (CLI wiring, not in this bundle):** the
+  application traits `ExternalFrontend::parse(sources)` /
+  `ExternalBackend::generate(ir)`
+  (`crates/universal-application/src/module_conversion.rs`) carry no
+  component/output context, and the CLI adapters
+  (`apps/universal-cli/src/main.rs`, `PluginFrontend::parse` sends
+  `{"files": ...}` and reads only `ir`; `PluginBackend::generate` sends
+  `{"ir", "target"}` and reads only `files`) tolerate the additive fields but
+  do not send or validate them yet. Wiring: pass scope/output context into
+  the adapters (extend the traits or store context on the adapter structs),
+  build params with `frontend_parse_params`/`backend_generate_params`, then
+  call `validate_frontend_result_consumed_files`/
+  `validate_backend_result_confined` on every result before use.
+- Verification: `cargo test -p universal-plugin-runtime -p universal-plugin-api
+  -p universal-plugin-conformance --locked` and Clippy `-D warnings` on those
+  packages pass (recorded in the lane report); `cargo deny check` unaffected
+  (no manifest changes).

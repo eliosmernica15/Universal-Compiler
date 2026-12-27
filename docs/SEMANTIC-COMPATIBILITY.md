@@ -215,6 +215,46 @@ on overflow while the backends fail loudly; programs that stay in range behave i
 Verified against the real JDK (`javac`/`java`) in
 `apps/universal-cli/tests/java_frontend.rs`; refusals publish nothing.
 
+## Rust source language
+
+Rust is parsed with Tree-sitter Rust (the MIT-licensed `tree-sitter-rust` 0.24
+grammar, a documented native-FFI exception like the other grammars) in-process;
+no rustc is invoked by the compiler, and rustc acts only as the test oracle.
+Accepted: one flat Rust file per module (no `mod`, no `use`); named-field
+structs (lowered to IR classes with a synthesized field constructor, like the
+Go frontend), payload-free unit enums and type aliases; free functions with
+typed parameters and return types; `i8`–`i64`/`u8`–`u64`/`isize`/`usize` as the
+IR integer, `f32`/`f64` as the IR float, `bool`, `String`, `Vec<T>` as arrays
+and `Option<T>` as optionals; a plain `&str` parameter maps to the IR string
+type. Statements: `let`/`let mut` with initializers, assignment to locals and
+fields (including `+=`, `-=`, `*=`, `/=`, `%=`), `if`/`else`, `while`, `for`
+over ranges (`a..b`, `a..=b`) and over `Vec<T>` values, `return`, `break`,
+`continue`, and a trailing tail expression as the function result. Expressions:
+literals, identifiers, arithmetic/comparison/boolean operators (float-only `/`,
+truncating `%` as the IR remainder), unary `-`/`!`, calls to subset functions,
+struct literals as IR `new`, field access, `.len()` on `Vec<T>`, `.to_string()`
+on strings, `String::from(..)`/`String::new()`, `Vec::new()` where a `Vec<T>`
+is expected, `Some(..)`/`None` where an `Option<T>` is expected, and unit enum
+variants (`Color::Red`). Syntax deeper than 200 levels is refused.
+
+Refused with file:line:column (nothing is published): macros (any `!`
+invocation, including `vec!`), generics and `where` clauses (other than
+`Vec<T>`/`Option<T>`), traits, `impl` blocks and method calls beyond the
+supported set, lifetimes and references other than `&str` parameters, closures,
+`async`/`const`/`unsafe`/`extern` functions, attributes (including
+`#[derive]`), `match`, indexing/slicing, casts (`as`), integer `/`, bitwise and
+shift operators, `String::len()` (a byte count, unlike the targets), raw
+strings and `char` literals, `f32`-suffixed literals, tuple/unit structs, enum
+discriminants and payload variants, enum/struct/option equality (valid Rust
+would need a refused `#[derive(PartialEq)]` for enums), `const`/`static` items,
+modules and imports, assignment to immutable bindings, `continue` inside a
+range `for` (it would skip the counter increment), and uninitialized `let`.
+Fixed-width Rust integers wrap or panic on overflow depending on profile while
+the backends fail loudly, and `f32` values widen to 64-bit floats; programs
+that stay in range (and use exactly representable float values) behave
+identically. Verified against rustc as the oracle in
+`apps/universal-cli/tests/rust_frontend.rs`; refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

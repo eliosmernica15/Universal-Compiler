@@ -23,8 +23,8 @@ use universal_core::{
 
 use crate::{
     canonical_language_id, extract_go_semantic_ir, extract_java_semantic_ir,
-    extract_python_semantic_ir, extract_typescript_semantic_ir, frontend_status, ProjectError,
-    ProjectSourceInventory, SelectionResolution, SourceFileRecord,
+    extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
+    frontend_status, ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -236,6 +236,44 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "overloads",
         ],
     },
+    FrontendDescriptor {
+        language_id: "rust",
+        frontend_id: "builtin-rust",
+        display_name: "Rust semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "rust-semantic-v1",
+        extensions: &["rs"],
+        parser_dependency: "tree-sitter-rust 0.24",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, rust_frontend",
+        supported_features: &[
+            "named-field structs",
+            "unit enums",
+            "type aliases",
+            "typed free functions",
+            "&str parameters",
+            "Vec<T> and Option<T>",
+            "control flow",
+            "struct literals",
+        ],
+        known_unsupported: &[
+            "macros",
+            "generics",
+            "traits and impl blocks",
+            "lifetimes and references beyond &str parameters",
+            "closures",
+            "async and unsafe",
+            "attributes (including #[derive])",
+            "match",
+            "indexing and slicing",
+            "casts",
+            "const/static items",
+            "modules and imports",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -258,6 +296,7 @@ fn extract_for_language(
         "python" => extract_python_semantic_ir(sources),
         "go" => extract_go_semantic_ir(sources),
         "java" => extract_java_semantic_ir(sources),
+        "rust" => extract_rust_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

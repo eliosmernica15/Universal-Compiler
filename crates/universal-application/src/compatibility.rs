@@ -32,6 +32,9 @@ const VERIFIED_PAIRS: &[(&str, &str)] = &[
     ("java", "python-dataclasses-module"),
     ("java", "rust-module"),
     ("java", "go-module"),
+    ("rust", "python-dataclasses-module"),
+    ("rust", "rust-module"),
+    ("rust", "go-module"),
 ];
 
 pub fn pair_is_tested(language: &str, target_id: &str) -> bool {
@@ -332,6 +335,11 @@ mod tests {
         );
         assert!(pair_is_tested("typescript", "go-module"));
         assert!(!pair_is_tested("csharp", "rust-module"));
+        // Exercised end to end by apps/universal-cli/tests/rust_frontend.rs
+        // against rustc (oracle), Python, Rust and Go on this toolchain.
+        assert!(pair_is_tested("rust", "python-dataclasses-module"));
+        assert!(pair_is_tested("rust", "rust-module"));
+        assert!(pair_is_tested("rust", "go-module"));
     }
 
     #[test]

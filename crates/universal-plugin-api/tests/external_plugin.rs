@@ -1,16 +1,19 @@
 use universal_plugin_api::{
-    validate_generated_files, validate_manifest, BuildProvider, CommandPlan, CommandPurpose,
-    Dependency, DependencyMapper, DependencyResolution, FormatterProvider, FrameworkDetection,
-    FrameworkFrontend, GeneratedFile, LanguageFrontend, Plugin, PluginError, PluginKind,
-    PluginManifest, PluginSignature, PluginTrust, ProjectSnapshot, SourceFile, StagedFile,
-    TargetBackend, ValidationDiagnostic, ValidationReport, ValidationSeverity, ValidationStatus,
-    Validator, PLUGIN_API_VERSION, PLUGIN_SIGNATURE_ALGORITHM,
+    validate_backend_output_confined, validate_frontend_consumed_files, validate_generated_files,
+    validate_manifest, BuildProvider, CommandPlan, CommandPurpose, Dependency, DependencyMapper,
+    DependencyResolution, FormatterProvider, FrameworkDetection, FrameworkFrontend, FrontendScope,
+    GeneratedFile, LanguageFrontend, Plugin, PluginError, PluginKind, PluginManifest,
+    PluginSignature, PluginTrust, ProjectSnapshot, SourceFile, StagedFile, TargetBackend,
+    ValidationDiagnostic, ValidationReport, ValidationSeverity, ValidationStatus, Validator,
+    PLUGIN_API_VERSION, PLUGIN_SIGNATURE_ALGORITHM,
 };
 use universal_plugin_conformance::{
-    check_backend, check_build_provider, check_dependency_mapper, check_formatter_provider,
-    check_framework_frontend, check_frontend, check_signature, check_validator, BackendCase,
-    BackendExpectation, BuildProviderCase, DependencyCase, ExpectedOutput, ExpectedPluginError,
-    FormatterProviderCase, FrameworkCase, FrontendCase, FrontendExpectation, ValidatorCase,
+    check_backend, check_backend_output_confined, check_build_provider, check_confined_backend,
+    check_dependency_mapper, check_formatter_provider, check_framework_frontend, check_frontend,
+    check_frontend_consumed_files, check_frontend_scope, check_signature, check_validator,
+    BackendCase, BackendExpectation, BuildProviderCase, ConfinedBackendCase, DependencyCase,
+    ExpectedOutput, ExpectedPluginError, FormatterProviderCase, FrameworkCase, FrontendCase,
+    FrontendExpectation, ValidatorCase,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -571,4 +574,66 @@ fn independent_plugin_reports_unsupported_input_and_host_rejects_unsafe_output()
     )
     .unwrap_err();
     assert!(failures[0].message.contains("output contract"));
+}
+
+#[test]
+fn independent_scoped_frontend_and_confined_backend_pass_public_helpers() {
+    let scope = FrontendScope {
+        component_id: Some("payments".to_string()),
+        group_id: Some("payments-python".to_string()),
+        language_id: Some("python".to_string()),
+        semantic_profile: Some("python-3.11".to_string()),
+    };
+    scope.validate().unwrap();
+    check_frontend_scope(&scope).unwrap();
+
+    let sent = vec!["model.src".to_string()];
+    let report = check_frontend_consumed_files(&sent, &sent, true).unwrap();
+    assert!(report.is_complete());
+    assert!(validate_frontend_consumed_files(&sent, &["other.src".to_string()]).is_err());
+    assert!(check_frontend_consumed_files(&sent, &["other.src".to_string()], false).is_err());
+
+    let backend = TestBackend {
+        manifest: manifest(
+            "test-confined-backend",
+            PluginKind::TargetBackend,
+            None,
+            Some("test-text"),
+        ),
+    };
+    let generated = backend
+        .generate(&TestIr {
+            declarations: vec!["User".to_string()],
+        })
+        .unwrap();
+    let confined = validate_backend_output_confined("generated", &generated).unwrap();
+    assert_eq!(confined[0].relative_path, "User.txt");
+    check_backend_output_confined("generated", &generated).unwrap();
+    assert!(validate_backend_output_confined("other", &generated).is_err());
+    check_confined_backend(
+        &backend,
+        &[ConfinedBackendCase {
+            name: "confined under generated".to_string(),
+            ir: TestIr {
+                declarations: vec!["User".to_string()],
+            },
+            output_directory: "generated".to_string(),
+            expected: BackendExpectation::Generated(generated),
+        }],
+    )
+    .unwrap();
+
+    // Escaping and case-colliding declarations are rejected by confinement.
+    let escaping = backend
+        .generate(&TestIr {
+            declarations: vec!["../escape".to_string()],
+        })
+        .unwrap();
+    assert!(validate_backend_output_confined("generated", &escaping).is_err());
+    let colliding = backend
+        .generate(&TestIr {
+            declarations: vec!["User".to_string(), "user".to_string()],
+        })
+        .unwrap();
+    assert!(validate_backend_output_confined("generated", &colliding).is_err());
 }

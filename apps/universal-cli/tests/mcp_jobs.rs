@@ -677,3 +677,174 @@ fn module_job_rejects_undispatchable_plugin_arguments_with_structured_errors() {
     server.shutdown();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn v2_multi_output_job_publishes_all_outputs_atomically() {
+    let root = temporary_root();
+    let state_root = root.join(".test-user-state");
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.ts"),
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+    )
+    .unwrap();
+    let mut server = spawn_server(&root, &state_root, true);
+    let started = call_tool(
+        &mut server.stdin,
+        &mut server.reader,
+        2,
+        "universal_start_conversion",
+        serde_json::json!({
+            "source":"source",
+            "output":"generated",
+            "outputs":[
+                {"id":"python","language":"python","framework":"dataclasses","directory":"python"},
+                {"id":"rust","language":"rust","framework":"module","directory":"rust"}
+            ],
+            "sources":["typescript"]
+        }),
+    );
+    let started = &started["result"]["structuredContent"];
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["status"], "started", "{started}");
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    let mut id = 2;
+    let terminal = wait_for_terminal_job(&mut server, &mut id, &job_id);
+    assert_eq!(terminal["job"]["status"], "succeeded", "{terminal}");
+
+    id += 1;
+    let result = call_tool(
+        &mut server.stdin,
+        &mut server.reader,
+        id,
+        "universal_get_job_result",
+        serde_json::json!({"job_id":job_id}),
+    );
+    let result = &result["result"]["structuredContent"]["result"];
+    assert_eq!(result["conversion"], "v2-multi-output", "{result}");
+    assert_eq!(result["outputs"].as_array().unwrap().len(), 2, "{result}");
+    let output = root.join("generated");
+    assert!(
+        output.join("python/m.py").is_file(),
+        "python output missing"
+    );
+    assert!(output.join("rust/lib.rs").is_file(), "rust output missing");
+    assert!(output.join("rust/Cargo.toml").is_file());
+    server.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v2_multi_output_job_rejects_invalid_outputs_before_queueing() {
+    let root = temporary_root();
+    let state_root = root.join(".test-user-state");
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("m.ts"),
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+    )
+    .unwrap();
+    let mut server = spawn_server(&root, &state_root, true);
+    let mut id = 1;
+    let start = |server: &mut ServerHandle, id: &mut u64, arguments: serde_json::Value| {
+        *id += 1;
+        let response = call_tool(
+            &mut server.stdin,
+            &mut server.reader,
+            *id,
+            "universal_start_conversion",
+            arguments,
+        );
+        response["result"]["structuredContent"].clone()
+    };
+
+    // Duplicate directories are rejected case-insensitively.
+    let duplicate_dir = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"generated",
+            "outputs":[
+                {"id":"a","language":"rust","directory":"Out"},
+                {"id":"b","language":"go","directory":"out"}
+            ]
+        }),
+    );
+    assert_eq!(
+        duplicate_dir["code"], "invalid_arguments",
+        "{duplicate_dir}"
+    );
+    assert_ne!(duplicate_dir["ok"], true, "{duplicate_dir}");
+
+    // Traversal directories are rejected.
+    let traversal = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"generated",
+            "outputs":[{"id":"a","language":"rust","directory":"../escape"}]
+        }),
+    );
+    assert_eq!(traversal["code"], "invalid_arguments", "{traversal}");
+
+    // Backslash directories are rejected.
+    let backslash = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"generated",
+            "outputs":[{"id":"a","language":"rust","directory":"a\\b"}]
+        }),
+    );
+    assert_eq!(backslash["code"], "invalid_arguments", "{backslash}");
+
+    // Duplicate ids are rejected.
+    let duplicate_id = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"generated",
+            "outputs":[
+                {"id":"same","language":"rust","directory":"rust"},
+                {"id":"same","language":"go","directory":"go"}
+            ]
+        }),
+    );
+    assert_eq!(duplicate_id["code"], "invalid_arguments", "{duplicate_id}");
+
+    // Version-1 plugin hooks are not accepted on version-2 jobs.
+    let hooked = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"generated",
+            "outputs":[{"id":"a","language":"rust","directory":"rust"}],
+            "validator_plugin":"some-validator"
+        }),
+    );
+    assert_eq!(hooked["code"], "unsupported_job", "{hooked}");
+
+    // source_language is likewise a version-1 hook on version-2 jobs.
+    let hooked_language = start(
+        &mut server,
+        &mut id,
+        serde_json::json!({
+            "source":"source","output":"generated",
+            "outputs":[{"id":"a","language":"rust","directory":"rust"}],
+            "source_language":"typescript"
+        }),
+    );
+    assert_eq!(
+        hooked_language["code"], "unsupported_job",
+        "{hooked_language}"
+    );
+
+    assert!(
+        !root.join("generated").exists(),
+        "rejected v2 jobs must not publish output"
+    );
+    server.shutdown();
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -20,7 +20,7 @@ fn cache_stats_and_inspect_report_the_module_output_disk_cache() {
     let stats = run(&["cache", "stats", "--json"]);
     assert_eq!(stats["schema_version"], 1);
     let disk = &stats["module_output_disk"];
-    assert_eq!(disk["schema_version"], 1);
+    assert_eq!(disk["schema_version"], 3);
     assert_eq!(disk["max_entries"], 64);
     assert_eq!(disk["max_bytes"], 64 * 1024 * 1024);
     assert!(disk["entries"].is_u64(), "{stats}");
@@ -38,7 +38,7 @@ fn cache_stats_and_inspect_report_the_module_output_disk_cache() {
     assert_eq!(output["persistent"], false);
 
     let inspect = run(&["cache", "inspect", "--json"]);
-    assert_eq!(inspect["module_output_disk"]["schema_version"], 1);
+    assert_eq!(inspect["module_output_disk"]["schema_version"], 3);
     let entries = inspect["module_output_disk_entries"].as_array().unwrap();
     assert_eq!(
         entries.len() as u64,

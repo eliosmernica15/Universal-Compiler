@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
     extract_go_semantic_ir, extract_java_semantic_ir, extract_python_semantic_ir,
-    extract_typescript_semantic_ir,
+    extract_rust_semantic_ir, extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -26,6 +26,16 @@ const GO_SEED: &str = "package p\n\nconst Scale float64 = 2.5\n\ntype Box struct
 const JAVA_SEED: &str = "enum Color { RED, GREEN }\n\n\
 class Counter {\n    private int total;\n    private int step;\n\n    Counter(int total, int step) {\n        this.total = total;\n        this.step = step;\n    }\n\n    int bump() {\n        this.total = this.total + this.step;\n        return this.total;\n    }\n}\n\n\
 class Calc {\n    static final double Scale = 2.5;\n\n    static int fib(int n) {\n        int a = 0;\n        int b = 1;\n        for (int i = 0; i < n; i++) {\n            int next = a + b;\n            a = b;\n            b = next;\n        }\n        return a;\n    }\n\n    static double area(double w, double h) {\n        return w * h * Scale;\n    }\n\n    static int classify(int n) {\n        if (n == 1) {\n            return 10;\n        } else if (n == 2) {\n            return 20;\n        } else {\n            return -1;\n        }\n    }\n\n    static int sumTo(int n) {\n        int total = 0;\n        while (n > 0) {\n            total += n;\n            n--;\n        }\n        return total;\n    }\n\n    static Color pick(int n) {\n        if (n > 0) {\n            return Color.RED;\n        }\n        return Color.GREEN;\n    }\n}\n";
+
+const RUST_SEED: &str = "pub struct Counter {\n    total: i64,\n    step: i64,\n}\n\n\
+pub enum Color {\n    Red,\n    Green,\n}\n\n\
+pub type Score = i64;\n\n\
+pub fn fib(n: i64) -> i64 {\n    let mut a = 0;\n    let mut b = 1;\n    for _i in 0..n {\n        let next = a + b;\n        a = b;\n        b = next;\n    }\n    a\n}\n\n\
+pub fn run(start: i64, step: i64) -> i64 {\n    let mut c = Counter { total: start, step: step };\n    c.total += c.step;\n    c.total\n}\n\n\
+pub fn score_of(s: Score) -> Score {\n    s + 1\n}\n\n\
+pub fn greet(name: &str) -> String {\n    let mut out = name.to_string();\n    out += \"!\";\n    out\n}\n\n\
+pub fn pick(n: i64) -> Color {\n    if n > 0 {\n        return Color::Red;\n    }\n    Color::Green\n}\n\n\
+pub fn sum_list(xs: Vec<i64>, limit: i64) -> i64 {\n    let mut total = 0;\n    for x in xs {\n        if x > limit {\n            continue;\n        }\n        total += x;\n    }\n    total\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -113,11 +123,28 @@ proptest! {
     }
 
     #[test]
+    fn rust_never_panics_and_is_deterministic(
+        start in 0usize..600, len in 0usize..24, insert in "\\PC{0,16}"
+    ) {
+        let source = mutate(RUST_SEED, start, len, &insert);
+        let input = vec![("m.rs".to_string(), source.clone().into_bytes())];
+        let first = extract_rust_semantic_ir(&input);
+        let second = extract_rust_semantic_ir(&input);
+        prop_assert_eq!(first.is_ok(), second.is_ok());
+        if let (Ok(a), Ok(b)) = (first, second) {
+            prop_assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap());
+            check_ir(&a);
+            check_source_map(&a, "m.rs", &source);
+        }
+    }
+
+    #[test]
     fn arbitrary_bytes_never_panic_either_frontend(bytes in proptest::collection::vec(any::<u8>(), 0..1024)) {
         let _ = extract_typescript_semantic_ir(&[("m.ts".to_string(), bytes.clone())]);
         let _ = extract_python_semantic_ir(&[("m.py".to_string(), bytes.clone())]);
         let _ = extract_go_semantic_ir(&[("m.go".to_string(), bytes.clone())]);
-        let _ = extract_java_semantic_ir(&[("m.java".to_string(), bytes)]);
+        let _ = extract_java_semantic_ir(&[("m.java".to_string(), bytes.clone())]);
+        let _ = extract_rust_semantic_ir(&[("m.rs".to_string(), bytes)]);
     }
 }
 
@@ -135,6 +162,9 @@ fn seed_programs_extract_valid_ir() {
     let java = extract_java_semantic_ir(&[("m.java".to_string(), JAVA_SEED.as_bytes().to_vec())])
         .expect("Java seed must be supported");
     check_ir(&java);
+    let rust = extract_rust_semantic_ir(&[("m.rs".to_string(), RUST_SEED.as_bytes().to_vec())])
+        .expect("Rust seed must be supported");
+    check_ir(&rust);
 }
 
 #[test]
@@ -609,6 +639,86 @@ fn deeply_nested_java_input_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn deeply_nested_rust_input_does_not_overflow_the_stack() {
+    for depth in [200usize, 5_000, 50_000] {
+        let expression = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let source = format!("pub fn f() -> i64 {{ {expression} }}\n");
+        // Either a clean refusal or a valid IR; never a crash.
+        let _ = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || extract_rust_semantic_ir(&[("m.rs".to_string(), source.into_bytes())]))
+            .unwrap()
+            .join()
+            .expect("Rust frontend must not overflow the stack");
+    }
+}
+
+#[test]
+fn rust_support_profile_is_explicit() {
+    // Positive: structs, a unit enum, an alias, ranges, Vec iteration, `&str`.
+    let ir = extract_rust_semantic_ir(&[("m.rs".to_string(), RUST_SEED.as_bytes().to_vec())])
+        .expect("the Rust seed is supported");
+    check_ir(&ir);
+    let json = serde_json::to_string(&ir).unwrap();
+    assert!(json.contains("\"source_language\":\"rust\""), "{json}");
+    assert!(
+        json.contains("\"kind\":\"class\""),
+        "structs become classes: {json}"
+    );
+    assert!(json.contains("\"kind\":\"enum\""), "unit enums: {json}");
+    assert!(
+        json.contains("rust-semantic-v1") || json.contains("module::m.rs::type::Score"),
+        "{json}"
+    );
+
+    for (label, source) in [
+        ("macro", "pub fn f() -> i64 { let xs = vec![1]; 0 }\n"),
+        ("generic fn", "pub fn f<T>(x: T) -> T { x }\n"),
+        ("generic struct", "pub struct B<T> { value: T }\n"),
+        (
+            "impl",
+            "pub struct P { x: i64 }\nimpl P { pub fn get(&self) -> i64 { self.x } }\n",
+        ),
+        ("trait", "trait T { fn t(&self); }\n"),
+        ("match", "pub fn f(n: i64) -> i64 { match n { _ => 1 } }\n"),
+        ("indexing", "pub fn f(xs: Vec<i64>) -> i64 { xs[0] }\n"),
+        (
+            "closure",
+            "pub fn f() -> i64 { let g = |x: i64| x; g(1) }\n",
+        ),
+        ("async", "pub async fn f() -> i64 { 1 }\n"),
+        ("unsafe", "pub unsafe fn f() -> i64 { 1 }\n"),
+        ("attribute", "#[derive(Debug)]\npub struct P { x: i64 }\n"),
+        ("const item", "const MAX: i64 = 3;\n"),
+        ("static item", "static NAME: &str = \"x\";\n"),
+        ("import", "use std::vec::Vec;\n"),
+        ("module", "mod inner { pub fn h() -> i64 { 1 } }\n"),
+        ("reference param", "pub fn f(x: &i64) -> i64 { *x }\n"),
+        (
+            "lifetime param",
+            "pub fn f(x: &'a str) -> String { x.to_string() }\n",
+        ),
+        ("cast", "pub fn f(n: i64) -> i64 { n as i64 }\n"),
+        (
+            "integer division",
+            "pub fn f(a: i64, b: i64) -> i64 { a / b }\n",
+        ),
+        ("string len", "pub fn f(s: &str) -> usize { s.len() }\n"),
+        ("char", "pub fn f() -> char { 'a' }\n"),
+        (
+            "immutable assign",
+            "pub fn f() -> i64 { let x = 1; x = 2; x }\n",
+        ),
+        ("tuple struct", "pub struct P(i64);\n"),
+        ("enum discriminant", "pub enum E { A = 1 }\n"),
+        ("tuple variant", "pub enum E { A(i64) }\n"),
+    ] {
+        let result = extract_rust_semantic_ir(&[("m.rs".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
 fn deeply_nested_typescript_and_python_do_not_overflow_the_stack() {
     for depth in [200usize, 5_000, 50_000] {
         let expression = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
@@ -664,6 +774,7 @@ fn frontend_source_maps_stay_inside_their_sources() {
         ("py", PY_SEED),
         ("go", GO_SEED),
         ("java", JAVA_SEED),
+        ("rs", RUST_SEED),
     ] {
         let path = format!("m.{kind}");
         let input = vec![(path.clone(), source.as_bytes().to_vec())];
@@ -671,6 +782,7 @@ fn frontend_source_maps_stay_inside_their_sources() {
             "go" => extract_go_semantic_ir(&input),
             "py" => extract_python_semantic_ir(&input),
             "java" => extract_java_semantic_ir(&input),
+            "rs" => extract_rust_semantic_ir(&input),
             _ => extract_typescript_semantic_ir(&input),
         }
         .expect("seed must extract");

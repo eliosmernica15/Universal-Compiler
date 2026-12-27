@@ -1,9 +1,10 @@
 use std::fmt;
 use universal_plugin_api::{
-    validate_generated_files, validate_manifest, BuildProvider, CommandPlan, Dependency,
-    DependencyMapper, DependencyResolution, FormatterProvider, FrameworkDetection,
-    FrameworkFrontend, GeneratedFile, LanguageFrontend, PluginError, PluginSignature,
-    ProjectSnapshot, StagedFile, TargetBackend, ValidationReport, Validator,
+    validate_backend_output_confined, validate_frontend_consumed_files, validate_generated_files,
+    validate_manifest, BuildProvider, CommandPlan, Dependency, DependencyMapper,
+    DependencyResolution, FormatterProvider, FrameworkDetection, FrameworkFrontend,
+    FrontendConsumedFiles, FrontendScope, GeneratedFile, LanguageFrontend, PluginError,
+    PluginSignature, ProjectSnapshot, StagedFile, TargetBackend, ValidationReport, Validator,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +205,135 @@ where
                         &case.name,
                         format!("expected {expected:?} error, but generation succeeded"),
                     ));
+                }
+            }
+            (BackendExpectation::Generated(_), Err(error)) => {
+                failures.push(failure(&case.name, format!("unexpected error: {error}")));
+            }
+        }
+    }
+
+    failures.is_empty().then_some(()).ok_or(failures)
+}
+
+/// One backend case with a confined `output_directory`: every generated
+/// file must lie under that directory (the expected files are the raw paths
+/// the plugin returned, including the output directory prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfinedBackendCase<I> {
+    pub name: String,
+    pub ir: I,
+    pub output_directory: String,
+    pub expected: BackendExpectation,
+}
+
+/// Check a frontend scope object against the scoped-identifier rules. An
+/// empty scope (the legacy unscoped dispatch) is valid.
+pub fn check_frontend_scope(scope: &FrontendScope) -> Result<(), Vec<ConformanceFailure>> {
+    scope.validate().map_err(|error| {
+        vec![ConformanceFailure {
+            case: None,
+            message: format!("invalid frontend scope: {error}"),
+        }]
+    })
+}
+
+/// Validate a `consumed_files` claim against the paths a host sent.
+///
+/// Unknown, duplicate or escaping claims fail. Sent-but-unconsumed files are
+/// reported in the returned report; with `require_complete` they also fail.
+pub fn check_frontend_consumed_files(
+    sent_paths: &[String],
+    consumed: &[String],
+    require_complete: bool,
+) -> Result<FrontendConsumedFiles, Vec<ConformanceFailure>> {
+    let report = validate_frontend_consumed_files(sent_paths, consumed).map_err(|error| {
+        vec![ConformanceFailure {
+            case: None,
+            message: format!("consumed-files claim violates the frontend contract: {error}"),
+        }]
+    })?;
+    if require_complete && !report.is_complete() {
+        return Err(vec![ConformanceFailure {
+            case: None,
+            message: format!(
+                "consumed-files claim leaves sent files unconsumed: {:?}",
+                report.unconsumed
+            ),
+        }]);
+    }
+    Ok(report)
+}
+
+/// Validate generated files against one confined output directory, returning
+/// them re-rooted relative to it (see
+/// [`validate_backend_output_confined`]).
+pub fn check_backend_output_confined(
+    output_directory: &str,
+    files: &[GeneratedFile],
+) -> Result<Vec<GeneratedFile>, Vec<ConformanceFailure>> {
+    validate_backend_output_confined(output_directory, files).map_err(|error| {
+        vec![ConformanceFailure {
+            case: None,
+            message: format!("generated files violate the confined output contract: {error}"),
+        }]
+    })
+}
+
+/// Like [`check_backend`], but every generated file must additionally stay
+/// under the case's `output_directory`.
+pub fn check_confined_backend<B, I>(
+    backend: &B,
+    cases: &[ConfinedBackendCase<I>],
+) -> Result<(), Vec<ConformanceFailure>>
+where
+    B: TargetBackend<I>,
+{
+    if let Err(error) = validate_manifest(backend.manifest()) {
+        return Err(vec![ConformanceFailure {
+            case: None,
+            message: format!("invalid plugin manifest: {error}"),
+        }]);
+    }
+    if cases.is_empty() {
+        return Err(empty_suite_failure());
+    }
+
+    let mut failures = Vec::new();
+    for case in cases {
+        match (&case.expected, backend.generate(&case.ir)) {
+            (BackendExpectation::Generated(expected), Ok(actual)) => {
+                match validate_backend_output_confined(&case.output_directory, &actual) {
+                    Ok(_) if *expected == actual => {}
+                    Ok(_) => failures.push(failure(
+                        &case.name,
+                        format!(
+                            "generated files did not match; expected {expected:?}, got {actual:?}"
+                        ),
+                    )),
+                    Err(error) => failures.push(failure(
+                        &case.name,
+                        format!(
+                            "generated files violate the confined output contract: {error}"
+                        ),
+                    )),
+                }
+            }
+            (BackendExpectation::Error(expected), Err(error)) if expected.matches(&error) => {}
+            (BackendExpectation::Error(expected), Err(error)) => failures.push(failure(
+                &case.name,
+                format!("expected {expected:?}, got error {error}"),
+            )),
+            (BackendExpectation::Error(expected), Ok(actual)) => {
+                match validate_backend_output_confined(&case.output_directory, &actual) {
+                    Err(error) => failures.push(failure(
+                        &case.name,
+                        format!("expected {expected:?} error, but plugin generated unsafe files: {error}"),
+                    )),
+                    Ok(_) => failures.push(failure(
+                        &case.name,
+                        format!("expected {expected:?} error, but generation succeeded"),
+                    )),
                 }
             }
             (BackendExpectation::Generated(_), Err(error)) => {
@@ -789,5 +919,90 @@ mod tests {
         };
         let failures = check_build_provider(&escaping, &cases).unwrap_err();
         assert!(failures[0].message.contains("output contract"));
+    }
+
+    #[test]
+    fn scoped_frontend_and_confined_backend_cases_enforce_the_new_contracts() {
+        let scope = FrontendScope {
+            component_id: Some("payments".to_string()),
+            group_id: Some("payments-python".to_string()),
+            language_id: Some("python".to_string()),
+            semantic_profile: Some("python-3.11".to_string()),
+        };
+        assert_eq!(check_frontend_scope(&scope), Ok(()));
+        assert_eq!(check_frontend_scope(&FrontendScope::default()), Ok(()));
+        let invalid = FrontendScope {
+            language_id: Some("has space".to_string()),
+            ..FrontendScope::default()
+        };
+        let failures = check_frontend_scope(&invalid).unwrap_err();
+        assert!(failures[0].message.contains("invalid frontend scope"));
+
+        let sent = vec!["src/a.py".to_string(), "src/b.py".to_string()];
+        let report = check_frontend_consumed_files(
+            &sent,
+            &["src/b.py".to_string(), "src/a.py".to_string()],
+            true,
+        )
+        .unwrap();
+        assert!(report.is_complete());
+
+        // Partial consumption is reported; requiring completeness fails.
+        let partial =
+            check_frontend_consumed_files(&sent, &["src/a.py".to_string()], false).unwrap();
+        assert_eq!(partial.unconsumed, vec!["src/b.py".to_string()]);
+        let failures =
+            check_frontend_consumed_files(&sent, &["src/a.py".to_string()], true).unwrap_err();
+        assert!(failures[0].message.contains("unconsumed"));
+
+        // Claiming a file that was never sent fails the contract.
+        let failures = check_frontend_consumed_files(
+            &sent,
+            &["src/a.py".to_string(), "src/never-sent.py".to_string()],
+            false,
+        )
+        .unwrap_err();
+        assert!(failures[0].message.contains("frontend contract"));
+
+        let backend = TextBackend {
+            manifest: manifest("confined-backend", PluginKind::TargetBackend),
+            path: "generated",
+        };
+        let expected = vec![GeneratedFile {
+            relative_path: "generated/2.txt".to_string(),
+            contents: "generated".to_string(),
+        }];
+        let confined = vec![ConfinedBackendCase {
+            name: "under generated".to_string(),
+            ir: 2usize,
+            output_directory: "generated".to_string(),
+            expected: BackendExpectation::Generated(expected.clone()),
+        }];
+        assert_eq!(check_confined_backend(&backend, &confined), Ok(()));
+        assert!(check_confined_backend(&backend, &[]).is_err());
+
+        // The same output under a different output directory is an escape.
+        let wrong_directory = vec![ConfinedBackendCase {
+            output_directory: "other".to_string(),
+            ..confined[0].clone()
+        }];
+        let failures = check_confined_backend(&backend, &wrong_directory).unwrap_err();
+        assert!(failures[0].message.contains("confined output contract"));
+
+        // The standalone checker returns re-rooted files and rejects
+        // case-colliding outputs inside the directory.
+        let confined_files = check_backend_output_confined("generated", &expected).unwrap();
+        assert_eq!(confined_files[0].relative_path, "2.txt");
+        let colliding = vec![
+            GeneratedFile {
+                relative_path: "generated/Models.txt".to_string(),
+                contents: "first".to_string(),
+            },
+            GeneratedFile {
+                relative_path: "generated/models.txt".to_string(),
+                contents: "second".to_string(),
+            },
+        ];
+        assert!(check_backend_output_confined("generated", &colliding).is_err());
     }
 }

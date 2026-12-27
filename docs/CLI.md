@@ -4,13 +4,13 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 
 | Command | Current behavior |
 |---|---|
-| `universal` | Terminal analysis, conversion and scaffold wizard with multi-select targets; also offers a read-only plan preview, a history/plugins/toolchains view and output validation. |
+| `universal` | Terminal wizard. The conversion flow lists inventory components and language groups with frontend status, prompts for component and language selection (resolved through the shared selection model so the choices actually restrict conversion), offers multi-select targets, shows the compatibility matrix/preflight before confirmation, and aborts without writing when preflight is blocked under the fail policy. Mixed-language, multi-target, or narrowed selections execute through the version-2 multi-output service; unrestricted single-language single-target and DTO conversions keep the legacy flow. Also offers a read-only plan preview, a history/plugins/toolchains view and output validation. |
 | `init [path] [--editor]` | Create `universal.project.toml` in an existing directory; never overwrite. `--editor` opens an exact executable from `EDITOR` (or a platform fallback) and validates the edited file. |
 | `analyze [path] [--json]` | Scan manifests, selected source extensions, frameworks, dependencies, ignored directories, resolvable declared workspace members, and local Cargo/JavaScript dependency edges. pnpm `packages` lists support block and one-line flow scalar forms. |
 | `projects [path] [--json]` | List manifest-backed project candidates, resolved Cargo/npm/Yarn/pnpm workspace members, and local Cargo/JavaScript dependency edges found under a directory. |
 | `inventory [path] [--json]` | Multi-language source inventory: components, language groups, per-file classification, dependencies, contracts and a deterministic fingerprint. Mixed-language projects are inventoried as independent groups; nothing is converted by this command. |
 | `parse [path] [--json]` | Syntax-only TypeScript/TSX Tree-sitter report. It does not perform semantic analysis or conversion. |
-| `languages` | List semantic frontends (TypeScript, Python, JavaScript JSDoc, Go; all partial) and recognizable file extensions, explicitly separating identification from semantic support. |
+| `languages` | List semantic frontends (TypeScript, Python, JavaScript JSDoc, Go, Java, Rust; all partial) and recognizable file extensions, explicitly separating identification from semantic support. |
 | `targets` | List current scaffold targets, module conversion targets (Python dataclasses, Rust module, Go module) and the partial structural conversion pairs. |
 | `frameworks` | List only current scaffold framework combinations. |
 | `plugins` / `plugins info <plugin-id>` | List built-in plugin manifests plus installed dynamic plugins, or retrieve one plugin record. |
@@ -26,7 +26,7 @@ All commands run locally. JSON output uses schema version 1 where a schema versi
 | `preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]` | Read-only plan preview: compatibility, operations, diagnostics, dependency mappings, unsupported features and IR node count. It never writes output and reports (instead of failing on) an existing destination. |
 | `watch [path] --spec <file> [--once] [--json]` | Poll the project fingerprint and emit a fresh plan whenever the source changes; `--once` performs a single cycle. Conversion remains a separate confirmed command. |
 | `convert [path] --target <python\|rust\|go> [--target ...] [--source all-supported\|<languages>] [--output <new-path>] [--json]` | Fan-out shorthand without a spec file: one analysis generates every selected target project atomically. Repeatable and comma-separated. Cannot be combined with `--spec` or plugin options. |
-| `convert [path] --spec <file> [--output <path>] [--source-language <typescript\|javascript\|python\|go\|java>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]` | Generate a supported scaffold or convert TypeScript/Python/JavaScript/Go/Java sources. `--source-language` selects one built-in semantic frontend for a module conversion (useful for a mixed-language project; only files of that language are parsed, and it cannot be combined with `--frontend-plugin` or an external module backend). DTO specs emit Pydantic models or standalone Rust structs; module specs (`python` + `dataclasses`, `rust` + `module`, `go` + `module`) emit Python dataclasses, a Rust module or a Go package for interfaces, aliases, enums, and typed functions. A schema version 1 conversion spec may select a backend target and an optional shared target; a schema version 2 spec declares any positive number of `[[outputs]]` entries (resource-capped, not a two-target limit). All outputs publish together atomically. Mixed-language projects are converted per language group into confined subprojects under each target directory; component boundaries are preserved and cross-language calls are not merged. Installed process-isolated frontend, dependency-mapper and validator plugins participate in module conversion; resolver mappings and validator findings appear in the result, manifest, provenance, diagnostics and report. A blocking validator finding prevents publication. Module conversion reuses unchanged generated files per target and reports per-target (`output_cache_status`) and per-file (`output_cache_files`) hit/miss decisions; a changed module invalidates itself and every dependent file. Destination must not exist. |
+| `convert [path] --spec <file> [--output <path>] [--source-language <typescript\|javascript\|python\|go\|java\|rust>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]` | Generate a supported scaffold or convert TypeScript/Python/JavaScript/Go/Java/Rust sources. `--source-language rust` selects the builtin-rust frontend (`.rs` files; macros, traits/generics and other unmodeled constructs are refused). `--source-language` selects one built-in semantic frontend for a module conversion (useful for a mixed-language project; only files of that language are parsed, and it cannot be combined with `--frontend-plugin` or an external module backend). DTO specs emit Pydantic models or standalone Rust structs; module specs (`python` + `dataclasses`, `rust` + `module`, `go` + `module`) emit Python dataclasses, a Rust module or a Go package for interfaces, aliases, enums, and typed functions. A schema version 1 conversion spec may select a backend target and an optional shared target; a schema version 2 spec declares any positive number of `[[outputs]]` entries (resource-capped, not a two-target limit). All outputs publish together atomically. Mixed-language projects are converted per language group into confined subprojects under each target directory; component boundaries are preserved and cross-language calls are not merged. Installed process-isolated frontend, dependency-mapper and validator plugins participate in module conversion; resolver mappings and validator findings appear in the result, manifest, provenance, diagnostics and report. A blocking validator finding prevents publication. Module conversion reuses unchanged generated files per target and reports per-target (`output_cache_status`) and per-file (`output_cache_files`) hit/miss decisions; a changed module invalidates itself and every dependent file. Destination must not exist. |
 | `validate <output-path> [--json]` | Inspect an output: frontend, Python/Rust/Go backend presence and required toolchains. Build and test statuses remain `not-run`. |
 | `validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED` | Run fixed local TypeScript, Python syntax, standalone Rust compile or Go build checks only after explicit confirmation; no shell or installs. Application test status remains `not-run`. |
 | `replace <output-path> --spec <file> --allow-destructive --confirm UNIVERSAL-REPLACE-CONFIRMED` | Replace an existing output with a staged scaffold and retain a sibling backup. |
@@ -55,3 +55,37 @@ internal error (10). `preview` follows the planning codes (2/3/4) and never writ
 structured result or terminal error. Options are validated per command: a flag that belongs to
 another command (for example `--frontend-plugin` on `plan` or `--allow-destructive` on
 `analyze`) is rejected instead of being silently ignored.
+
+## Interactive wizard flow
+
+Running `universal` with no command analyzes the current directory, lets you pick a
+manifest-backed project root, and offers: analyze only, convert, scaffold, choose a different
+project, preview a plan from a spec file, history/plugins/toolchains, or validate an existing output.
+
+The conversion wizard is inventory-driven:
+
+1. It prints the source components and language groups from the shared project inventory,
+   each with its frontend status and file count.
+2. `Select source components [all]` and `Select source languages [all]` accept comma-separated
+   numbers (blank = all). The selection is resolved against the inventory; only the selected
+   files enter conversion. A selection with no convertible files fails preflight.
+3. Targets are multi-select (comma-separated numbers from the printed list).
+4. For module conversions it prints the N x M compatibility matrix and the fail-closed
+   preflight decision. Under the fail policy a blocked cell aborts the wizard before the
+   output prompt, and nothing is written. (DTO conversions keep their existing plan-preview
+   compatibility line; the module-pair evidence list does not cover DTO targets yet.)
+5. Mixed-language selections, multi-target module conversions, and selections narrowed by
+   component or language execute through a synthesized version-2 conversion specification
+   (`convert_module_for_conversion_spec`, fanout/atomic). This route does not prompt for
+   dependency-resolver/validator plugins; use `convert --spec` for plugin dispatch.
+   Unrestricted single-language single-target module conversions and DTO conversions keep
+   the legacy prompts (source language, resolver, validator) and output layout.
+6. You confirm the output directory explicitly; declining writes nothing.
+
+## MCP version-2 jobs from the CLI seat
+
+`mcp --stdio --allow-new-output` jobs accept a version-2 form in addition to the version-1
+`toml` form; see `docs/MCP.md` ("Version-2 multi-output jobs") for the `outputs`/`sources`
+arguments and their validation rules. The CLI `jobs` commands read persisted results for both
+forms; retry of a failed version-2 job happens through the originating MCP server session
+(`universal_retry_job`), as with version-1 jobs.
