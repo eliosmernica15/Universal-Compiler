@@ -74,20 +74,20 @@
           {
             "confidence": 65,
             "kind": "extension",
-            "path": "cpp/legacy.cpp",
+            "path": "cpp/calc.cpp",
             "value": "cpp"
           }
         ],
         "component_id": "component:.",
-        "content_digest": "b8066c14109dcc40c401560d03c593d5b231a05935e7acf15e97794fed156892",
+        "content_digest": "ab993021544962a785bbebfb0f0670ffb6d68aad8c4637634a04333c6964ca37",
         "encoding_status": "utf-8",
         "group_id": "group:.:cpp",
-        "id": "file:cpp/legacy.cpp",
-        "kind": "identified-only-source",
+        "id": "file:cpp/calc.cpp",
+        "kind": "supported-source",
         "language": "cpp",
-        "relative_path": "cpp/legacy.cpp",
-        "size_bytes": 94,
-        "translatable": false
+        "relative_path": "cpp/calc.cpp",
+        "size_bytes": 1003,
+        "translatable": true
       },
       {
         "classification_evidence": [
@@ -270,7 +270,7 @@
         "translatable": true
       }
     ],
-    "fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
+    "fingerprint": "7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9",
     "language_groups": [
       {
         "component_ids": [
@@ -291,13 +291,13 @@
           "component:."
         ],
         "files": [
-          "file:cpp/legacy.cpp"
+          "file:cpp/calc.cpp"
         ],
-        "frontend_status": "IDENTIFIED",
+        "frontend_status": "SEMANTIC",
         "id": "group:.:cpp",
         "language": "cpp",
         "manifest_roots": [],
-        "semantic_profile": "identified-v1"
+        "semantic_profile": "cpp-semantic-v1"
       },
       {
         "component_ids": [

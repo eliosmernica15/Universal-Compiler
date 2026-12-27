@@ -1,6 +1,6 @@
 {
-  "config_fingerprint": "6105260eb3611cada2f77ddb0254679b651d361b32832138b129345ea0e585f0",
-  "declaration_count": 40,
+  "config_fingerprint": "24f024f7f9e0812081a31f6ea9b3c38d62395fd607a4b96eb09b467777893d52",
+  "declaration_count": 52,
   "groups": [
     {
       "component_id": "component:.",
@@ -12,6 +12,16 @@
       "frontend_version": "0.4.1",
       "group_id": "group:.:c",
       "language": "c"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "cpp/calc.cpp"
+      ],
+      "frontend_id": "builtin-cpp",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:cpp",
+      "language": "cpp"
     },
     {
       "component_id": "component:.",
@@ -77,7 +87,7 @@
   "operation": "mixed-source-multi-target",
   "project_ir_schema_version": 1,
   "schema_version": 1,
-  "source_fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
+  "source_fingerprint": "7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9",
   "targets": [
     {
       "directory": "python",

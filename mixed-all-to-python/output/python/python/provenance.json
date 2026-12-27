@@ -1,5 +1,5 @@
 {
-  "config_fingerprint": "569815055de5feb9ed50e23a155421194c98d736e28eed161c3474d8cf6f7c2a",
+  "config_fingerprint": "41792b9cfdb7bbc892fde6d6f56b663a6b8545757b9c3360bb1599fa009813cb",
   "declaration_count": 4,
   "dependency_mappings": [],
   "dependency_resolver": null,
@@ -10,7 +10,7 @@
     "backend": null,
     "dependency_resolver": null,
     "frontend": {
-      "compiler_version": "0.4.0",
+      "compiler_version": "0.4.1",
       "id": "python",
       "kind": "builtin"
     },

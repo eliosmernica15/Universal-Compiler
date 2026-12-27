@@ -1,9 +1,9 @@
 # UNIVERSAL Conversion Report
 
 - Operation: mixed-source to multi-target
-- Source fingerprint: d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732
-- Languages: c, go, java, javascript, python, rust, typescript
-- Declarations: 40
+- Source fingerprint: 7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9
+- Languages: c, cpp, go, java, javascript, python, rust, typescript
+- Declarations: 52
 - Build status: not-run
 - Test status: not-run
 

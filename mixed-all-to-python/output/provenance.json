@@ -1,14 +1,35 @@
 {
-  "config_fingerprint": "8cdc0ffe97014680d1405c64a40dd65c9c1580aedde9428bef0d031cbb6b61c8",
-  "declaration_count": 28,
+  "config_fingerprint": "1d5b2b1fdf04321579ce671f5ef910f215b6b6ab47f94d89fac793c5eb9ebbf7",
+  "declaration_count": 52,
   "groups": [
+    {
+      "component_id": "component:.",
+      "files": [
+        "c/calc.c",
+        "c/legacy.c"
+      ],
+      "frontend_id": "builtin-c",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:c",
+      "language": "c"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "cpp/calc.cpp"
+      ],
+      "frontend_id": "builtin-cpp",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:cpp",
+      "language": "cpp"
+    },
     {
       "component_id": "component:.",
       "files": [
         "go/pricing.go"
       ],
       "frontend_id": "builtin-go",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:go",
       "language": "go"
     },
@@ -18,7 +39,7 @@
         "java/Money.java"
       ],
       "frontend_id": "builtin-java",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:java",
       "language": "java"
     },
@@ -28,7 +49,7 @@
         "javascript/pricing.js"
       ],
       "frontend_id": "builtin-javascript",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:javascript",
       "language": "javascript"
     },
@@ -38,7 +59,7 @@
         "python/inventory.py"
       ],
       "frontend_id": "builtin-python",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:python",
       "language": "python"
     },
@@ -48,7 +69,7 @@
         "rust/cart.rs"
       ],
       "frontend_id": "builtin-rust",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:rust",
       "language": "rust"
     },
@@ -58,7 +79,7 @@
         "typescript/cart.ts"
       ],
       "frontend_id": "builtin-typescript",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:typescript",
       "language": "typescript"
     }
@@ -66,7 +87,7 @@
   "operation": "mixed-source-multi-target",
   "project_ir_schema_version": 1,
   "schema_version": 1,
-  "source_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "source_fingerprint": "7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9",
   "targets": [
     {
       "directory": "python",

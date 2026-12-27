@@ -1,14 +1,35 @@
 {
-  "config_fingerprint": "906fb6443e9fa184052dec8c2f2e5e2aa18f0ff9de5794e6d323805b22b38dc9",
-  "declaration_count": 24,
+  "config_fingerprint": "2269db36199fed2a63c92abf2068364debe7a5dc4c8c95fcff37defc8aecf32e",
+  "declaration_count": 48,
   "groups": [
+    {
+      "component_id": "component:.",
+      "files": [
+        "c/calc.c",
+        "c/legacy.c"
+      ],
+      "frontend_id": "builtin-c",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:c",
+      "language": "c"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "cpp/calc.cpp"
+      ],
+      "frontend_id": "builtin-cpp",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:cpp",
+      "language": "cpp"
+    },
     {
       "component_id": "component:.",
       "files": [
         "go/pricing.go"
       ],
       "frontend_id": "builtin-go",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:go",
       "language": "go"
     },
@@ -18,7 +39,7 @@
         "java/Money.java"
       ],
       "frontend_id": "builtin-java",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:java",
       "language": "java"
     },
@@ -28,7 +49,7 @@
         "javascript/pricing.js"
       ],
       "frontend_id": "builtin-javascript",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:javascript",
       "language": "javascript"
     },
@@ -38,7 +59,7 @@
         "rust/cart.rs"
       ],
       "frontend_id": "builtin-rust",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:rust",
       "language": "rust"
     },
@@ -48,7 +69,7 @@
         "typescript/cart.ts"
       ],
       "frontend_id": "builtin-typescript",
-      "frontend_version": "0.4.0",
+      "frontend_version": "0.4.1",
       "group_id": "group:.:typescript",
       "language": "typescript"
     }
@@ -56,7 +77,7 @@
   "operation": "mixed-source-multi-target",
   "project_ir_schema_version": 1,
   "schema_version": 1,
-  "source_fingerprint": "7457c6abfa9c5f625403832cb4cc0ede81ec770808ec5427158ccefecd808812",
+  "source_fingerprint": "7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9",
   "targets": [
     {
       "directory": "python",

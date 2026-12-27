@@ -38,6 +38,40 @@
       {
         "backend_status": "PARTIAL",
         "diagnostics": [],
+        "frontend_id": "builtin-cpp",
+        "frontend_status": "PARTIAL",
+        "known_unsupported": [
+          "classes, namespaces and templates",
+          "pointers (except const char *)",
+          "non-const references",
+          "arrays, structs, unions and enums",
+          "typedefs and named types other than std::string",
+          "plain char",
+          "casts and sizeof",
+          "switch, goto and do-while",
+          "macros and preprocessor directives beyond #include",
+          "mutable globals",
+          "integer division",
+          "string comparison"
+        ],
+        "output_directory": "rust",
+        "output_id": "rust",
+        "source_language": "cpp",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed free functions",
+          "std::string by value and const&",
+          "string concatenation",
+          "file-scope const variables",
+          "control flow",
+          "calls between defined functions"
+        ],
+        "target_id": "rust-module",
+        "tested_pair": true
+      },
+      {
+        "backend_status": "PARTIAL",
+        "diagnostics": [],
         "frontend_id": "builtin-go",
         "frontend_status": "PARTIAL",
         "known_unsupported": [
@@ -483,9 +517,51 @@
         ],
         "supports_incremental_parsing": true,
         "supports_module_resolution": false
+      },
+      {
+        "canonical": "cpp",
+        "conformance_suite": "frontend_properties, cpp_frontend",
+        "display_name": "C++ semantic frontend",
+        "extensions": [
+          "cpp",
+          "cc",
+          "cxx"
+        ],
+        "frontend_id": "builtin-cpp",
+        "inventory_status": "SEMANTIC",
+        "known_unsupported": [
+          "classes, namespaces and templates",
+          "pointers (except const char *)",
+          "non-const references",
+          "arrays, structs, unions and enums",
+          "typedefs and named types other than std::string",
+          "plain char",
+          "casts and sizeof",
+          "switch, goto and do-while",
+          "macros and preprocessor directives beyond #include",
+          "mutable globals",
+          "integer division",
+          "string comparison"
+        ],
+        "language_id": "cpp",
+        "native_ffi": true,
+        "parser_dependency": "tree-sitter-cpp 0.23",
+        "parser_license": "MIT",
+        "semantic_profile": "cpp-semantic-v1",
+        "status": "PARTIAL",
+        "supported_features": [
+          "typed free functions",
+          "std::string by value and const&",
+          "string concatenation",
+          "file-scope const variables",
+          "control flow",
+          "calls between defined functions"
+        ],
+        "supports_incremental_parsing": true,
+        "supports_module_resolution": false
       }
     ],
-    "inventory_fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
+    "inventory_fingerprint": "7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9",
     "outputs": [
       "rust"
     ],
@@ -495,6 +571,7 @@
     ],
     "selected_languages": [
       "c",
+      "cpp",
       "go",
       "java",
       "javascript",
@@ -504,8 +581,8 @@
     ],
     "unsupported_policy": "fail"
   },
-  "config_fingerprint": "ccbad3d096ef0bc947a492a13868120a7f199c4f0e53843694f879579467a2a2",
-  "declaration_count": 40,
+  "config_fingerprint": "67c3fb63e97086e2e3a2987351e15e8f9e91d52e0b193de8d01867fe9ff0044f",
+  "declaration_count": 52,
   "groups": [
     {
       "component_id": "component:.",
@@ -517,6 +594,16 @@
       "frontend_version": "0.4.1",
       "group_id": "group:.:c",
       "language": "c"
+    },
+    {
+      "component_id": "component:.",
+      "files": [
+        "cpp/calc.cpp"
+      ],
+      "frontend_id": "builtin-cpp",
+      "frontend_version": "0.4.1",
+      "group_id": "group:.:cpp",
+      "language": "cpp"
     },
     {
       "component_id": "component:.",
@@ -581,7 +668,7 @@
   ],
   "operation": "mixed-source-multi-target",
   "schema_version": 1,
-  "source_fingerprint": "d1e4144abdf848bf69ff400296641efad234e27278a447c81c22f3a96ea6b732",
+  "source_fingerprint": "7f2926a292e2e238193bf85e426ff6ac89ca94a9f12c72dac579383e402310a9",
   "status": "converted",
   "targets": [
     {
