@@ -134,9 +134,25 @@ fn csharp_source_matches_generated_python_rust_and_go() {
         }
         program.push_str("} }\n");
         std::fs::write(oracle_dir.join("Program.cs"), program).unwrap();
+        // Target the installed SDK's framework: building for an older
+        // framework succeeds everywhere, but running it fails where only
+        // the newer runtime is installed (notably macOS runners).
+        let sdk_version = Command::new("dotnet")
+            .arg("--version")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        let major: u32 = sdk_version
+            .split('.')
+            .next()
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(8);
+        let framework = format!("net{major}.0");
         std::fs::write(
             oracle_dir.join("oracle.csproj"),
-            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>disable</ImplicitUsings><Nullable>disable</Nullable></PropertyGroup></Project>\n",
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>{framework}</TargetFramework><ImplicitUsings>disable</ImplicitUsings><Nullable>disable</Nullable></PropertyGroup></Project>\n"
+            ),
         )
         .unwrap();
         let build = Command::new("dotnet")
