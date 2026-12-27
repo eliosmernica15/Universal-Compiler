@@ -147,7 +147,11 @@ fn c_source_matches_generated_python_rust_and_go() {
         ]
         .join("\n");
         std::fs::write(oracle_dir.join("calc.h"), format!("{prototypes}\n")).unwrap();
-        let oracle_name = if cfg!(windows) { "oracle.exe" } else { "oracle" };
+        let oracle_name = if cfg!(windows) {
+            "oracle.exe"
+        } else {
+            "oracle"
+        };
         let compile = Command::new("cc")
             .args(["-std=c11", "-O2", "-o", oracle_name, "calc.c", "main.c"])
             .current_dir(&oracle_dir)
