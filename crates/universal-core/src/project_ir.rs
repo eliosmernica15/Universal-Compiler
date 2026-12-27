@@ -31,6 +31,7 @@ pub const PROJECT_IR_LANGUAGE_PROFILES: &[(&str, &str)] = &[
     ("java", "java-semantic-v1"),
     ("rust", "rust-semantic-v1"),
     ("c", "c-semantic-v1"),
+    ("cpp", "cpp-semantic-v1"),
 ];
 
 pub const SYMBOL_RESOLUTIONS: &[&str] = &["resolved", "ambiguous", "unresolved"];
