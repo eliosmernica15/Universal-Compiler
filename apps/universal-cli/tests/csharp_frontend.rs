@@ -111,7 +111,14 @@ const CALLS: &[(&str, &str, &str)] = &[
 ];
 
 fn cc_available() -> bool {
-    Command::new("dotnet").arg("--version").output().is_ok()
+    // A bare SDK without any shared runtime cannot run the oracle binary
+    // even when `dotnet --version` succeeds.
+    let runtimes = Command::new("dotnet")
+        .args(["--list-runtimes"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    runtimes.contains("Microsoft.NETCore.App")
 }
 
 #[test]
@@ -171,7 +178,11 @@ fn csharp_source_matches_generated_python_rust_and_go() {
         } else {
             "oracle"
         };
+        // Some runners ship an SDK whose matching runtime is not the
+        // default roll-forward target (notably macOS); allow the apphost
+        // to roll forward to the installed runtime.
         let run = Command::new(oracle_dir.join("bin").join(exe_name))
+            .env("DOTNET_ROLL_FORWARD", "LatestMajor")
             .output()
             .unwrap();
         assert_eq!(expected, lines(run, "dotnet oracle"));
