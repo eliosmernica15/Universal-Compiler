@@ -25,8 +25,8 @@ use crate::{
     canonical_language_id, extract_c_semantic_ir, extract_cpp_semantic_ir,
     extract_csharp_semantic_ir, extract_dart_semantic_ir, extract_go_semantic_ir,
     extract_java_semantic_ir, extract_kotlin_semantic_ir, extract_python_semantic_ir,
-    extract_rust_semantic_ir, extract_typescript_semantic_ir, frontend_status, ProjectError,
-    ProjectSourceInventory, SelectionResolution, SourceFileRecord,
+    extract_rust_semantic_ir, extract_swift_semantic_ir, extract_typescript_semantic_ir,
+    frontend_status, ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -457,6 +457,43 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "continue inside a for with an update",
         ],
     },
+    FrontendDescriptor {
+        language_id: "swift",
+        frontend_id: "builtin-swift",
+        display_name: "Swift semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "swift-semantic-v1",
+        extensions: &["swift"],
+        parser_dependency: "tree-sitter-swift 0.7",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, swift_frontend",
+        supported_features: &[
+            "top-level functions",
+            "let constants",
+            "primitives, String and optional types",
+            "control flow",
+            "integer range loops",
+            "conditional expressions",
+            "calls between defined functions",
+        ],
+        known_unsupported: &[
+            "imports and types (classes, structs, enums, protocols)",
+            "generics",
+            "closures",
+            "Float, Character and Any",
+            "optional binding and unwrapping",
+            "guard, switch and do statements",
+            "string interpolation",
+            "integer division",
+            "string comparison",
+            "nil literals",
+            "labeled arguments and default values",
+            "continue inside a range-for",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -485,6 +522,7 @@ fn extract_for_language(
         "csharp" => extract_csharp_semantic_ir(sources),
         "kotlin" => extract_kotlin_semantic_ir(sources),
         "dart" => extract_dart_semantic_ir(sources),
+        "swift" => extract_swift_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

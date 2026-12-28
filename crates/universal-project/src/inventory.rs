@@ -81,6 +81,7 @@ pub const SUPPORTED_SOURCE_LANGUAGES: &[&str] = &[
     "csharp",
     "kotlin",
     "dart",
+    "swift",
 ];
 
 /// Every canonical language ID the detector can emit.
@@ -150,7 +151,7 @@ pub fn frontend_status(language: &str) -> &'static str {
     match canonical_language_id(language) {
         Some(
             "typescript" | "python" | "go" | "java" | "rust" | "c" | "cpp" | "csharp" | "kotlin"
-            | "dart",
+            | "dart" | "swift",
         ) => STATUS_SEMANTIC,
         Some("javascript") => STATUS_PARTIAL,
         Some(_) => STATUS_IDENTIFIED,
@@ -172,6 +173,7 @@ fn semantic_profile(language: &str) -> &'static str {
         "csharp" => "csharp-semantic-v1",
         "kotlin" => "kotlin-semantic-v1",
         "dart" => "dart-semantic-v1",
+        "swift" => "swift-semantic-v1",
         _ => "identified-v1",
     }
 }
@@ -247,6 +249,7 @@ fn frontend_accepts(language: &str, relative: &str) -> bool {
         "csharp" => extension == "cs",
         "kotlin" => matches!(extension, "kt" | "kts"),
         "dart" => extension == "dart",
+        "swift" => extension == "swift",
         _ => true,
     }
 }
@@ -1058,6 +1061,7 @@ pub fn read_module_sources_for_selection(
         crate::SourceLanguage::CSharp => crate::read_csharp_sources(path)?,
         crate::SourceLanguage::Kotlin => crate::read_kotlin_sources(path)?,
         crate::SourceLanguage::Dart => crate::read_dart_sources(path)?,
+        crate::SourceLanguage::Swift => crate::read_swift_sources(path)?,
     };
     let selected = resolution
         .selected_paths

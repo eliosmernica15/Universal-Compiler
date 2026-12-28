@@ -361,6 +361,7 @@ impl ExternalFrontend for RestrictedFilesFrontend {
             "csharp" => universal_project::extract_csharp_semantic_ir(&selected),
             "kotlin" => universal_project::extract_kotlin_semantic_ir(&selected),
             "dart" => universal_project::extract_dart_semantic_ir(&selected),
+            "swift" => universal_project::extract_swift_semantic_ir(&selected),
             other => {
                 return Err(format!(
                     "no built-in semantic frontend for restricted selection `{other}`"
@@ -419,6 +420,7 @@ fn extract_module_ir_cached(
         "csharp" => universal_project::extract_csharp_semantic_ir(sources)?,
         "kotlin" => universal_project::extract_kotlin_semantic_ir(sources)?,
         "dart" => universal_project::extract_dart_semantic_ir(sources)?,
+        "swift" => universal_project::extract_swift_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
     let digest = ir_digest(&ir).map_err(|error| {

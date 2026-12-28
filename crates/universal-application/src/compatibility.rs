@@ -51,6 +51,9 @@ const VERIFIED_PAIRS: &[(&str, &str)] = &[
     ("dart", "python-dataclasses-module"),
     ("dart", "rust-module"),
     ("dart", "go-module"),
+    ("swift", "python-dataclasses-module"),
+    ("swift", "rust-module"),
+    ("swift", "go-module"),
 ];
 
 pub fn pair_is_tested(language: &str, target_id: &str) -> bool {
@@ -249,7 +252,7 @@ mod tests {
                 language_groups: vec![
                     "group:typescript".into(),
                     "group:python".into(),
-                    "group:swift".into(),
+                    "group:scala".into(),
                 ],
                 manifest_evidence: Vec::new(),
                 dependencies: Vec::new(),
@@ -257,7 +260,7 @@ mod tests {
             language_groups: vec![
                 ("typescript", "group:typescript"),
                 ("python", "group:python"),
-                ("swift", "group:swift"),
+                ("scala", "group:scala"),
             ]
             .into_iter()
             .map(|(language, id)| LanguageGroup {
@@ -273,7 +276,7 @@ mod tests {
             files: vec![
                 file("file:src/app.ts", "src/app.ts", "typescript"),
                 file("file:src/models.py", "src/models.py", "python"),
-                file("file:src/Legacy.swift", "src/Legacy.swift", "swift"),
+                file("file:src/Legacy.scala", "src/Legacy.scala", "scala"),
             ],
             project_graph: ProjectGraph::default(),
             dependencies: Vec::new(),
@@ -303,9 +306,9 @@ mod tests {
             &[
                 "file:src/app.ts",
                 "file:src/models.py",
-                "file:src/Legacy.swift",
+                "file:src/Legacy.scala",
             ],
-            &["typescript", "python", "swift"],
+            &["typescript", "python", "scala"],
         );
         let outputs = vec![
             output("python", "python", "dataclasses", "python"),
@@ -317,7 +320,7 @@ mod tests {
             &outputs,
             UnsupportedSourcePolicy::Fail,
         );
-        assert_eq!(matrix["blocked_cells"], 2); // swift x2 (no wired frontend)
+        assert_eq!(matrix["blocked_cells"], 2); // scala x2 (no wired frontend)
         assert_eq!(matrix["allows_full_conversion"], false);
         let cells = matrix["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 6);
@@ -327,7 +330,7 @@ mod tests {
                 && cell["target_id"] == "rust-module"
                 && cell["status"] == "PARTIAL"
                 && cell["tested_pair"] == true));
-        assert!(cells.iter().any(|cell| cell["source_language"] == "swift"
+        assert!(cells.iter().any(|cell| cell["source_language"] == "scala"
             && cell["status"] == "BLOCKED"
             && cell["tested_pair"] == false));
         assert!(preflight_decision(&matrix, UnsupportedSourcePolicy::Fail).is_err());
@@ -353,6 +356,7 @@ mod tests {
         assert!(pair_is_tested("csharp", "rust-module"));
         assert!(pair_is_tested("kotlin", "rust-module"));
         assert!(pair_is_tested("dart", "rust-module"));
+        assert!(pair_is_tested("swift", "rust-module"));
         // Exercised end to end by apps/universal-cli/tests/rust_frontend.rs
         // against rustc (oracle), Python, Rust and Go on this toolchain.
         assert!(pair_is_tested("rust", "python-dataclasses-module"));

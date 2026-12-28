@@ -2795,6 +2795,9 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::Dart => {
                                 universal_project::extract_dart_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::Swift => {
+                                universal_project::extract_swift_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),

@@ -421,6 +421,45 @@ drivers (and the Dart SDK as oracle where available) in
 `apps/universal-cli/tests/dart_frontend.rs`; refusals publish
 nothing.
 
+## Swift source language
+
+Swift is parsed with Tree-sitter Swift (the MIT-licensed
+`tree-sitter-swift` 0.7 grammar) in-process; no Swift/Xcode runtime
+is invoked by the compiler, and `swiftc` acts only as the test
+oracle when present. Accepted: top-level functions and file-scope
+`let` constants with literal initializers; `Void`, `Int` and
+fixed-width spellings, `Double`, `Bool`, `String`, and optional
+`T?` (a non-optional value may initialize or be assigned to an
+optional binding); `let`/`var` locals with initializers, including
+inferred types; `=`, `+=`, `-=`, `*=`, `/=`, `%=` assignments;
+`if`/`else`, `while`, integer range loops `for i in a...b`
+(inclusive) and `for i in a..<b` (exclusive), desugared to a
+`while` with the increment appended; `return`, `break`,
+`continue`; arithmetic, comparison, equality, `&&`, `||` and `!`
+over matching operand types, string concatenation with `+`, `?:`
+expressions, calls to defined top-level functions by bare name
+with unlabeled (`_`) arguments, and file-scope `let` reads.
+Function parameters are immutable, as in Swift.
+
+Refused with file:line:column (nothing is published): imports;
+classes, structs, enums and protocols; extensions; generics;
+closures (including trailing closures and calls through closure
+values); `Float`/`Character`/`Any` and named types; casts and
+`as`/`is` type tests; optional binding (`if let`/`while let`),
+force-unwrap (`!`) and `nil` literals; `guard`, `switch` and `do`
+statements; string interpolation (`\(...)`);
+locals without initializers; computed properties; mutable
+top-level `var`; labeled arguments and default parameter values;
+integer division, float `%`, bitwise/shift operators, string
+comparison, mixed int/float operands, `continue` inside a
+range-for (it would skip the increment in the targets), and calls
+to undefined functions such as `print`. Swift `Int` traps on
+overflow like the backends fail loudly; programs that stay in
+range behave identically. Verified against the generated
+Python/Rust/Go drivers (and `swiftc` as oracle where available)
+in `apps/universal-cli/tests/swift_frontend.rs`; refusals publish
+nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

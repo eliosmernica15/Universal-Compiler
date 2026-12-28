@@ -9,7 +9,7 @@ use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
     extract_dart_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
     extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
-    extract_typescript_semantic_ir,
+    extract_swift_semantic_ir, extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -49,6 +49,12 @@ int fib(int n) {\n  var a = 0;\n  var b = 1;\n  var i = 0;\n  while (i < n) {\n 
 double area(double w, double h) {\n  return w * h * scale;\n}\n\n\
 int sumTo(int n) {\n  var t = 0;\n  for (var i = 1; i <= n; i++) {\n    t += i;\n  }\n  return t;\n}\n\n\
 String greet(String name) {\n  return name + '!';\n}\n";
+
+const SWIFT_SEED: &str = "let scale: Double = 2.5\n\n\
+func fib(_ n: Int) -> Int {\n    var a = 0\n    var b = 1\n    var i = 0\n    while i < n {\n        let next = a + b\n        a = b\n        b = next\n        i += 1\n    }\n    return a\n}\n\n\
+func area(_ w: Double, _ h: Double) -> Double {\n    return w * h * scale\n}\n\n\
+func sumTo(_ n: Int) -> Int {\n    var t = 0\n    for i in 1...n {\n        t += i\n    }\n    return t\n}\n\n\
+func greet(_ name: String) -> String {\n    return name + \"!\"\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -1459,6 +1465,61 @@ fn dart_support_profile_is_explicit() {
     ] {
         let result =
             extract_dart_semantic_ir(&[("m.dart".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn swift_support_profile_is_explicit() {
+    let ir = extract_swift_semantic_ir(&[("m.swift".to_string(), SWIFT_SEED.as_bytes().to_vec())])
+        .expect("the Swift seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        (
+            "import",
+            "import Foundation\nfunc f() -> Int { return 1 }\n",
+        ),
+        ("struct", "struct Foo {}\n"),
+        (
+            "closure",
+            "func f() -> Int { let g = { (x: Int) -> Int in return x + 1 }; return g(1) }\n",
+        ),
+        (
+            "interpolation",
+            "func f(_ x: Int) -> String { return \"v=\\(x)\" }\n",
+        ),
+        (
+            "integer division",
+            "func f(_ a: Int, _ b: Int) -> Int { return a / b }\n",
+        ),
+        ("undefined call", "func f() -> Int { return missing() }\n"),
+        ("float type", "func f() -> Float { return 1.5 }\n"),
+        (
+            "optional binding",
+            "func f(_ x: Int?) -> Int { if let y = x { return y }; return 0 }\n",
+        ),
+        (
+            "string equality",
+            "func f(_ a: String, _ b: String) -> Bool { return a == b }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "func f(_ a: Int) -> Double { return Double(a) + 1.5 }\n",
+        ),
+        ("nil literal", "func f() -> Int? { return nil }\n"),
+        (
+            "mutable top-level var",
+            "var x = 1\nfunc f() -> Int { return x }\n",
+        ),
+        (
+            "switch statement",
+            "func f(_ x: Int) -> Int { switch x { case 1: return 1; default: return 0 } }\n",
+        ),
+        ("print call", "func main() { print(1) }\n"),
+    ] {
+        let result =
+            extract_swift_semantic_ir(&[("m.swift".to_string(), source.as_bytes().to_vec())]);
         assert!(result.is_err(), "{label} should be refused: {source}");
     }
 }
