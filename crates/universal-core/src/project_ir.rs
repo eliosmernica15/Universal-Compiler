@@ -36,6 +36,7 @@ pub const PROJECT_IR_LANGUAGE_PROFILES: &[(&str, &str)] = &[
     ("kotlin", "kotlin-semantic-v1"),
     ("dart", "dart-semantic-v1"),
     ("swift", "swift-semantic-v1"),
+    ("scala", "scala-semantic-v1"),
 ];
 
 pub const SYMBOL_RESOLUTIONS: &[&str] = &["resolved", "ambiguous", "unresolved"];

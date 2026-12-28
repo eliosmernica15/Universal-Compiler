@@ -9,7 +9,7 @@ use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
     extract_dart_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
     extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
-    extract_swift_semantic_ir, extract_typescript_semantic_ir,
+    extract_scala_semantic_ir, extract_swift_semantic_ir, extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -55,6 +55,8 @@ func fib(_ n: Int) -> Int {\n    var a = 0\n    var b = 1\n    var i = 0\n    wh
 func area(_ w: Double, _ h: Double) -> Double {\n    return w * h * scale\n}\n\n\
 func sumTo(_ n: Int) -> Int {\n    var t = 0\n    for i in 1...n {\n        t += i\n    }\n    return t\n}\n\n\
 func greet(_ name: String) -> String {\n    return name + \"!\"\n}\n";
+
+const SCALA_SEED: &str = "object Calc {\n  val Scale: Double = 2.5\n\n  def fib(n: Int): Int = {\n    var a = 0\n    var b = 1\n    var i = 0\n    while (i < n) {\n      val next = a + b\n      a = b\n      b = next\n      i += 1\n    }\n    a\n  }\n\n  def area(w: Double, h: Double): Double = w * h * Scale\n\n  def sumTo(n: Int): Int = {\n    var t = 0\n    for (i <- 1 to n) {\n      t += i\n    }\n    t\n  }\n\n  def greet(name: String): String = name + \"!\"\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -1520,6 +1522,66 @@ fn swift_support_profile_is_explicit() {
     ] {
         let result =
             extract_swift_semantic_ir(&[("m.swift".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn scala_support_profile_is_explicit() {
+    let ir = extract_scala_semantic_ir(&[("m.scala".to_string(), SCALA_SEED.as_bytes().to_vec())])
+        .expect("the Scala seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("package", "package foo\nobject Calc {}\n"),
+        ("import", "import scala.math.Pi\nobject Calc {}\n"),
+        ("class", "class Foo\n"),
+        ("two objects", "object A {}\nobject B {}\n"),
+        (
+            "lambda",
+            "object Calc { def f(): Int = { val g = (x: Int) => x + 1; g(1) } }\n",
+        ),
+        (
+            "interpolation",
+            "object Calc { def f(x: Int): String = s\"v=$x\" }\n",
+        ),
+        (
+            "integer division",
+            "object Calc { def f(a: Int, b: Int): Int = a / b }\n",
+        ),
+        (
+            "undefined call",
+            "object Calc { def f(): Int = missing() }\n",
+        ),
+        ("float type", "object Calc { def f(): Float = 1.5f }\n"),
+        (
+            "pattern match",
+            "object Calc { def f(x: Int): Int = x match { case 1 => 1 } }\n",
+        ),
+        (
+            "string equality",
+            "object Calc { def f(a: String, b: String): Boolean = a == b }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "object Calc { def f(a: Int): Double = a + 1.5 }\n",
+        ),
+        ("null literal", "object Calc { def f(): String = null }\n"),
+        (
+            "mutable object var",
+            "object Calc { var x = 1; def f(): Int = x }\n",
+        ),
+        (
+            "println call",
+            "object Calc { def main(): Unit = println(1) }\n",
+        ),
+        (
+            "generic function",
+            "object Calc { def id[T](x: T): T = x }\n",
+        ),
+    ] {
+        let result =
+            extract_scala_semantic_ir(&[("m.scala".to_string(), source.as_bytes().to_vec())]);
         assert!(result.is_err(), "{label} should be refused: {source}");
     }
 }

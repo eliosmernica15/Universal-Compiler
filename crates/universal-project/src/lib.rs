@@ -22,6 +22,7 @@ mod inventory;
 mod java_semantic;
 mod javascript_jsdoc;
 mod kotlin_semantic;
+mod scala_semantic;
 mod swift_semantic;
 pub use c_semantic::{extract_c_semantic_ir, read_c_sources};
 pub use cpp_semantic::{extract_cpp_semantic_ir, read_cpp_sources};
@@ -33,6 +34,7 @@ pub use frontend_registry::{
 };
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
 pub use kotlin_semantic::{extract_kotlin_semantic_ir, read_kotlin_sources};
+pub use scala_semantic::{extract_scala_semantic_ir, read_scala_sources};
 pub use swift_semantic::{extract_swift_semantic_ir, read_swift_sources};
 mod rust_semantic;
 pub use inventory::{
@@ -151,6 +153,7 @@ pub enum SourceLanguage {
     Kotlin,
     Dart,
     Swift,
+    Scala,
 }
 
 impl SourceLanguage {
@@ -167,6 +170,7 @@ impl SourceLanguage {
             Self::Kotlin => "kotlin",
             Self::Dart => "dart",
             Self::Swift => "swift",
+            Self::Scala => "scala",
         }
     }
 
@@ -184,6 +188,7 @@ impl SourceLanguage {
             "kotlin" => Some(Self::Kotlin),
             "dart" => Some(Self::Dart),
             "swift" => Some(Self::Swift),
+            "scala" => Some(Self::Scala),
             _ => None,
         }
     }
@@ -205,6 +210,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let kotlin = read_kotlin_sources(path)?;
     let dart = read_dart_sources(path)?;
     let swift = read_swift_sources(path)?;
+    let scala = read_scala_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
@@ -217,6 +223,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
         (SourceLanguage::Kotlin, kotlin),
         (SourceLanguage::Dart, dart),
         (SourceLanguage::Swift, swift),
+        (SourceLanguage::Scala, scala),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -224,7 +231,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go, Java, Rust, C, C++, C#, Kotlin, Dart or Swift source files were found"
+            "no TypeScript, Python, Go, Java, Rust, C, C++, C#, Kotlin, Dart, Swift or Scala source files were found"
                 .to_string(),
         )),
         1 => Ok(present.remove(0)),

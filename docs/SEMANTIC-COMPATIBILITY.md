@@ -460,6 +460,47 @@ Python/Rust/Go drivers (and `swiftc` as oracle where available)
 in `apps/universal-cli/tests/swift_frontend.rs`; refusals publish
 nothing.
 
+## Scala source language
+
+Scala is parsed with Tree-sitter Scala (the MIT-licensed
+`tree-sitter-scala` 0.26 grammar) in-process; no Scala/JVM runtime
+is invoked by the compiler, and `scalac` acts only as the test
+oracle when present. Accepted: a single top-level `object` per
+file holding typed functions with an explicit return type and
+`val` constants with literal initializers; `Unit`, `Int`/`Long`
+and narrower spellings, `Double`, `Boolean`, `String`; `val`
+immutable and `var` mutable locals with initializers, including
+inferred types; `=` and `+=`, `-=`, `*=`, `/=`, `%=` assignments
+(compound assignments arrive as infix expressions); `if`/`else`
+as statements and as expressions; `while`; integer range loops
+`for (i <- a to b)` (inclusive) and `for (i <- a until b)`
+(exclusive), desugared to a `while` with the increment appended;
+`return`; block tail expressions as the function result
+(`val`/`var` definitions, assignments and loops as statements);
+arithmetic (including negative integer literals such as `-1`),
+comparison, equality, `&&`, `||` and `!` over matching operand
+types, string concatenation with `+`, calls to defined functions
+by bare name, and object `val` reads. Function parameters are
+immutable, as in Scala.
+
+Refused with file:line:column (nothing is published): packages
+and imports; classes, traits, enums and multiple top-level
+objects; generics and curried parameter lists; lambdas (including
+calls through lambda values); collections; `Float`/`Char`/`Any`
+and named types; pattern matching (`match`); `null` literals;
+string interpolation (`s"..."`, `f"..."`); triple-quoted strings;
+locals without initializers; inferred (unannotated) function
+return types; object-level `var`; named, default and vararg
+arguments; for-comprehension guards/filters and multiple
+enumerators; integer division (`Int / Int`), float `%`,
+bitwise/shift operators, string comparison, mixed int/float
+operands, and calls to undefined functions such as `println`.
+Scala `Int` wraps on overflow while the backends fail loudly;
+programs that stay in range behave identically. Verified against
+the generated Python/Rust/Go drivers (and `scalac` as oracle where
+available) in `apps/universal-cli/tests/scala_frontend.rs`;
+refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

@@ -2798,6 +2798,9 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::Swift => {
                                 universal_project::extract_swift_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::Scala => {
+                                universal_project::extract_scala_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),

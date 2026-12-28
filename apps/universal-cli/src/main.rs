@@ -80,6 +80,7 @@ enum SourceLanguageSelection {
     Kotlin,
     Dart,
     Swift,
+    Scala,
 }
 
 impl SourceLanguageSelection {
@@ -97,8 +98,9 @@ impl SourceLanguageSelection {
             "kotlin" => Ok(Self::Kotlin),
             "dart" => Ok(Self::Dart),
             "swift" => Ok(Self::Swift),
+            "scala" => Ok(Self::Scala),
             other => Err(format!(
-                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c, cpp, csharp, kotlin, dart, swift"
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c, cpp, csharp, kotlin, dart, swift, scala"
             )),
         }
     }
@@ -117,6 +119,7 @@ impl SourceLanguageSelection {
             Self::Kotlin => "kotlin",
             Self::Dart => "dart",
             Self::Swift => "swift",
+            Self::Scala => "scala",
         }
     }
 
@@ -139,6 +142,7 @@ impl SourceLanguageSelection {
             Self::Kotlin => matches!(extension, "kt" | "kts"),
             Self::Dart => extension == "dart",
             Self::Swift => extension == "swift",
+            Self::Scala => matches!(extension, "scala" | "sc"),
         }
     }
 }
@@ -158,6 +162,7 @@ fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> 
         "Kotlin" => Some(SourceLanguageSelection::Kotlin),
         "Dart" => Some(SourceLanguageSelection::Dart),
         "Swift" => Some(SourceLanguageSelection::Swift),
+        "Scala" => Some(SourceLanguageSelection::Scala),
         _ => None,
     }
 }
@@ -289,7 +294,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin|dart|swift>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin|dart|swift|scala>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            convert [path] --target <python|rust|go> [--target ...] [--source all-supported] [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
@@ -974,7 +979,10 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"dart-modules","target":"go-module","status":"partial"},
         {"source":"swift-modules","target":"python-dataclasses","status":"partial"},
         {"source":"swift-modules","target":"rust-module","status":"partial"},
-        {"source":"swift-modules","target":"go-module","status":"partial"}
+        {"source":"swift-modules","target":"go-module","status":"partial"},
+        {"source":"scala-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"scala-modules","target":"rust-module","status":"partial"},
+        {"source":"scala-modules","target":"go-module","status":"partial"}
     ])
 }
 
@@ -1007,7 +1015,8 @@ fn implemented_frontends() -> serde_json::Value {
         {"id":"csharp","status":"partial","notes":"Typed C# subset through the builtin-csharp frontend (static classes and methods, const fields, primitives and string); namespaces, instance members, generics and other unmodeled constructs are refused with location diagnostics."},
         {"id":"kotlin","status":"partial","notes":"Typed Kotlin subset through the builtin-kotlin frontend (top-level functions, const val constants, primitives, String and nullable types, integer ranges); packages, imports, classes, lambdas, generics, string templates and other unmodeled constructs are refused with location diagnostics."},
         {"id":"dart","status":"partial","notes":"Typed Dart subset through the builtin-dart frontend (top-level functions, const constants, primitives, String and nullable types, arrow bodies); libraries, imports, classes, lambdas, generics, string interpolation and other unmodeled constructs are refused with location diagnostics."},
-        {"id":"swift","status":"partial","notes":"Typed Swift subset through the builtin-swift frontend (top-level functions, let constants, primitives, String and optional types, integer ranges); imports, types, closures, generics, optional binding, string interpolation and other unmodeled constructs are refused with location diagnostics."}
+        {"id":"swift","status":"partial","notes":"Typed Swift subset through the builtin-swift frontend (top-level functions, let constants, primitives, String and optional types, integer ranges); imports, types, closures, generics, optional binding, string interpolation and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"scala","status":"partial","notes":"Typed Scala subset through the builtin-scala frontend (single-object functions, val constants, primitives and String, integer ranges, block tails); packages, classes, generics, lambdas, pattern matching, string interpolation and other unmodeled constructs are refused with location diagnostics."}
     ])
 }
 
@@ -9648,6 +9657,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Kotlin => "builtin-kotlin",
             SourceLanguageSelection::Dart => "builtin-dart",
             SourceLanguageSelection::Swift => "builtin-swift",
+            SourceLanguageSelection::Scala => "builtin-scala",
         }
     }
 
@@ -9688,6 +9698,9 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Dart => universal_project::extract_dart_semantic_ir(&selected),
             SourceLanguageSelection::Swift => {
                 universal_project::extract_swift_semantic_ir(&selected)
+            }
+            SourceLanguageSelection::Scala => {
+                universal_project::extract_scala_semantic_ir(&selected)
             }
         };
         extracted.map_err(|error| error.to_string())
@@ -10321,7 +10334,7 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_start_conversion",
             "description":"Start a bounded background conversion into a new directory under the MCP startup root. Version-1 form: DTO and semantic module specs (toml), with optional source_language and installed plugin selectors for module jobs. Version-2 form: outputs (1-32 {id, language, framework?, directory} entries, unique ids, safe relative directories) plus optional sources language IDs instead of toml; generated atomically via the multi-output service. Version-2 jobs reject source_language/plugin selectors. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift","scala"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift","scala"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",
