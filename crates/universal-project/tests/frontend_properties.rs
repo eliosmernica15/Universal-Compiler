@@ -7,8 +7,8 @@
 use proptest::prelude::*;
 use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
-    extract_go_semantic_ir, extract_java_semantic_ir, extract_python_semantic_ir,
-    extract_rust_semantic_ir, extract_typescript_semantic_ir,
+    extract_go_semantic_ir, extract_java_semantic_ir, extract_kotlin_semantic_ir,
+    extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -36,6 +36,12 @@ pub fn score_of(s: Score) -> Score {\n    s + 1\n}\n\n\
 pub fn greet(name: &str) -> String {\n    let mut out = name.to_string();\n    out += \"!\";\n    out\n}\n\n\
 pub fn pick(n: i64) -> Color {\n    if n > 0 {\n        return Color::Red;\n    }\n    Color::Green\n}\n\n\
 pub fn sum_list(xs: Vec<i64>, limit: i64) -> i64 {\n    let mut total = 0;\n    for x in xs {\n        if x > limit {\n            continue;\n        }\n        total += x;\n    }\n    total\n}\n";
+
+const KOTLIN_SEED: &str = "const val Scale = 2.5\n\n\
+fun fib(n: Int): Int {\n    var a = 0\n    var b = 1\n    var i = 0\n    while (i < n) {\n        val next = a + b\n        a = b\n        b = next\n        i++\n    }\n    return a\n}\n\n\
+fun area(w: Double, h: Double): Double {\n    return w * h * Scale\n}\n\n\
+fun sumTo(n: Int): Int {\n    var t = 0\n    for (i in 1..n) {\n        t += i\n    }\n    return t\n}\n\n\
+fun greet(name: String): String {\n    return name + \"!\"\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -1350,5 +1356,59 @@ fn frontends_scale_roughly_linearly_with_module_count() {
         let large = project(kind, 500);
         let ratio = best(kind, &large) / best(kind, &small);
         assert!(ratio < 15.0, "{kind}: 5x modules took {ratio:.1}x as long");
+    }
+}
+
+#[test]
+fn kotlin_support_profile_is_explicit() {
+    // Positive: `const val`, loops, ranges, string concatenation.
+    let ir = extract_kotlin_semantic_ir(&[("m.kt".to_string(), KOTLIN_SEED.as_bytes().to_vec())])
+        .expect("the Kotlin seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("package", "package foo\nfun f(): Int { return 1 }\n"),
+        (
+            "import",
+            "import kotlin.math.PI\nfun f(): Double { return PI }\n",
+        ),
+        ("class", "class Foo\n"),
+        (
+            "lambda",
+            "fun f(): Int { val g = { x: Int -> x + 1 }; return g(1) }\n",
+        ),
+        (
+            "string template",
+            "fun f(x: Int): String { return \"v=$x\" }\n",
+        ),
+        (
+            "integer division",
+            "fun f(a: Int, b: Int): Int { return a / b }\n",
+        ),
+        ("undefined call", "fun f(): Int { return missing() }\n"),
+        ("float type", "fun f(): Float { return 1.5f }\n"),
+        (
+            "when expression",
+            "fun f(x: Int): Int { return when (x) { 1 -> 1 else -> 0 } }\n",
+        ),
+        (
+            "mutable top-level var",
+            "var X = 1\nfun f(): Int { return X }\n",
+        ),
+        ("generic function", "fun <T> id(x: T): T { return x }\n"),
+        ("null literal", "fun f(): Int? { return null }\n"),
+        (
+            "string equality",
+            "fun f(a: String, b: String): Boolean { return a == b }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "fun f(a: Int): Double { return a + 1.5 }\n",
+        ),
+        ("untyped expression body", "fun f(a: Int) = a + 1\n"),
+    ] {
+        let result =
+            extract_kotlin_semantic_ir(&[("m.kt".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
     }
 }

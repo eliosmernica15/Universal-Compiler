@@ -21,6 +21,8 @@ tree-sitter-rust.workspace = true
 tree-sitter-c.workspace = true
 tree-sitter-cpp.workspace = true
 tree-sitter-c-sharp.workspace = true
+tree-sitter-kotlin-ng.workspace = true
+tree-sitter-dart.workspace = true
 
 [dev-dependencies]
 proptest = "1"

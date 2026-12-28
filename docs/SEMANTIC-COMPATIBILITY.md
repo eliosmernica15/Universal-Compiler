@@ -341,6 +341,47 @@ behave identically. Verified against the generated Python/Rust/Go
 drivers (and the .NET SDK as oracle where available) in
 `apps/universal-cli/tests/csharp_frontend.rs`; refusals publish nothing.
 
+## Kotlin source language
+
+Kotlin is parsed with Tree-sitter Kotlin NG (the MIT-licensed
+`tree-sitter-kotlin-ng` 1.1 grammar) in-process; no Kotlin/JVM runtime
+is invoked by the compiler, and `kotlinc` acts only as the test oracle
+when present. Accepted: top-level functions (block bodies, and
+expression bodies with an explicit return type) and file-scope
+`const val` constants with literal initializers; `Unit`,
+`Int`/`Long` and unsigned spellings, `Double`, `Boolean`, `String`,
+and nullable `T?` (a non-null value may initialize or be assigned to
+a nullable binding); `val`/`var` locals with initializers, including
+inferred types; `=`, `+=`, `-=`, `*=`, `/=`, `%=` over matching
+types; `++`/`--` as statements; `if`/`else` as statements and as
+expressions (both branches typed alike, with nullable promotion);
+`while`; integer range loops `for (i in a..b)` (inclusive) and
+`for (i in a until b)` (exclusive), desugared to a `while` with the
+increment appended; `return`, `break`, `continue`; arithmetic,
+comparison, `&&`, `||` and `!` over matching operand types, string
+concatenation with `+`, calls to defined top-level functions by bare
+name, and `const` reads. Function parameters are immutable, as in
+Kotlin.
+
+Refused with file:line:column (nothing is published): packages and
+imports; classes, objects, interfaces, enums and extension
+functions; generics; lambdas and function types; arrays and
+collections; `Float`/`Char`/`Any` and named types; casts; `when`;
+labels; string templates (including `$name` interpolation);
+`null` literals; locals without initializers; non-`const` top-level
+properties; default, named, spread and vararg arguments; `++/--`
+nested inside expressions; integer division, float `%`,
+bitwise/shift operators, string comparison, mixed int/float
+operands, `continue` inside a range-for (it would skip the increment
+in the targets), and calls to undefined functions such as
+`println`. Range bounds are re-evaluated each iteration in the
+lowering, so only pure bounds keep the source meaning. Kotlin
+`Int` wraps on overflow while the backends fail loudly; programs
+that stay in range behave identically. Verified against the
+generated Python/Rust/Go drivers (and `kotlinc` as oracle where
+available) in `apps/universal-cli/tests/kotlin_frontend.rs`;
+refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

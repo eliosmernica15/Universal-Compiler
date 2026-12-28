@@ -45,6 +45,9 @@ const VERIFIED_PAIRS: &[(&str, &str)] = &[
     ("csharp", "python-dataclasses-module"),
     ("csharp", "rust-module"),
     ("csharp", "go-module"),
+    ("kotlin", "python-dataclasses-module"),
+    ("kotlin", "rust-module"),
+    ("kotlin", "go-module"),
 ];
 
 pub fn pair_is_tested(language: &str, target_id: &str) -> bool {
@@ -243,7 +246,7 @@ mod tests {
                 language_groups: vec![
                     "group:typescript".into(),
                     "group:python".into(),
-                    "group:kotlin".into(),
+                    "group:swift".into(),
                 ],
                 manifest_evidence: Vec::new(),
                 dependencies: Vec::new(),
@@ -251,7 +254,7 @@ mod tests {
             language_groups: vec![
                 ("typescript", "group:typescript"),
                 ("python", "group:python"),
-                ("kotlin", "group:kotlin"),
+                ("swift", "group:swift"),
             ]
             .into_iter()
             .map(|(language, id)| LanguageGroup {
@@ -267,7 +270,7 @@ mod tests {
             files: vec![
                 file("file:src/app.ts", "src/app.ts", "typescript"),
                 file("file:src/models.py", "src/models.py", "python"),
-                file("file:src/Legacy.kt", "src/Legacy.kt", "kotlin"),
+                file("file:src/Legacy.swift", "src/Legacy.swift", "swift"),
             ],
             project_graph: ProjectGraph::default(),
             dependencies: Vec::new(),
@@ -297,9 +300,9 @@ mod tests {
             &[
                 "file:src/app.ts",
                 "file:src/models.py",
-                "file:src/Legacy.kt",
+                "file:src/Legacy.swift",
             ],
-            &["typescript", "python", "kotlin"],
+            &["typescript", "python", "swift"],
         );
         let outputs = vec![
             output("python", "python", "dataclasses", "python"),
@@ -311,7 +314,7 @@ mod tests {
             &outputs,
             UnsupportedSourcePolicy::Fail,
         );
-        assert_eq!(matrix["blocked_cells"], 2); // kotlin x2 (no wired frontend)
+        assert_eq!(matrix["blocked_cells"], 2); // swift x2 (no wired frontend)
         assert_eq!(matrix["allows_full_conversion"], false);
         let cells = matrix["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 6);
@@ -321,7 +324,7 @@ mod tests {
                 && cell["target_id"] == "rust-module"
                 && cell["status"] == "PARTIAL"
                 && cell["tested_pair"] == true));
-        assert!(cells.iter().any(|cell| cell["source_language"] == "kotlin"
+        assert!(cells.iter().any(|cell| cell["source_language"] == "swift"
             && cell["status"] == "BLOCKED"
             && cell["tested_pair"] == false));
         assert!(preflight_decision(&matrix, UnsupportedSourcePolicy::Fail).is_err());
@@ -345,7 +348,7 @@ mod tests {
         );
         assert!(pair_is_tested("typescript", "go-module"));
         assert!(pair_is_tested("csharp", "rust-module"));
-        assert!(!pair_is_tested("kotlin", "rust-module"));
+        assert!(pair_is_tested("kotlin", "rust-module"));
         // Exercised end to end by apps/universal-cli/tests/rust_frontend.rs
         // against rustc (oracle), Python, Rust and Go on this toolchain.
         assert!(pair_is_tested("rust", "python-dataclasses-module"));

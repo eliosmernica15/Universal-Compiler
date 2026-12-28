@@ -20,6 +20,7 @@ mod go_semantic;
 mod inventory;
 mod java_semantic;
 mod javascript_jsdoc;
+mod kotlin_semantic;
 pub use c_semantic::{extract_c_semantic_ir, read_c_sources};
 pub use cpp_semantic::{extract_cpp_semantic_ir, read_cpp_sources};
 pub use csharp_semantic::{extract_csharp_semantic_ir, read_csharp_sources};
@@ -28,6 +29,7 @@ pub use frontend_registry::{
     run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
 };
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
+pub use kotlin_semantic::{extract_kotlin_semantic_ir, read_kotlin_sources};
 mod rust_semantic;
 pub use inventory::{
     canonical_language_id, frontend_status, read_module_sources_for_selection,
@@ -142,6 +144,7 @@ pub enum SourceLanguage {
     C,
     Cpp,
     CSharp,
+    Kotlin,
 }
 
 impl SourceLanguage {
@@ -155,6 +158,7 @@ impl SourceLanguage {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::CSharp => "csharp",
+            Self::Kotlin => "kotlin",
         }
     }
 
@@ -169,6 +173,7 @@ impl SourceLanguage {
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
             "csharp" => Some(Self::CSharp),
+            "kotlin" => Some(Self::Kotlin),
             _ => None,
         }
     }
@@ -187,6 +192,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let c = read_c_sources(path)?;
     let cpp = read_cpp_sources(path)?;
     let csharp = read_csharp_sources(path)?;
+    let kotlin = read_kotlin_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
@@ -196,6 +202,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
         (SourceLanguage::C, c),
         (SourceLanguage::Cpp, cpp),
         (SourceLanguage::CSharp, csharp),
+        (SourceLanguage::Kotlin, kotlin),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -203,7 +210,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go, Java, Rust, C, C++ or C# source files were found"
+            "no TypeScript, Python, Go, Java, Rust, C, C++, C# or Kotlin source files were found"
                 .to_string(),
         )),
         1 => Ok(present.remove(0)),

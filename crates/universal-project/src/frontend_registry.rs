@@ -24,8 +24,9 @@ use universal_core::{
 use crate::{
     canonical_language_id, extract_c_semantic_ir, extract_cpp_semantic_ir,
     extract_csharp_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
-    extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
-    frontend_status, ProjectError, ProjectSourceInventory, SelectionResolution, SourceFileRecord,
+    extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
+    extract_typescript_semantic_ir, frontend_status, ProjectError, ProjectSourceInventory,
+    SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -378,6 +379,45 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "string comparison",
         ],
     },
+    FrontendDescriptor {
+        language_id: "kotlin",
+        frontend_id: "builtin-kotlin",
+        display_name: "Kotlin semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "kotlin-semantic-v1",
+        extensions: &["kt", "kts"],
+        parser_dependency: "tree-sitter-kotlin-ng 1.1",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, kotlin_frontend",
+        supported_features: &[
+            "top-level functions",
+            "const val constants",
+            "primitives, String and nullable types",
+            "control flow",
+            "integer range loops",
+            "expression-bodied functions with explicit return types",
+            "calls between defined functions",
+        ],
+        known_unsupported: &[
+            "packages and imports",
+            "classes, objects, interfaces and enums",
+            "generics and extension functions",
+            "lambdas and function types",
+            "arrays and collections",
+            "Float, Char and Any",
+            "casts and smart casts",
+            "when expressions and labels",
+            "string templates",
+            "integer division",
+            "string comparison",
+            "null literals",
+            "named, spread and vararg arguments and default values",
+            "continue inside a range-for",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -404,6 +444,7 @@ fn extract_for_language(
         "c" => extract_c_semantic_ir(sources),
         "cpp" => extract_cpp_semantic_ir(sources),
         "csharp" => extract_csharp_semantic_ir(sources),
+        "kotlin" => extract_kotlin_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

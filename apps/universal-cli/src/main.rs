@@ -77,6 +77,7 @@ enum SourceLanguageSelection {
     C,
     Cpp,
     CSharp,
+    Kotlin,
 }
 
 impl SourceLanguageSelection {
@@ -91,8 +92,9 @@ impl SourceLanguageSelection {
             "c" => Ok(Self::C),
             "cpp" => Ok(Self::Cpp),
             "csharp" => Ok(Self::CSharp),
+            "kotlin" => Ok(Self::Kotlin),
             other => Err(format!(
-                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c, cpp, csharp"
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c, cpp, csharp, kotlin"
             )),
         }
     }
@@ -108,6 +110,7 @@ impl SourceLanguageSelection {
             Self::C => "c",
             Self::Cpp => "cpp",
             Self::CSharp => "csharp",
+            Self::Kotlin => "kotlin",
         }
     }
 
@@ -127,6 +130,7 @@ impl SourceLanguageSelection {
             Self::C => extension == "c",
             Self::Cpp => matches!(extension, "cpp" | "cc" | "cxx"),
             Self::CSharp => extension == "cs",
+            Self::Kotlin => matches!(extension, "kt" | "kts"),
         }
     }
 }
@@ -143,6 +147,7 @@ fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> 
         "C" => Some(SourceLanguageSelection::C),
         "C++" => Some(SourceLanguageSelection::Cpp),
         "C#" => Some(SourceLanguageSelection::CSharp),
+        "Kotlin" => Some(SourceLanguageSelection::Kotlin),
         _ => None,
     }
 }
@@ -274,7 +279,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            convert [path] --target <python|rust|go> [--target ...] [--source all-supported] [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
@@ -950,7 +955,10 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"cpp-modules","target":"go-module","status":"partial"},
         {"source":"csharp-modules","target":"python-dataclasses","status":"partial"},
         {"source":"csharp-modules","target":"rust-module","status":"partial"},
-        {"source":"csharp-modules","target":"go-module","status":"partial"}
+        {"source":"csharp-modules","target":"go-module","status":"partial"},
+        {"source":"kotlin-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"kotlin-modules","target":"rust-module","status":"partial"},
+        {"source":"kotlin-modules","target":"go-module","status":"partial"}
     ])
 }
 
@@ -980,7 +988,8 @@ fn implemented_frontends() -> serde_json::Value {
         {"id":"rust","status":"partial","notes":"Typed Rust subset through the builtin-rust frontend; macros, traits/generics and other unmodeled constructs are refused with location diagnostics."},
         {"id":"c","status":"partial","notes":"Typed C subset through the builtin-c frontend (functions, primitives, const char*, file-scope consts); pointers, arrays, structs, macros and other unmodeled constructs are refused with location diagnostics."},
         {"id":"cpp","status":"partial","notes":"Typed C++ subset through the builtin-cpp frontend (free functions, primitives, std::string by value or const&); classes, namespaces, templates, pointers and other unmodeled constructs are refused with location diagnostics."},
-        {"id":"csharp","status":"partial","notes":"Typed C# subset through the builtin-csharp frontend (static classes and methods, const fields, primitives and string); namespaces, instance members, generics and other unmodeled constructs are refused with location diagnostics."}
+        {"id":"csharp","status":"partial","notes":"Typed C# subset through the builtin-csharp frontend (static classes and methods, const fields, primitives and string); namespaces, instance members, generics and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"kotlin","status":"partial","notes":"Typed Kotlin subset through the builtin-kotlin frontend (top-level functions, const val constants, primitives, String and nullable types, integer ranges); packages, imports, classes, lambdas, generics, string templates and other unmodeled constructs are refused with location diagnostics."}
     ])
 }
 
@@ -9618,6 +9627,7 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::C => "builtin-c",
             SourceLanguageSelection::Cpp => "builtin-cpp",
             SourceLanguageSelection::CSharp => "builtin-csharp",
+            SourceLanguageSelection::Kotlin => "builtin-kotlin",
         }
     }
 
@@ -9651,6 +9661,9 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Cpp => universal_project::extract_cpp_semantic_ir(&selected),
             SourceLanguageSelection::CSharp => {
                 universal_project::extract_csharp_semantic_ir(&selected)
+            }
+            SourceLanguageSelection::Kotlin => {
+                universal_project::extract_kotlin_semantic_ir(&selected)
             }
         };
         extracted.map_err(|error| error.to_string())
@@ -10284,7 +10297,7 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_start_conversion",
             "description":"Start a bounded background conversion into a new directory under the MCP startup root. Version-1 form: DTO and semantic module specs (toml), with optional source_language and installed plugin selectors for module jobs. Version-2 form: outputs (1-32 {id, language, framework?, directory} entries, unique ids, safe relative directories) plus optional sources language IDs instead of toml; generated atomically via the multi-output service. Version-2 jobs reject source_language/plugin selectors. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",
@@ -10641,7 +10654,7 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     {"id":"java","extensions":[".java"],"syntax_parser":true,"semantic_frontend":"partial"},
                     {"id":"rust","extensions":[".rs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"swift","extensions":[".swift"],"syntax_parser":false,"semantic_frontend":false},
-                    {"id":"kotlin","extensions":[".kt"],"syntax_parser":false,"semantic_frontend":false},
+                    {"id":"kotlin","extensions":[".kt",".kts"],"syntax_parser":false,"semantic_frontend":"partial"},
                     {"id":"csharp","extensions":[".cs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"c","extensions":[".c",".h"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"cpp","extensions":[".cpp",".cc",".cxx",".hpp"],"syntax_parser":false,"semantic_frontend":false}

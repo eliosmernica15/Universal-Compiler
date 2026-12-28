@@ -34,12 +34,12 @@ command. Extension-based identification is never presented as parsing or convers
 | C++ | Yes (`.cpp`, `.cc`, `.cxx`, `.hpp`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/cpp_frontend.rs::cpp_source_matches_generated_python_rust_and_go`; bounded subset (free functions, primitives, `std::string` by value/`const&`, string concatenation; no classes/namespaces/templates) documented in the `SEMANTIC-COMPATIBILITY.md` C++ section. Only `.cpp`/`.cc`/`.cxx` files are frontend inputs; `.hpp` files are identified only. |
 | C# | Yes (`.cs`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/csharp_frontend.rs::csharp_source_matches_generated_python_rust_and_go`; bounded subset (static classes/methods, `const` fields, primitives/`string`; no namespaces, instance members, generics or properties) documented in the `SEMANTIC-COMPATIBILITY.md` C# section. |
 | Java | Yes (`.java`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/java_frontend.rs::java_source_matches_real_java_in_python_rust_and_go`; `frontend_properties.rs::java_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md`. |
-| Kotlin | Yes (`.kt`) | No | No | No | IDENTIFIED ONLY. |
+| Kotlin | Yes (`.kt`, `.kts`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/kotlin_frontend.rs::kotlin_source_matches_generated_python_rust_and_go`; bounded subset (top-level functions, `const val`, primitives/`String`/nullable types, integer ranges; no packages/imports, classes, lambdas, generics or string templates) documented in the `SEMANTIC-COMPATIBILITY.md` Kotlin section. |
 | Swift | Yes (`.swift`) | No | No | No | IDENTIFIED ONLY. |
 
 One source language per conversion: a project containing several source languages is
 refused by default (`read_module_sources` in `crates/universal-project/src/lib.rs`). The CLI
-`convert --source-language <typescript|javascript|python|go|java|rust>` option selects one built-in
+`convert --source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin>` option selects one built-in
 frontend and parses only files of that language, so a mixed-language project can be converted
 one language at a time; the MCP server has no source-language override. Rust is registered as a
 source language in `universal-project` (`read_module_sources` detects `.rs`-only projects) and
@@ -113,6 +113,9 @@ is a standalone `models.rs`; the product compiles it only through the explicit
 | C# modules → Python dataclasses | C# source section; `csharp_frontend.rs`. |
 | C# modules → Rust module | `csharp_frontend.rs`. |
 | C# modules → Go module | `csharp_frontend.rs`. |
+| Kotlin modules → Python dataclasses | Kotlin source section; `kotlin_frontend.rs`. |
+| Kotlin modules → Rust module | `kotlin_frontend.rs`. |
+| Kotlin modules → Go module | `kotlin_frontend.rs`. |
 
 The per-construct columns, restrictions (`R`), rejections (`X`) and missing support
 (`N`) are authoritative in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).

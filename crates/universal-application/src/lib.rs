@@ -2789,6 +2789,9 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::CSharp => {
                                 universal_project::extract_csharp_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::Kotlin => {
+                                universal_project::extract_kotlin_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),

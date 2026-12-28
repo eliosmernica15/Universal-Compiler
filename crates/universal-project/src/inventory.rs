@@ -79,6 +79,7 @@ pub const SUPPORTED_SOURCE_LANGUAGES: &[&str] = &[
     "c",
     "cpp",
     "csharp",
+    "kotlin",
 ];
 
 /// Every canonical language ID the detector can emit.
@@ -146,9 +147,9 @@ pub fn canonical_language_id(language: &str) -> Option<&'static str> {
 /// any source/target pair converts.
 pub fn frontend_status(language: &str) -> &'static str {
     match canonical_language_id(language) {
-        Some("typescript" | "python" | "go" | "java" | "rust" | "c" | "cpp" | "csharp") => {
-            STATUS_SEMANTIC
-        }
+        Some(
+            "typescript" | "python" | "go" | "java" | "rust" | "c" | "cpp" | "csharp" | "kotlin",
+        ) => STATUS_SEMANTIC,
         Some("javascript") => STATUS_PARTIAL,
         Some(_) => STATUS_IDENTIFIED,
         None => STATUS_UNSUPPORTED,
@@ -167,6 +168,7 @@ fn semantic_profile(language: &str) -> &'static str {
         "c" => "c-semantic-v1",
         "cpp" => "cpp-semantic-v1",
         "csharp" => "csharp-semantic-v1",
+        "kotlin" => "kotlin-semantic-v1",
         _ => "identified-v1",
     }
 }
@@ -240,6 +242,7 @@ fn frontend_accepts(language: &str, relative: &str) -> bool {
         "c" => extension == "c",
         "cpp" => matches!(extension, "cpp" | "cc" | "cxx"),
         "csharp" => extension == "cs",
+        "kotlin" => matches!(extension, "kt" | "kts"),
         _ => true,
     }
 }
@@ -1049,6 +1052,7 @@ pub fn read_module_sources_for_selection(
         crate::SourceLanguage::C => crate::read_c_sources(path)?,
         crate::SourceLanguage::Cpp => crate::read_cpp_sources(path)?,
         crate::SourceLanguage::CSharp => crate::read_csharp_sources(path)?,
+        crate::SourceLanguage::Kotlin => crate::read_kotlin_sources(path)?,
     };
     let selected = resolution
         .selected_paths

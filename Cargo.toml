@@ -39,6 +39,8 @@ tree-sitter-rust = "0.24"
 tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
 tree-sitter-c-sharp = "0.25"
+tree-sitter-kotlin-ng = "1.1"
+tree-sitter-dart = "0.3"
 ed25519-dalek = "3"
 # wasmtime 36 is the current LTS line: it is patched against RUSTSEC advisories
 # and keeps MSRV 1.90 (newer lines require Rust >= 1.95).
