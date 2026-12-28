@@ -111,14 +111,36 @@ const CALLS: &[(&str, &str, &str)] = &[
 ];
 
 fn cc_available() -> bool {
-    // A bare SDK without any shared runtime cannot run the oracle binary
-    // even when `dotnet --version` succeeds.
+    // A bare SDK without a shared runtime of the SDK's own major version
+    // cannot run the oracle binary even when `dotnet --version`
+    // succeeds (some macOS runners ship exactly that). The generated
+    // Python/Rust/Go outputs are still asserted unconditionally.
+    let sdk_version = Command::new("dotnet")
+        .arg("--version")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let Some(major) = sdk_version
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+    else {
+        return false;
+    };
     let runtimes = Command::new("dotnet")
         .args(["--list-runtimes"])
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();
-    runtimes.contains("Microsoft.NETCore.App")
+    runtimes.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        parts.next() == Some("Microsoft.NETCore.App")
+            && parts
+                .next()
+                .and_then(|version| version.split('.').next())
+                .and_then(|part| part.parse::<u32>().ok())
+                == Some(major)
+    })
 }
 
 #[test]
