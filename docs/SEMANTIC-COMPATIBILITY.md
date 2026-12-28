@@ -382,6 +382,45 @@ generated Python/Rust/Go drivers (and `kotlinc` as oracle where
 available) in `apps/universal-cli/tests/kotlin_frontend.rs`;
 refusals publish nothing.
 
+## Dart source language
+
+Dart is parsed with Tree-sitter Dart (the MIT-licensed
+`tree-sitter-dart` 0.3 grammar) in-process; no Dart SDK runtime is
+invoked by the compiler, and the Dart SDK acts only as the test
+oracle when present. Accepted: top-level functions (block and
+arrow bodies) and file-scope `const` constants with literal
+initializers; `void`, `int`, `double`, `bool`, `String`, and
+nullable `T?` (a non-null value may initialize or be assigned to a
+nullable binding); typed locals and inferred `var`/`final` locals
+with initializers, including single-line `final next = a + b;`
+inside blocks; `=`, `+=`, `-=`, `*=`, `/=`, `%=` over matching
+types; `++`/`--` as statements or loop updates; `if`/`else`,
+`while`, three-clause `for` (lowered to a `while` with the update
+appended, like the Java/C/C++/C# frontends), `return`, `break`,
+`continue`; arithmetic, comparison, `==`/`!=`, `&&`, `||` and `!`
+over matching operand types, string concatenation with `+`, `?:`
+expressions, calls to defined top-level functions by bare name,
+and `const` reads. Function parameters are immutable, as in Dart.
+
+Refused with file:line:column (nothing is published): libraries
+and imports; classes, extensions and mixins; generics; lambdas
+and closures (including `(int x) => x + 1` values and calls through
+them); cascades and collections (lists, maps, sets); `num`,
+`dynamic` and `Object`, named types and type parameters; casts and
+`is`/`as` type tests; `switch` statements and expressions;
+await/async; string interpolation (including `${...}` and bare
+`$name`); `null` literals; locals without initializers; non-`const`
+top-level variables; named, optional and default arguments;
+`~/` integer division, float `%`, bitwise/shift operators, string
+comparison, mixed int/float operands, `continue` inside a `for`
+with an update, and calls to undefined functions such as `print`.
+Dart integers are arbitrary precision while the backends use
+fixed-width integers; programs that stay in range behave
+identically. Verified against the generated Python/Rust/Go
+drivers (and the Dart SDK as oracle where available) in
+`apps/universal-cli/tests/dart_frontend.rs`; refusals publish
+nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

@@ -788,6 +788,7 @@ fn language_ids_are_canonical_and_case_insensitive() {
     assert_eq!(frontend_status("typescript"), "SEMANTIC");
     assert_eq!(frontend_status("javascript"), "PARTIAL");
     assert_eq!(frontend_status("kotlin"), "SEMANTIC");
+    assert_eq!(frontend_status("dart"), "SEMANTIC");
     assert_eq!(frontend_status("swift"), "IDENTIFIED");
     assert_eq!(frontend_status("unknown-language"), "UNSUPPORTED");
 }

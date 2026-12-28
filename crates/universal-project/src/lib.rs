@@ -15,6 +15,7 @@ use walkdir::WalkDir;
 mod c_semantic;
 mod cpp_semantic;
 mod csharp_semantic;
+mod dart_semantic;
 mod frontend_registry;
 mod go_semantic;
 mod inventory;
@@ -24,6 +25,7 @@ mod kotlin_semantic;
 pub use c_semantic::{extract_c_semantic_ir, read_c_sources};
 pub use cpp_semantic::{extract_cpp_semantic_ir, read_cpp_sources};
 pub use csharp_semantic::{extract_csharp_semantic_ir, read_csharp_sources};
+pub use dart_semantic::{extract_dart_semantic_ir, read_dart_sources};
 pub use frontend_registry::{
     assemble_project_ir, descriptor_catalog, frontend_descriptor, frontend_descriptors,
     run_frontends, FrontendDescriptor, FrontendResult, FrontendStatus, MAX_CONCURRENT_FRONTENDS,
@@ -145,6 +147,7 @@ pub enum SourceLanguage {
     Cpp,
     CSharp,
     Kotlin,
+    Dart,
 }
 
 impl SourceLanguage {
@@ -159,6 +162,7 @@ impl SourceLanguage {
             Self::Cpp => "cpp",
             Self::CSharp => "csharp",
             Self::Kotlin => "kotlin",
+            Self::Dart => "dart",
         }
     }
 
@@ -174,6 +178,7 @@ impl SourceLanguage {
             "cpp" => Some(Self::Cpp),
             "csharp" => Some(Self::CSharp),
             "kotlin" => Some(Self::Kotlin),
+            "dart" => Some(Self::Dart),
             _ => None,
         }
     }
@@ -193,6 +198,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let cpp = read_cpp_sources(path)?;
     let csharp = read_csharp_sources(path)?;
     let kotlin = read_kotlin_sources(path)?;
+    let dart = read_dart_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
@@ -203,6 +209,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
         (SourceLanguage::Cpp, cpp),
         (SourceLanguage::CSharp, csharp),
         (SourceLanguage::Kotlin, kotlin),
+        (SourceLanguage::Dart, dart),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -210,7 +217,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go, Java, Rust, C, C++, C# or Kotlin source files were found"
+            "no TypeScript, Python, Go, Java, Rust, C, C++, C#, Kotlin or Dart source files were found"
                 .to_string(),
         )),
         1 => Ok(present.remove(0)),

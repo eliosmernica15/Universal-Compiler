@@ -23,10 +23,10 @@ use universal_core::{
 
 use crate::{
     canonical_language_id, extract_c_semantic_ir, extract_cpp_semantic_ir,
-    extract_csharp_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
-    extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
-    extract_typescript_semantic_ir, frontend_status, ProjectError, ProjectSourceInventory,
-    SelectionResolution, SourceFileRecord,
+    extract_csharp_semantic_ir, extract_dart_semantic_ir, extract_go_semantic_ir,
+    extract_java_semantic_ir, extract_kotlin_semantic_ir, extract_python_semantic_ir,
+    extract_rust_semantic_ir, extract_typescript_semantic_ir, frontend_status, ProjectError,
+    ProjectSourceInventory, SelectionResolution, SourceFileRecord,
 };
 
 /// Cap on concurrent frontend executions.
@@ -418,6 +418,45 @@ pub const FRONTEND_DESCRIPTORS: &[FrontendDescriptor] = &[
             "continue inside a range-for",
         ],
     },
+    FrontendDescriptor {
+        language_id: "dart",
+        frontend_id: "builtin-dart",
+        display_name: "Dart semantic frontend",
+        status: FrontendStatus::Partial,
+        semantic_profile: "dart-semantic-v1",
+        extensions: &["dart"],
+        parser_dependency: "tree-sitter-dart 0.3",
+        parser_license: "MIT",
+        native_ffi: true,
+        supports_module_resolution: false,
+        supports_incremental_parsing: true,
+        conformance_suite: "frontend_properties, dart_frontend",
+        supported_features: &[
+            "top-level functions",
+            "const constants",
+            "primitives, String and nullable types",
+            "control flow",
+            "arrow-bodied functions",
+            "conditional expressions",
+            "calls between defined functions",
+        ],
+        known_unsupported: &[
+            "libraries and imports",
+            "classes, extensions and mixins",
+            "generics",
+            "lambdas and closures",
+            "cascades and collections",
+            "num, dynamic and Object",
+            "casts and type tests",
+            "switch expressions and statements",
+            "string interpolation",
+            "integer division",
+            "string comparison",
+            "null literals",
+            "named, optional and default arguments",
+            "continue inside a for with an update",
+        ],
+    },
 ];
 
 pub fn frontend_descriptors() -> Vec<FrontendDescriptor> {
@@ -445,6 +484,7 @@ fn extract_for_language(
         "cpp" => extract_cpp_semantic_ir(sources),
         "csharp" => extract_csharp_semantic_ir(sources),
         "kotlin" => extract_kotlin_semantic_ir(sources),
+        "dart" => extract_dart_semantic_ir(sources),
         other => {
             return Err(ProjectError::Unsupported(format!(
                 "no semantic frontend registered for `{other}`"

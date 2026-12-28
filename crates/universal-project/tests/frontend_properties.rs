@@ -7,8 +7,9 @@
 use proptest::prelude::*;
 use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
-    extract_go_semantic_ir, extract_java_semantic_ir, extract_kotlin_semantic_ir,
-    extract_python_semantic_ir, extract_rust_semantic_ir, extract_typescript_semantic_ir,
+    extract_dart_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
+    extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
+    extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -42,6 +43,12 @@ fun fib(n: Int): Int {\n    var a = 0\n    var b = 1\n    var i = 0\n    while (
 fun area(w: Double, h: Double): Double {\n    return w * h * Scale\n}\n\n\
 fun sumTo(n: Int): Int {\n    var t = 0\n    for (i in 1..n) {\n        t += i\n    }\n    return t\n}\n\n\
 fun greet(name: String): String {\n    return name + \"!\"\n}\n";
+
+const DART_SEED: &str = "const double scale = 2.5;\n\n\
+int fib(int n) {\n  var a = 0;\n  var b = 1;\n  var i = 0;\n  while (i < n) {\n    final next = a + b;\n    a = b;\n    b = next;\n    i++;\n  }\n  return a;\n}\n\n\
+double area(double w, double h) {\n  return w * h * scale;\n}\n\n\
+int sumTo(int n) {\n  var t = 0;\n  for (var i = 1; i <= n; i++) {\n    t += i;\n  }\n  return t;\n}\n\n\
+String greet(String name) {\n  return name + '!';\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -1409,6 +1416,49 @@ fn kotlin_support_profile_is_explicit() {
     ] {
         let result =
             extract_kotlin_semantic_ir(&[("m.kt".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn dart_support_profile_is_explicit() {
+    let ir = extract_dart_semantic_ir(&[("m.dart".to_string(), DART_SEED.as_bytes().to_vec())])
+        .expect("the Dart seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("import", "import 'dart:math';\nint f() { return 1; }\n"),
+        ("library", "library foo;\nint f() { return 1; }\n"),
+        ("class", "class Foo {}\n"),
+        (
+            "lambda",
+            "int f() { final g = (int x) => x + 1; return g(1); }\n",
+        ),
+        ("interpolation", "String f(int x) { return 'v=$x'; }\n"),
+        (
+            "integer division",
+            "int f(int a, int b) { return a ~/ b; }\n",
+        ),
+        ("undefined call", "int f() { return missing(); }\n"),
+        ("num type", "num f() { return 1; }\n"),
+        (
+            "switch statement",
+            "int f(int x) { switch (x) { case 1: return 1; } return 0; }\n",
+        ),
+        (
+            "string equality",
+            "bool f(String a, String b) { return a == b; }\n",
+        ),
+        ("mixed arithmetic", "double f(int a) { return a + 1.5; }\n"),
+        ("null literal", "int? f() { return null; }\n"),
+        (
+            "mutable top-level var",
+            "var x = 1;\nint f() { return x; }\n",
+        ),
+        ("generic function", "T id<T>(T x) { return x; }\n"),
+    ] {
+        let result =
+            extract_dart_semantic_ir(&[("m.dart".to_string(), source.as_bytes().to_vec())]);
         assert!(result.is_err(), "{label} should be refused: {source}");
     }
 }
