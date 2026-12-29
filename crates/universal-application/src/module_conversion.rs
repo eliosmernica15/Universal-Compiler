@@ -2619,6 +2619,13 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
             python_expression(value, names)?,
             python_expression(collection, names)?
         ),
+        // Python `dict.get` yields `None` for a missing key, which is
+        // exactly the absent-key semantics `MapGet` models.
+        ExpressionKind::MapGet { collection, key } => format!(
+            "({}.get({}))",
+            python_expression(collection, names)?,
+            python_expression(key, names)?
+        ),
         ExpressionKind::New { callee, arguments } => {
             // `__some` is the Rust frontend's marker for an `Option` value: the
             // IR `New` node carries the payload without inventing a type, and
@@ -3188,6 +3195,13 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
                 format!("({collection}).contains_key(&({value}))")
             }
         }
+        // `HashMap::get` yields `Option`; cloning keeps the owned-value
+        // convention of the other Rust collection reads.
+        ExpressionKind::MapGet { collection, key } => {
+            let collection = rust_expression(collection, names)?;
+            let key = rust_expression(key, names)?;
+            format!("({collection}).get(&({key})).cloned()")
+        }
     })
 }
 
@@ -3591,8 +3605,9 @@ fn rust_block(
                     // An optional return needs the Option variant: `None` for
                     // unit and `Some(..)` for literals. Expressions already
                     // typed `Option<T>` pass through unchanged: identifiers
-                    // marked `@opt`, calls returning `Option<T>`, and member
-                    // accesses. Everything else is refused.
+                    // marked `@opt`, calls returning `Option<T>`, member
+                    // accesses, and map lookups (`MapGet` yields an `Option`).
+                    // Everything else is refused.
                     let rendered = if return_ty
                         .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Optional(_)))
                     {
@@ -3623,7 +3638,9 @@ fn rust_block(
                                     return None;
                                 }
                             }
-                            ExpressionKind::Member { .. } => rust_expression(value, names)?,
+                            ExpressionKind::Member { .. } | ExpressionKind::MapGet { .. } => {
+                                rust_expression(value, names)?
+                            }
                             ExpressionKind::New { callee, .. } => {
                                 let ExpressionKind::Identifier { declaration_id } = &callee.kind
                                 else {
@@ -5105,6 +5122,10 @@ fn collect_expression_references(
         } => {
             collect_expression_references(collection, references);
             collect_expression_references(value, references);
+        }
+        ExpressionKind::MapGet { collection, key } => {
+            collect_expression_references(collection, references);
+            collect_expression_references(key, references);
         }
         ExpressionKind::New { callee, arguments } => {
             collect_expression_references(callee, references);

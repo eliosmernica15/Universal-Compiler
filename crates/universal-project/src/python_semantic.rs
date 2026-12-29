@@ -732,6 +732,49 @@ impl<'a> PythonLowering<'a> {
             TypeRefKind::Generic { base, .. } => matches!(base.kind, TypeRefKind::Named(_)),
             _ => false,
         });
+        // `dict.get(key)`: missing keys yield `None`, modeled by `MapGet`
+        // (a default-argument form is not modeled).
+        let attribute_name = text(self.file, attribute).trim().to_string();
+        let receiver_is_map = self
+            .receiver_type(object)
+            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Map { .. }));
+        if receiver_is_map && attribute_name == "get" {
+            let arguments_node = node
+                .child_by_field_name("arguments")
+                .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+            let mut cursor = arguments_node.walk();
+            let arguments = arguments_node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect::<Vec<_>>();
+            if arguments.iter().any(|argument| {
+                matches!(
+                    argument.kind(),
+                    "keyword_argument" | "list_splat" | "dictionary_splat"
+                )
+            }) {
+                return Err(python_location(
+                    self.file,
+                    function,
+                    "keyword and splat arguments are unsupported",
+                ));
+            }
+            let [argument] = arguments.as_slice() else {
+                return Err(python_location(
+                    self.file,
+                    node,
+                    "`get` takes exactly one argument in this subset (a default value is not modeled)",
+                ));
+            };
+            return Ok(Expression {
+                id: format!("{span:?}::map-get"),
+                span,
+                kind: ExpressionKind::MapGet {
+                    collection: Box::new(self.lower_expression(object)?),
+                    key: Box::new(self.lower_expression(*argument)?),
+                },
+            });
+        }
         if !receiver_is_user_class {
             return Err(python_location(
                 self.file,

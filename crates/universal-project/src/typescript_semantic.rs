@@ -911,11 +911,39 @@ impl<'a> FunctionLowering<'a> {
                         },
                     })
                 }
+                "get" if !is_set => {
+                    let arguments_node = node.child_by_field_name("arguments").ok_or_else(
+                        || location(self.file, node, "call expression has no arguments"),
+                    )?;
+                    let arguments = arguments_node
+                        .named_children(&mut arguments_node.walk())
+                        .collect::<Vec<_>>();
+                    if arguments.len() != 1 {
+                        return Err(location(
+                            self.file,
+                            node,
+                            "`get` takes exactly one argument",
+                        ));
+                    }
+                    Ok(Expression {
+                        id: format!("{span:?}"),
+                        span,
+                        kind: ExpressionKind::MapGet {
+                            collection: Box::new(self.lower_expression(target)?),
+                            key: Box::new(self.lower_expression(arguments[0])?),
+                        },
+                    })
+                }
+                "get" => Err(location(
+                    self.file,
+                    callee,
+                    "`get` is only supported on maps, not sets",
+                )),
                 other => Err(location(
                     self.file,
                     callee,
                     format!(
-                        "`{other}` on a Map/Set is not modeled: only `has` and `size` are supported (`get` returns undefined, `set`/`add` mutate, and iteration order is not represented)"
+                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, and (for maps) `get` are supported (`set`/`add` mutate, and iteration order is not represented)"
                     ),
                 )),
             };

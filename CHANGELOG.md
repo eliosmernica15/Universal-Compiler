@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New IR `MapGet` node for absent-key map lookup: TypeScript `map.get(k)` and
+  Python `dict.get(k)` (single argument) lower to it; Python renders
+  `dict.get` and Rust `HashMap::get(..).cloned()` (`Option`), Go refuses
+  map/set types as before. Missing keys yield the optional absent value.
+  `set`/`add` mutation and map/set iteration remain refused.
+
 ## v0.2.0 (2026-12-23)
 
 - New Java source frontend (classes, enums, fields, methods, constructors, control

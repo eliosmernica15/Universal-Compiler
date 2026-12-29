@@ -262,6 +262,10 @@ impl Checker<'_> {
                 self.expression(collection)?;
                 self.expression(value)?;
             }
+            ExpressionKind::MapGet { collection, key } => {
+                self.expression(collection)?;
+                self.expression(key)?;
+            }
             ExpressionKind::Conditional {
                 condition,
                 then_value,
