@@ -2259,7 +2259,7 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "universal-application"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "hex",
  "serde",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "universal-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "rmcp",
  "serde",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "universal-config"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2303,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "universal-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2312,7 +2312,7 @@ dependencies = [
 
 [[package]]
 name = "universal-plugin-api"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2321,14 +2321,14 @@ dependencies = [
 
 [[package]]
 name = "universal-plugin-conformance"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "universal-plugin-api",
 ]
 
 [[package]]
 name = "universal-plugin-runtime"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "universal-project"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "hex",
  "proptest",
