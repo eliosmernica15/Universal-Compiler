@@ -32,14 +32,16 @@ command. Extension-based identification is never presented as parsing or convers
 | Rust | Yes (`.rs`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/rust_frontend.rs::rust_source_matches_real_rustc_in_python_rust_and_go`; `frontend_properties.rs::rust_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md` (no macros, generics, impl/traits, match, indexing or attributes). |
 | C | Yes (`.c`, `.h`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/c_frontend.rs::c_source_matches_generated_python_rust_and_go`; bounded subset (functions, primitives, `const char *`, file-scope consts; no pointers/arrays/structs/macros) documented in the `SEMANTIC-COMPATIBILITY.md` C source section. Only `.c` files are frontend inputs; `.h` files are identified only. |
 | C++ | Yes (`.cpp`, `.cc`, `.cxx`, `.hpp`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/cpp_frontend.rs::cpp_source_matches_generated_python_rust_and_go`; bounded subset (free functions, primitives, `std::string` by value/`const&`, string concatenation; no classes/namespaces/templates) documented in the `SEMANTIC-COMPATIBILITY.md` C++ section. Only `.cpp`/`.cc`/`.cxx` files are frontend inputs; `.hpp` files are identified only. |
-| C# | Yes (`.cs`) | No | No | No | IDENTIFIED ONLY. |
+| C# | Yes (`.cs`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/csharp_frontend.rs::csharp_source_matches_generated_python_rust_and_go`; bounded subset (static classes/methods, `const` fields, primitives/`string`; no namespaces, instance members, generics or properties) documented in the `SEMANTIC-COMPATIBILITY.md` C# section. |
 | Java | Yes (`.java`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/java_frontend.rs::java_source_matches_real_java_in_python_rust_and_go`; `frontend_properties.rs::java_support_profile_is_explicit`; bounded subset documented in `SEMANTIC-COMPATIBILITY.md`. |
-| Kotlin | Yes (`.kt`) | No | No | No | IDENTIFIED ONLY. |
-| Swift | Yes (`.swift`) | No | No | No | IDENTIFIED ONLY. |
+| Kotlin | Yes (`.kt`, `.kts`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/kotlin_frontend.rs::kotlin_source_matches_generated_python_rust_and_go`; bounded subset (top-level functions, `const val`, primitives/`String`/nullable types, integer ranges; no packages/imports, classes, lambdas, generics or string templates) documented in the `SEMANTIC-COMPATIBILITY.md` Kotlin section. |
+| Dart | Yes (`.dart`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/dart_frontend.rs::dart_source_matches_generated_python_rust_and_go`; bounded subset (top-level functions, `const`, primitives/`String`/nullable types, arrow bodies; no libraries/imports, classes, lambdas, generics or string interpolation) documented in the `SEMANTIC-COMPATIBILITY.md` Dart section. |
+| Swift | Yes (`.swift`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/swift_frontend.rs::swift_source_matches_generated_python_rust_and_go`; bounded subset (top-level functions, `let` constants, primitives/`String`/optionals, integer ranges; no imports/types, closures, generics, optional binding or string interpolation) documented in the `SEMANTIC-COMPATIBILITY.md` Swift section. |
+| Scala | Yes (`.scala`, `.sc`) | Yes, in-process Tree-sitter parse inside the frontend | PARTIAL | Yes | `apps/universal-cli/tests/scala_frontend.rs::scala_source_matches_generated_python_rust_and_go`; bounded subset (single-object functions, `val` constants, primitives/`String`, integer ranges, block tails; no packages/imports, classes, generics, lambdas, pattern matching or interpolation) documented in the `SEMANTIC-COMPATIBILITY.md` Scala section. |
 
 One source language per conversion: a project containing several source languages is
 refused by default (`read_module_sources` in `crates/universal-project/src/lib.rs`). The CLI
-`convert --source-language <typescript|javascript|python|go|java|rust>` option selects one built-in
+`convert --source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin|dart|swift|scala>` option selects one built-in
 frontend and parses only files of that language, so a mixed-language project can be converted
 one language at a time; the MCP server has no source-language override. Rust is registered as a
 source language in `universal-project` (`read_module_sources` detects `.rs`-only projects) and
@@ -110,6 +112,21 @@ is a standalone `models.rs`; the product compiles it only through the explicit
 | C++ modules → Python dataclasses | C++ source section; `cpp_frontend.rs`. |
 | C++ modules → Rust module | `cpp_frontend.rs`. |
 | C++ modules → Go module | `cpp_frontend.rs`. |
+| C# modules → Python dataclasses | C# source section; `csharp_frontend.rs`. |
+| C# modules → Rust module | `csharp_frontend.rs`. |
+| C# modules → Go module | `csharp_frontend.rs`. |
+| Kotlin modules → Python dataclasses | Kotlin source section; `kotlin_frontend.rs`. |
+| Kotlin modules → Rust module | `kotlin_frontend.rs`. |
+| Kotlin modules → Go module | `kotlin_frontend.rs`. |
+| Dart modules → Python dataclasses | Dart source section; `dart_frontend.rs`. |
+| Dart modules → Rust module | `dart_frontend.rs`. |
+| Dart modules → Go module | `dart_frontend.rs`. |
+| Swift modules → Python dataclasses | Swift source section; `swift_frontend.rs`. |
+| Swift modules → Rust module | `swift_frontend.rs`. |
+| Swift modules → Go module | `swift_frontend.rs`. |
+| Scala modules → Python dataclasses | Scala source section; `scala_frontend.rs`. |
+| Scala modules → Rust module | `scala_frontend.rs`. |
+| Scala modules → Go module | `scala_frontend.rs`. |
 
 The per-construct columns, restrictions (`R`), rejections (`X`) and missing support
 (`N`) are authoritative in [`SEMANTIC-COMPATIBILITY.md`](SEMANTIC-COMPATIBILITY.md).

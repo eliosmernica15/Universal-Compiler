@@ -32,6 +32,11 @@ pub const PROJECT_IR_LANGUAGE_PROFILES: &[(&str, &str)] = &[
     ("rust", "rust-semantic-v1"),
     ("c", "c-semantic-v1"),
     ("cpp", "cpp-semantic-v1"),
+    ("csharp", "csharp-semantic-v1"),
+    ("kotlin", "kotlin-semantic-v1"),
+    ("dart", "dart-semantic-v1"),
+    ("swift", "swift-semantic-v1"),
+    ("scala", "scala-semantic-v1"),
 ];
 
 pub const SYMBOL_RESOLUTIONS: &[&str] = &["resolved", "ambiguous", "unresolved"];

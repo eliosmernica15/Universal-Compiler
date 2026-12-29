@@ -309,6 +309,200 @@ library calls). Verified against the generated Python/Rust/Go drivers (and
 `g++` as oracle where available) in
 `apps/universal-cli/tests/cpp_frontend.rs`; refusals publish nothing.
 
+## C# source language
+
+C# is parsed with Tree-sitter C# (the MIT-licensed `tree-sitter-c-sharp` 0.25
+grammar) in-process; no .NET runtime is invoked by the compiler, and the
+.NET SDK acts only as the test oracle when present. Accepted: `using`
+directives (skipped); classes with `const` fields (literal initializers,
+read plainly or as `Class.Name`) and `static` methods, including
+arrow-bodied methods; `void`, `int`/`long` and unsigned spellings,
+`double`, `bool`, `string`, and `var` locals inferred from a typed
+initializer; typed locals with initializers; `=`, `+=`, `-=`, `*=`, `/=`,
+`%=` over matching types; `++`/`--` as statements or loop updates;
+`if`/`else`, `while`, three-clause `for` (lowered to a `while` with the
+update appended, like the Java/C/C++ frontends), `return`, `break`,
+`continue`; arithmetic/comparison/`&&`/`||`/`!` over matching operand
+types, string concatenation with `+`, calls to static methods
+(unqualified or `Class.Method(...)`; method names are unique across the
+project in this subset), and `?:` expressions.
+
+Refused with file:line:column (nothing is published): namespaces,
+structs, records, interfaces and enums; instance fields, methods,
+constructors, properties and events; generics and overloads;
+`ref`/`out`/`in`/`params` parameters; arrays and collections;
+`float`/`char`/`object` and named types; casts; `switch` and `goto`;
+mutable static fields; uninitialized locals; multiple declarators;
+integer division, float `%`, bitwise/shift operators, string
+comparison, mixed int/float operands, `continue` inside a `for` with
+an update, and calls to undefined methods. C# integers wrap on
+overflow while the backends fail loudly; programs that stay in range
+behave identically. Verified against the generated Python/Rust/Go
+drivers (and the .NET SDK as oracle where available) in
+`apps/universal-cli/tests/csharp_frontend.rs`; refusals publish nothing.
+
+## Kotlin source language
+
+Kotlin is parsed with Tree-sitter Kotlin NG (the MIT-licensed
+`tree-sitter-kotlin-ng` 1.1 grammar) in-process; no Kotlin/JVM runtime
+is invoked by the compiler, and `kotlinc` acts only as the test oracle
+when present. Accepted: top-level functions (block bodies, and
+expression bodies with an explicit return type) and file-scope
+`const val` constants with literal initializers; `Unit`,
+`Int`/`Long` and unsigned spellings, `Double`, `Boolean`, `String`,
+and nullable `T?` (a non-null value may initialize or be assigned to
+a nullable binding); `val`/`var` locals with initializers, including
+inferred types; `=`, `+=`, `-=`, `*=`, `/=`, `%=` over matching
+types; `++`/`--` as statements; `if`/`else` as statements and as
+expressions (both branches typed alike, with nullable promotion);
+`while`; integer range loops `for (i in a..b)` (inclusive) and
+`for (i in a until b)` (exclusive), desugared to a `while` with the
+increment appended; `return`, `break`, `continue`; arithmetic,
+comparison, `&&`, `||` and `!` over matching operand types, string
+concatenation with `+`, calls to defined top-level functions by bare
+name, and `const` reads. Function parameters are immutable, as in
+Kotlin.
+
+Refused with file:line:column (nothing is published): packages and
+imports; classes, objects, interfaces, enums and extension
+functions; generics; lambdas and function types; arrays and
+collections; `Float`/`Char`/`Any` and named types; casts; `when`;
+labels; string templates (including `$name` interpolation);
+`null` literals; locals without initializers; non-`const` top-level
+properties; default, named, spread and vararg arguments; `++/--`
+nested inside expressions; integer division, float `%`,
+bitwise/shift operators, string comparison, mixed int/float
+operands, `continue` inside a range-for (it would skip the increment
+in the targets), and calls to undefined functions such as
+`println`. Range bounds are re-evaluated each iteration in the
+lowering, so only pure bounds keep the source meaning. Kotlin
+`Int` wraps on overflow while the backends fail loudly; programs
+that stay in range behave identically. Verified against the
+generated Python/Rust/Go drivers (and `kotlinc` as oracle where
+available) in `apps/universal-cli/tests/kotlin_frontend.rs`;
+refusals publish nothing.
+
+## Dart source language
+
+Dart is parsed with Tree-sitter Dart (the MIT-licensed
+`tree-sitter-dart` 0.3 grammar) in-process; no Dart SDK runtime is
+invoked by the compiler, and the Dart SDK acts only as the test
+oracle when present. Accepted: top-level functions (block and
+arrow bodies) and file-scope `const` constants with literal
+initializers; `void`, `int`, `double`, `bool`, `String`, and
+nullable `T?` (a non-null value may initialize or be assigned to a
+nullable binding); typed locals and inferred `var`/`final` locals
+with initializers, including single-line `final next = a + b;`
+inside blocks; `=`, `+=`, `-=`, `*=`, `/=`, `%=` over matching
+types; `++`/`--` as statements or loop updates; `if`/`else`,
+`while`, three-clause `for` (lowered to a `while` with the update
+appended, like the Java/C/C++/C# frontends), `return`, `break`,
+`continue`; arithmetic, comparison, `==`/`!=`, `&&`, `||` and `!`
+over matching operand types, string concatenation with `+`, `?:`
+expressions, calls to defined top-level functions by bare name,
+and `const` reads. Function parameters are immutable, as in Dart.
+
+Refused with file:line:column (nothing is published): libraries
+and imports; classes, extensions and mixins; generics; lambdas
+and closures (including `(int x) => x + 1` values and calls through
+them); cascades and collections (lists, maps, sets); `num`,
+`dynamic` and `Object`, named types and type parameters; casts and
+`is`/`as` type tests; `switch` statements and expressions;
+await/async; string interpolation (including `${...}` and bare
+`$name`); `null` literals; locals without initializers; non-`const`
+top-level variables; named, optional and default arguments;
+`~/` integer division, float `%`, bitwise/shift operators, string
+comparison, mixed int/float operands, `continue` inside a `for`
+with an update, and calls to undefined functions such as `print`.
+Dart integers are arbitrary precision while the backends use
+fixed-width integers; programs that stay in range behave
+identically. Verified against the generated Python/Rust/Go
+drivers (and the Dart SDK as oracle where available) in
+`apps/universal-cli/tests/dart_frontend.rs`; refusals publish
+nothing.
+
+## Swift source language
+
+Swift is parsed with Tree-sitter Swift (the MIT-licensed
+`tree-sitter-swift` 0.7 grammar) in-process; no Swift/Xcode runtime
+is invoked by the compiler, and `swiftc` acts only as the test
+oracle when present. Accepted: top-level functions and file-scope
+`let` constants with literal initializers; `Void`, `Int` and
+fixed-width spellings, `Double`, `Bool`, `String`, and optional
+`T?` (a non-optional value may initialize or be assigned to an
+optional binding); `let`/`var` locals with initializers, including
+inferred types; `=`, `+=`, `-=`, `*=`, `/=`, `%=` assignments;
+`if`/`else`, `while`, integer range loops `for i in a...b`
+(inclusive) and `for i in a..<b` (exclusive), desugared to a
+`while` with the increment appended; `return`, `break`,
+`continue`; arithmetic, comparison, equality, `&&`, `||` and `!`
+over matching operand types, string concatenation with `+`, `?:`
+expressions, calls to defined top-level functions by bare name
+with unlabeled (`_`) arguments, and file-scope `let` reads.
+Function parameters are immutable, as in Swift.
+
+Refused with file:line:column (nothing is published): imports;
+classes, structs, enums and protocols; extensions; generics;
+closures (including trailing closures and calls through closure
+values); `Float`/`Character`/`Any` and named types; casts and
+`as`/`is` type tests; optional binding (`if let`/`while let`),
+force-unwrap (`!`) and `nil` literals; `guard`, `switch` and `do`
+statements; string interpolation (`\(...)`);
+locals without initializers; computed properties; mutable
+top-level `var`; labeled arguments and default parameter values;
+integer division, float `%`, bitwise/shift operators, string
+comparison, mixed int/float operands, `continue` inside a
+range-for (it would skip the increment in the targets), and calls
+to undefined functions such as `print`. An inclusive range whose
+lower bound exceeds its upper bound traps in Swift; the lowering
+iterates zero times, so such programs differ. Swift `Int` traps on
+overflow like the backends fail loudly; programs that stay in
+range behave identically. Verified against the generated
+Python/Rust/Go drivers (and `swiftc` as oracle where available)
+in `apps/universal-cli/tests/swift_frontend.rs`; refusals publish
+nothing.
+
+## Scala source language
+
+Scala is parsed with Tree-sitter Scala (the MIT-licensed
+`tree-sitter-scala` 0.26 grammar) in-process; no Scala/JVM runtime
+is invoked by the compiler, and `scalac` acts only as the test
+oracle when present. Accepted: a single top-level `object` per
+file holding typed functions with an explicit return type and
+`val` constants with literal initializers; `Unit`, `Int`/`Long`
+and narrower spellings, `Double`, `Boolean`, `String`; `val`
+immutable and `var` mutable locals with initializers, including
+inferred types; `=` and `+=`, `-=`, `*=`, `/=`, `%=` assignments
+(compound assignments arrive as infix expressions); `if`/`else`
+as statements and as expressions; `while`; integer range loops
+`for (i <- a to b)` (inclusive) and `for (i <- a until b)`
+(exclusive), desugared to a `while` with the increment appended;
+`return`; block tail expressions as the function result
+(`val`/`var` definitions, assignments and loops as statements);
+arithmetic (including negative integer literals such as `-1`),
+comparison, equality, `&&`, `||` and `!` over matching operand
+types, string concatenation with `+`, calls to defined functions
+by bare name, and object `val` reads. Function parameters are
+immutable, as in Scala.
+
+Refused with file:line:column (nothing is published): packages
+and imports; classes, traits, enums and multiple top-level
+objects; generics and curried parameter lists; lambdas (including
+calls through lambda values); collections; `Float`/`Char`/`Any`
+and named types; pattern matching (`match`); `null` literals;
+string interpolation (`s"..."`, `f"..."`); triple-quoted strings;
+locals without initializers; inferred (unannotated) function
+return types; object-level `var`; named, default and vararg
+arguments; for-comprehension guards/filters and multiple
+enumerators; integer division (`Int / Int`), float `%`,
+bitwise/shift operators, string comparison, mixed int/float
+operands, and calls to undefined functions such as `println`.
+Scala `Int` wraps on overflow while the backends fail loudly;
+programs that stay in range behave identically. Verified against
+the generated Python/Rust/Go drivers (and `scalac` as oracle where
+available) in `apps/universal-cli/tests/scala_frontend.rs`;
+refusals publish nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

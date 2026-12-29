@@ -1,0 +1,14 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 2rem;
+}
+
+.page {
+  max-width: 42rem;
+}
+
+.cart {
+  border: 1px solid #999;
+  border-radius: 0.5rem;
+  padding: 1rem;
+}

@@ -7,8 +7,9 @@
 use proptest::prelude::*;
 use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
-    extract_go_semantic_ir, extract_java_semantic_ir, extract_python_semantic_ir,
-    extract_rust_semantic_ir, extract_typescript_semantic_ir,
+    extract_dart_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
+    extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
+    extract_scala_semantic_ir, extract_swift_semantic_ir, extract_typescript_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -36,6 +37,26 @@ pub fn score_of(s: Score) -> Score {\n    s + 1\n}\n\n\
 pub fn greet(name: &str) -> String {\n    let mut out = name.to_string();\n    out += \"!\";\n    out\n}\n\n\
 pub fn pick(n: i64) -> Color {\n    if n > 0 {\n        return Color::Red;\n    }\n    Color::Green\n}\n\n\
 pub fn sum_list(xs: Vec<i64>, limit: i64) -> i64 {\n    let mut total = 0;\n    for x in xs {\n        if x > limit {\n            continue;\n        }\n        total += x;\n    }\n    total\n}\n";
+
+const KOTLIN_SEED: &str = "const val Scale = 2.5\n\n\
+fun fib(n: Int): Int {\n    var a = 0\n    var b = 1\n    var i = 0\n    while (i < n) {\n        val next = a + b\n        a = b\n        b = next\n        i++\n    }\n    return a\n}\n\n\
+fun area(w: Double, h: Double): Double {\n    return w * h * Scale\n}\n\n\
+fun sumTo(n: Int): Int {\n    var t = 0\n    for (i in 1..n) {\n        t += i\n    }\n    return t\n}\n\n\
+fun greet(name: String): String {\n    return name + \"!\"\n}\n";
+
+const DART_SEED: &str = "const double scale = 2.5;\n\n\
+int fib(int n) {\n  var a = 0;\n  var b = 1;\n  var i = 0;\n  while (i < n) {\n    final next = a + b;\n    a = b;\n    b = next;\n    i++;\n  }\n  return a;\n}\n\n\
+double area(double w, double h) {\n  return w * h * scale;\n}\n\n\
+int sumTo(int n) {\n  var t = 0;\n  for (var i = 1; i <= n; i++) {\n    t += i;\n  }\n  return t;\n}\n\n\
+String greet(String name) {\n  return name + '!';\n}\n";
+
+const SWIFT_SEED: &str = "let scale: Double = 2.5\n\n\
+func fib(_ n: Int) -> Int {\n    var a = 0\n    var b = 1\n    var i = 0\n    while i < n {\n        let next = a + b\n        a = b\n        b = next\n        i += 1\n    }\n    return a\n}\n\n\
+func area(_ w: Double, _ h: Double) -> Double {\n    return w * h * scale\n}\n\n\
+func sumTo(_ n: Int) -> Int {\n    var t = 0\n    for i in 1...n {\n        t += i\n    }\n    return t\n}\n\n\
+func greet(_ name: String) -> String {\n    return name + \"!\"\n}\n";
+
+const SCALA_SEED: &str = "object Calc {\n  val Scale: Double = 2.5\n\n  def fib(n: Int): Int = {\n    var a = 0\n    var b = 1\n    var i = 0\n    while (i < n) {\n      val next = a + b\n      a = b\n      b = next\n      i += 1\n    }\n    a\n  }\n\n  def area(w: Double, h: Double): Double = w * h * Scale\n\n  def sumTo(n: Int): Int = {\n    var t = 0\n    for (i <- 1 to n) {\n      t += i\n    }\n    t\n  }\n\n  def greet(name: String): String = name + \"!\"\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -1350,5 +1371,217 @@ fn frontends_scale_roughly_linearly_with_module_count() {
         let large = project(kind, 500);
         let ratio = best(kind, &large) / best(kind, &small);
         assert!(ratio < 15.0, "{kind}: 5x modules took {ratio:.1}x as long");
+    }
+}
+
+#[test]
+fn kotlin_support_profile_is_explicit() {
+    // Positive: `const val`, loops, ranges, string concatenation.
+    let ir = extract_kotlin_semantic_ir(&[("m.kt".to_string(), KOTLIN_SEED.as_bytes().to_vec())])
+        .expect("the Kotlin seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("package", "package foo\nfun f(): Int { return 1 }\n"),
+        (
+            "import",
+            "import kotlin.math.PI\nfun f(): Double { return PI }\n",
+        ),
+        ("class", "class Foo\n"),
+        (
+            "lambda",
+            "fun f(): Int { val g = { x: Int -> x + 1 }; return g(1) }\n",
+        ),
+        (
+            "string template",
+            "fun f(x: Int): String { return \"v=$x\" }\n",
+        ),
+        (
+            "integer division",
+            "fun f(a: Int, b: Int): Int { return a / b }\n",
+        ),
+        ("undefined call", "fun f(): Int { return missing() }\n"),
+        ("float type", "fun f(): Float { return 1.5f }\n"),
+        (
+            "when expression",
+            "fun f(x: Int): Int { return when (x) { 1 -> 1 else -> 0 } }\n",
+        ),
+        (
+            "mutable top-level var",
+            "var X = 1\nfun f(): Int { return X }\n",
+        ),
+        ("generic function", "fun <T> id(x: T): T { return x }\n"),
+        ("null literal", "fun f(): Int? { return null }\n"),
+        (
+            "string equality",
+            "fun f(a: String, b: String): Boolean { return a == b }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "fun f(a: Int): Double { return a + 1.5 }\n",
+        ),
+        ("untyped expression body", "fun f(a: Int) = a + 1\n"),
+    ] {
+        let result =
+            extract_kotlin_semantic_ir(&[("m.kt".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn dart_support_profile_is_explicit() {
+    let ir = extract_dart_semantic_ir(&[("m.dart".to_string(), DART_SEED.as_bytes().to_vec())])
+        .expect("the Dart seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("import", "import 'dart:math';\nint f() { return 1; }\n"),
+        ("library", "library foo;\nint f() { return 1; }\n"),
+        ("class", "class Foo {}\n"),
+        (
+            "lambda",
+            "int f() { final g = (int x) => x + 1; return g(1); }\n",
+        ),
+        ("interpolation", "String f(int x) { return 'v=$x'; }\n"),
+        (
+            "integer division",
+            "int f(int a, int b) { return a ~/ b; }\n",
+        ),
+        ("undefined call", "int f() { return missing(); }\n"),
+        ("num type", "num f() { return 1; }\n"),
+        (
+            "switch statement",
+            "int f(int x) { switch (x) { case 1: return 1; } return 0; }\n",
+        ),
+        (
+            "string equality",
+            "bool f(String a, String b) { return a == b; }\n",
+        ),
+        ("mixed arithmetic", "double f(int a) { return a + 1.5; }\n"),
+        ("null literal", "int? f() { return null; }\n"),
+        (
+            "mutable top-level var",
+            "var x = 1;\nint f() { return x; }\n",
+        ),
+        ("generic function", "T id<T>(T x) { return x; }\n"),
+    ] {
+        let result =
+            extract_dart_semantic_ir(&[("m.dart".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn swift_support_profile_is_explicit() {
+    let ir = extract_swift_semantic_ir(&[("m.swift".to_string(), SWIFT_SEED.as_bytes().to_vec())])
+        .expect("the Swift seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        (
+            "import",
+            "import Foundation\nfunc f() -> Int { return 1 }\n",
+        ),
+        ("struct", "struct Foo {}\n"),
+        (
+            "closure",
+            "func f() -> Int { let g = { (x: Int) -> Int in return x + 1 }; return g(1) }\n",
+        ),
+        (
+            "interpolation",
+            "func f(_ x: Int) -> String { return \"v=\\(x)\" }\n",
+        ),
+        (
+            "integer division",
+            "func f(_ a: Int, _ b: Int) -> Int { return a / b }\n",
+        ),
+        ("undefined call", "func f() -> Int { return missing() }\n"),
+        ("float type", "func f() -> Float { return 1.5 }\n"),
+        (
+            "optional binding",
+            "func f(_ x: Int?) -> Int { if let y = x { return y }; return 0 }\n",
+        ),
+        (
+            "string equality",
+            "func f(_ a: String, _ b: String) -> Bool { return a == b }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "func f(_ a: Int) -> Double { return Double(a) + 1.5 }\n",
+        ),
+        ("nil literal", "func f() -> Int? { return nil }\n"),
+        (
+            "mutable top-level var",
+            "var x = 1\nfunc f() -> Int { return x }\n",
+        ),
+        (
+            "switch statement",
+            "func f(_ x: Int) -> Int { switch x { case 1: return 1; default: return 0 } }\n",
+        ),
+        ("print call", "func main() { print(1) }\n"),
+    ] {
+        let result =
+            extract_swift_semantic_ir(&[("m.swift".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn scala_support_profile_is_explicit() {
+    let ir = extract_scala_semantic_ir(&[("m.scala".to_string(), SCALA_SEED.as_bytes().to_vec())])
+        .expect("the Scala seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("package", "package foo\nobject Calc {}\n"),
+        ("import", "import scala.math.Pi\nobject Calc {}\n"),
+        ("class", "class Foo\n"),
+        ("two objects", "object A {}\nobject B {}\n"),
+        (
+            "lambda",
+            "object Calc { def f(): Int = { val g = (x: Int) => x + 1; g(1) } }\n",
+        ),
+        (
+            "interpolation",
+            "object Calc { def f(x: Int): String = s\"v=$x\" }\n",
+        ),
+        (
+            "integer division",
+            "object Calc { def f(a: Int, b: Int): Int = a / b }\n",
+        ),
+        (
+            "undefined call",
+            "object Calc { def f(): Int = missing() }\n",
+        ),
+        ("float type", "object Calc { def f(): Float = 1.5f }\n"),
+        (
+            "pattern match",
+            "object Calc { def f(x: Int): Int = x match { case 1 => 1 } }\n",
+        ),
+        (
+            "string equality",
+            "object Calc { def f(a: String, b: String): Boolean = a == b }\n",
+        ),
+        (
+            "mixed arithmetic",
+            "object Calc { def f(a: Int): Double = a + 1.5 }\n",
+        ),
+        ("null literal", "object Calc { def f(): String = null }\n"),
+        (
+            "mutable object var",
+            "object Calc { var x = 1; def f(): Int = x }\n",
+        ),
+        (
+            "println call",
+            "object Calc { def main(): Unit = println(1) }\n",
+        ),
+        (
+            "generic function",
+            "object Calc { def id[T](x: T): T = x }\n",
+        ),
+    ] {
+        let result =
+            extract_scala_semantic_ir(&[("m.scala".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
     }
 }

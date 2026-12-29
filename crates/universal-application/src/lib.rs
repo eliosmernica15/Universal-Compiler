@@ -2786,6 +2786,21 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::Cpp => {
                                 universal_project::extract_cpp_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::CSharp => {
+                                universal_project::extract_csharp_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Kotlin => {
+                                universal_project::extract_kotlin_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Dart => {
+                                universal_project::extract_dart_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Swift => {
+                                universal_project::extract_swift_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Scala => {
+                                universal_project::extract_scala_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),

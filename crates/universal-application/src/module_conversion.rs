@@ -358,6 +358,11 @@ impl ExternalFrontend for RestrictedFilesFrontend {
             "rust" => universal_project::extract_rust_semantic_ir(&selected),
             "c" => universal_project::extract_c_semantic_ir(&selected),
             "cpp" => universal_project::extract_cpp_semantic_ir(&selected),
+            "csharp" => universal_project::extract_csharp_semantic_ir(&selected),
+            "kotlin" => universal_project::extract_kotlin_semantic_ir(&selected),
+            "dart" => universal_project::extract_dart_semantic_ir(&selected),
+            "swift" => universal_project::extract_swift_semantic_ir(&selected),
+            "scala" => universal_project::extract_scala_semantic_ir(&selected),
             other => {
                 return Err(format!(
                     "no built-in semantic frontend for restricted selection `{other}`"
@@ -413,6 +418,11 @@ fn extract_module_ir_cached(
         "rust" => universal_project::extract_rust_semantic_ir(sources)?,
         "c" => universal_project::extract_c_semantic_ir(sources)?,
         "cpp" => universal_project::extract_cpp_semantic_ir(sources)?,
+        "csharp" => universal_project::extract_csharp_semantic_ir(sources)?,
+        "kotlin" => universal_project::extract_kotlin_semantic_ir(sources)?,
+        "dart" => universal_project::extract_dart_semantic_ir(sources)?,
+        "swift" => universal_project::extract_swift_semantic_ir(sources)?,
+        "scala" => universal_project::extract_scala_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
     let digest = ir_digest(&ir).map_err(|error| {
