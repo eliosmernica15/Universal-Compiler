@@ -487,7 +487,7 @@ fn python_map_and_set_membership_matches_generated_rust() {
     let fixture = fixture_dir();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
-    let source = "def has_key(d: dict[str, int], k: str) -> bool:\n    return k in d\n\ndef missing_key(d: dict[str, int], k: str) -> bool:\n    return k not in d\n\ndef has_value(s: set[int], v: int) -> bool:\n    return v in s\n";
+    let source = "def has_key(d: dict[str, int], k: str) -> bool:\n    return k in d\n\ndef missing_key(d: dict[str, int], k: str) -> bool:\n    return k not in d\n\ndef has_value(s: set[int], v: int) -> bool:\n    return v in s\n\ndef lookup(d: dict[str, int], k: str) -> int:\n    v: int | None = d.get(k)\n    if v is None:\n        return -1\n    return v\n";
     std::fs::write(src.join("m.py"), source).unwrap();
     let output = root.join("out");
     let result = convert(&src, &fixture.join("specs/rust.toml"), &output);
@@ -501,7 +501,7 @@ fn python_map_and_set_membership_matches_generated_rust() {
     let python_file = root.join("driver.py");
     std::fs::write(
         &python_file,
-        "exec(open('m.py').read())\nd = {'a': 1}\ns = {2}\nprint(int(has_key(d, 'a')))\nprint(int(has_key(d, 'z')))\nprint(int(missing_key(d, 'z')))\nprint(int(missing_key(d, 'a')))\nprint(int(has_value(s, 2)))\nprint(int(has_value(s, 9)))\n",
+        "exec(open('m.py').read())\nd = {'a': 1}\ns = {2}\nprint(int(has_key(d, 'a')))\nprint(int(has_key(d, 'z')))\nprint(int(missing_key(d, 'z')))\nprint(int(missing_key(d, 'a')))\nprint(int(has_value(s, 2)))\nprint(int(has_value(s, 9)))\nprint(lookup(d, 'a'))\nprint(lookup(d, 'z'))\n",
     )
     .unwrap();
     std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
@@ -521,7 +521,7 @@ fn python_map_and_set_membership_matches_generated_rust() {
     let driver = root.join("driver.rs");
     std::fs::write(
         &driver,
-        "#[path = \"out/backend/lib.rs\"]\nmod backend;\nuse std::collections::{HashMap, HashSet};\nfn main() {\n    let mut d: HashMap<String, i64> = HashMap::new();\n    d.insert(\"a\".to_string(), 1);\n    println!(\"{}\", backend::m::has_key(d.clone(), \"a\".to_string()) as i64);\n    println!(\"{}\", backend::m::has_key(d.clone(), \"z\".to_string()) as i64);\n    println!(\"{}\", backend::m::missing_key(d.clone(), \"z\".to_string()) as i64);\n    println!(\"{}\", backend::m::missing_key(d, \"a\".to_string()) as i64);\n    let mut s: HashSet<i64> = HashSet::new();\n    s.insert(2);\n    println!(\"{}\", backend::m::has_value(s.clone(), 2) as i64);\n    println!(\"{}\", backend::m::has_value(s, 9) as i64);\n}\n",
+        "#[path = \"out/backend/lib.rs\"]\nmod backend;\nuse std::collections::{HashMap, HashSet};\nfn main() {\n    let mut d: HashMap<String, i64> = HashMap::new();\n    d.insert(\"a\".to_string(), 1);\n    println!(\"{}\", backend::m::has_key(d.clone(), \"a\".to_string()) as i64);\n    println!(\"{}\", backend::m::has_key(d.clone(), \"z\".to_string()) as i64);\n    println!(\"{}\", backend::m::missing_key(d.clone(), \"z\".to_string()) as i64);\n    println!(\"{}\", backend::m::missing_key(d.clone(), \"a\".to_string()) as i64);\n    let mut s: HashSet<i64> = HashSet::new();\n    s.insert(2);\n    println!(\"{}\", backend::m::has_value(s.clone(), 2) as i64);\n    println!(\"{}\", backend::m::has_value(s, 9) as i64);\n    println!(\"{}\", backend::m::lookup(d.clone(), \"a\".to_string()));\n    println!(\"{}\", backend::m::lookup(d, \"z\".to_string()));\n}\n",
     )
     .unwrap();
     let binary = root.join("bin");

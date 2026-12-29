@@ -839,6 +839,9 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                 "map/set membership: Go map and set types are not represented by this backend",
             )
         }
+        ExpressionKind::MapGet { .. } => {
+            return unsupported("map get: Go map and set types are not represented by this backend")
+        }
         ExpressionKind::Await { .. }
         | ExpressionKind::Object { .. }
         | ExpressionKind::Map { .. }

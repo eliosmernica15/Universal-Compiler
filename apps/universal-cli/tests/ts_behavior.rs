@@ -563,7 +563,7 @@ fn typescript_undefined_nan_infinity_and_collections_are_refused() {
         ("export function f(): number | undefined { return undefined; }\n", "python", "undefined"),
         ("export function f(): number { return NaN; }\n", "python", "NaN"),
         ("export function f(): number { return Infinity; }\n", "rust", "Infinity"),
-        ("export function f(m: Map<string, number>): number { return m.get(\"k\"); }\n", "python", "get"),
+        ("export function f(s: Set<number>, k: number): number { return s.get(k); }\n", "python", "get"),
         ("export function f(): Set<number> { return new Set<number>(); }\n", "rust", "no Rust return type mapping"),
         ("export function f(s: string): number { return Number(s); }\n", "python", "Number"),
         ("export function f(n: number): string { return \"v\" + n; }\n", "python", "string concatenation"),
@@ -697,18 +697,18 @@ fn typescript_map_and_set_size_and_has_match_node_in_python_and_compile_in_rust(
         return;
     }
     let scratch = harness::Scratch::new("ts-map-set");
-    let source = "export function map_size(m: Map<string, number>): number {\n  return m.size;\n}\n\nexport function map_has(m: Map<string, number>, k: string): boolean {\n  return m.has(k);\n}\n\nexport function set_size(s: Set<string>): number {\n  return s.size;\n}\n\nexport function set_has(s: Set<string>, v: string): boolean {\n  return s.has(v);\n}\n\nexport function empty_map_size(): number {\n  const m: Map<string, number> = new Map();\n  return m.size;\n}\n";
+    let source = "export function map_size(m: Map<string, number>): number {\n  return m.size;\n}\n\nexport function map_has(m: Map<string, number>, k: string): boolean {\n  return m.has(k);\n}\n\nexport function set_size(s: Set<string>): number {\n  return s.size;\n}\n\nexport function set_has(s: Set<string>, v: string): boolean {\n  return s.has(v);\n}\n\nexport function empty_map_size(): number {\n  const m: Map<string, number> = new Map();\n  return m.size;\n}\n\nexport function map_get(m: Map<string, number>, k: string): number | undefined {\n  return m.get(k);\n}\n";
     let node = harness::run_node(
         scratch.root(),
         &format!(
-            "{source}\nconst m = new Map();\nm.set(\"a\", 1);\nm.set(\"b\", 2);\nconsole.log(map_size(m));\nconsole.log(Number(map_has(m, \"a\")));\nconsole.log(Number(map_has(m, \"z\")));\nconst s = new Set();\ns.add(\"x\");\ns.add(\"y\");\nconsole.log(set_size(s));\nconsole.log(Number(set_has(s, \"x\")));\nconsole.log(Number(set_has(s, \"q\")));\nconsole.log(empty_map_size());\n"
+            "{source}\nconst m = new Map();\nm.set(\"a\", 1);\nm.set(\"b\", 2);\nconsole.log(map_size(m));\nconsole.log(Number(map_has(m, \"a\")));\nconsole.log(Number(map_has(m, \"z\")));\nconst s = new Set();\ns.add(\"x\");\ns.add(\"y\");\nconsole.log(set_size(s));\nconsole.log(Number(set_has(s, \"x\")));\nconsole.log(Number(set_has(s, \"q\")));\nconsole.log(empty_map_size());\nconsole.log(map_get(m, \"a\"));\nconsole.log(map_get(m, \"z\"));\n"
         ),
     );
     let expected = harness::lines(&node, "node");
     let python_out = convert_inline(&scratch, source, "python");
     let python = harness::run_python(
         &python_out.join("backend"),
-        "from m import *\nm = {\"a\": 1.0, \"b\": 2.0}\nprint(int(map_size(m)))\nprint(int(map_has(m, \"a\")))\nprint(int(map_has(m, \"z\")))\ns = {\"x\", \"y\"}\nprint(int(set_size(s)))\nprint(int(set_has(s, \"x\")))\nprint(int(set_has(s, \"q\")))\nprint(int(empty_map_size()))\n",
+        "from m import *\nm = {\"a\": 1.0, \"b\": 2.0}\nprint(int(map_size(m)))\nprint(int(map_has(m, \"a\")))\nprint(int(map_has(m, \"z\")))\ns = {\"x\", \"y\"}\nprint(int(set_size(s)))\nprint(int(set_has(s, \"x\")))\nprint(int(set_has(s, \"q\")))\nprint(int(empty_map_size()))\nprint(int(map_get(m, \"a\")) if map_get(m, \"a\") is not None else \"undefined\")\nprint(map_get(m, \"z\") if map_get(m, \"z\") is not None else \"undefined\")\n",
     );
     assert_eq!(harness::lines(&python, "python"), expected);
 
@@ -717,7 +717,7 @@ fn typescript_map_and_set_size_and_has_match_node_in_python_and_compile_in_rust(
     std::fs::write(
         scratch.path("map_check.rs"),
         format!(
-            "#[path = {:?}]\nmod m;\nuse std::collections::{{HashMap, HashSet}};\nfn main() {{\n    let mut map: HashMap<String, f64> = HashMap::new();\n    map.insert(\"a\".to_string(), 1.0);\n    map.insert(\"b\".to_string(), 2.0);\n    assert_eq!(m::map_size(map.clone()), 2.0);\n    assert!(m::map_has(map.clone(), \"a\".to_string()));\n    assert!(!m::map_has(map, \"z\".to_string()));\n    let mut set: HashSet<String> = HashSet::new();\n    set.insert(\"x\".to_string());\n    set.insert(\"y\".to_string());\n    assert_eq!(m::set_size(set.clone()), 2.0);\n    assert!(m::set_has(set.clone(), \"x\".to_string()));\n    assert!(!m::set_has(set, \"q\".to_string()));\n    assert_eq!(m::empty_map_size(), 0.0);\n}}\n",
+            "#[path = {:?}]\nmod m;\nuse std::collections::{{HashMap, HashSet}};\nfn main() {{\n    let mut map: HashMap<String, f64> = HashMap::new();\n    map.insert(\"a\".to_string(), 1.0);\n    map.insert(\"b\".to_string(), 2.0);\n    assert_eq!(m::map_size(map.clone()), 2.0);\n    assert!(m::map_has(map.clone(), \"a\".to_string()));\n    assert!(!m::map_has(map.clone(), \"z\".to_string()));\n    let mut set: HashSet<String> = HashSet::new();\n    set.insert(\"x\".to_string());\n    set.insert(\"y\".to_string());\n    assert_eq!(m::set_size(set.clone()), 2.0);\n    assert!(m::set_has(set.clone(), \"x\".to_string()));\n    assert!(!m::set_has(set, \"q\".to_string()));\n    assert_eq!(m::empty_map_size(), 0.0);\n    assert_eq!(m::map_get(map.clone(), \"a\".to_string()), Some(1.0));\n    assert_eq!(m::map_get(map, \"z\".to_string()), None);\n}}\n",
             rust_out.join("backend/m.rs").to_string_lossy()
         ),
     )

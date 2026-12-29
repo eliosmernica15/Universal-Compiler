@@ -417,6 +417,11 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "value": expression_json(value),
             "set": set,
         }),
+        ExpressionKind::MapGet { collection, key } => serde_json::json!({
+            "kind": "map_get",
+            "collection": expression_json(collection),
+            "key": expression_json(key),
+        }),
         ExpressionKind::New { callee, arguments } => serde_json::json!({
             "kind": "new",
             "callee": expression_json(callee),
@@ -875,6 +880,14 @@ pub enum ExpressionKind {
         collection: Box<Expression>,
         value: Box<Expression>,
         set: bool,
+    },
+    /// Map lookup with absent-key semantics: `map.get(key)` (TypeScript) /
+    /// `dict.get(key)` (Python). A missing key yields the unit/`None` value
+    /// (an optional at use sites), unlike `Index`, which fails on a missing
+    /// key. Sets have no `get` and are refused by frontends.
+    MapGet {
+        collection: Box<Expression>,
+        key: Box<Expression>,
     },
     New {
         callee: Box<Expression>,
@@ -1513,6 +1526,10 @@ impl<'a> Validator<'a> {
             } => {
                 self.collect_expression(collection);
                 self.collect_expression(value);
+            }
+            ExpressionKind::MapGet { collection, key } => {
+                self.collect_expression(collection);
+                self.collect_expression(key);
             }
             ExpressionKind::New { callee, arguments } => {
                 self.collect_expression(callee);
@@ -2556,6 +2573,19 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                     .ok_or_else(|| format!("{kind_path}.set must be a boolean"))?,
             }
         }
+        "map_get" => {
+            ir_reject_unknown(kind_object, &["kind", "collection", "key"], &kind_path)?;
+            ExpressionKind::MapGet {
+                collection: Box::new(ir_expression(
+                    ir_required(kind_object, "collection", &kind_path)?,
+                    &format!("{kind_path}.collection"),
+                )?),
+                key: Box::new(ir_expression(
+                    ir_required(kind_object, "key", &kind_path)?,
+                    &format!("{kind_path}.key"),
+                )?),
+            }
+        }
         "new" => {
             ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
             ExpressionKind::New {
@@ -3111,6 +3141,10 @@ fn walk_expression(expression: &Expression, visit: &mut dyn FnMut(Option<&str>, 
             walk_expression(collection, visit);
             walk_expression(value, visit);
         }
+        ExpressionKind::MapGet { collection, key } => {
+            walk_expression(collection, visit);
+            walk_expression(key, visit);
+        }
         ExpressionKind::New { callee, arguments } => {
             walk_expression(callee, visit);
             for argument in arguments {
@@ -3323,6 +3357,10 @@ pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) 
             } => {
                 expr(collection, rename);
                 expr(value, rename);
+            }
+            ExpressionKind::MapGet { collection, key } => {
+                expr(collection, rename);
+                expr(key, rename);
             }
             ExpressionKind::Conditional {
                 condition,
@@ -3984,6 +4022,20 @@ mod tests {
                 set: true,
             },
         };
+        let map_get = Expression {
+            id: "expr::map-get".to_owned(),
+            span: span(11, 12),
+            kind: ExpressionKind::MapGet {
+                collection: Box::new(Expression {
+                    id: "expr::map-get-collection".to_owned(),
+                    span: span(11, 12),
+                    kind: ExpressionKind::Identifier {
+                        declaration_id: "binding-map".to_owned(),
+                    },
+                }),
+                key: Box::new(literal("map-get-key", LiteralValue::String("a".to_owned()))),
+            },
+        };
         let DeclarationKind::Function(function) = &mut ir.modules[0].declarations[1].kind else {
             unreachable!("valid_ir has a function second");
         };
@@ -4028,6 +4080,13 @@ mod tests {
                             expression: contains,
                         },
                     },
+                    Statement {
+                        id: "lookup-map".to_owned(),
+                        span: span(11, 12),
+                        kind: StatementKind::Expression {
+                            expression: map_get,
+                        },
+                    },
                     body,
                 ],
             },
@@ -4062,6 +4121,14 @@ mod tests {
         assert_eq!(
             statements[2]["kind"]["expression"]["kind"]["set"],
             serde_json::json!(true)
+        );
+        assert_eq!(
+            statements[3]["kind"]["expression"]["kind"]["kind"],
+            "map_get"
+        );
+        assert_eq!(
+            statements[3]["kind"]["expression"]["kind"]["key"]["kind"]["value"]["value"],
+            "a"
         );
 
         let restored = SemanticIr::from_json_value(&value).unwrap();
