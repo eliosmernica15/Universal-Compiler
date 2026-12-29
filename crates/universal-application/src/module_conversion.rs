@@ -3535,6 +3535,71 @@ fn collected_assigned_ids(
     }
 }
 
+/// IDs of locally declared `Map` bindings. Rust receives maps by value, so
+/// mutating a *parameter* map would not reach the caller (the same reason
+/// index assignment to `Vec` parameters is refused); a locally created map
+/// mutated and read within the same function is sound and renders as
+/// `insert` calls.
+fn collected_local_map_ids(statement: &Statement, ids: &mut std::collections::BTreeSet<String>) {
+    match &statement.kind {
+        StatementKind::Block { statements } => {
+            for statement in statements {
+                collected_local_map_ids(statement, ids);
+            }
+        }
+        StatementKind::Let { binding, .. } => {
+            if binding
+                .ty
+                .as_ref()
+                .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Map { .. }))
+            {
+                ids.insert(binding.id.clone());
+            }
+        }
+        StatementKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collected_local_map_ids(then_branch, ids);
+            if let Some(branch) = else_branch {
+                collected_local_map_ids(branch, ids);
+            }
+        }
+        StatementKind::While { body, .. } => collected_local_map_ids(body, ids),
+        StatementKind::For {
+            initializer, body, ..
+        } => {
+            if let Some(initializer) = initializer {
+                collected_local_map_ids(initializer, ids);
+            }
+            collected_local_map_ids(body, ids);
+        }
+        StatementKind::ForEach { body, .. } => collected_local_map_ids(body, ids),
+        StatementKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            collected_local_map_ids(body, ids);
+            if let Some(catch) = catch {
+                collected_local_map_ids(&catch.body, ids);
+            }
+            if let Some(finally) = finally {
+                collected_local_map_ids(finally, ids);
+            }
+        }
+        StatementKind::Switch { cases, .. } => {
+            for case in cases {
+                for statement in &case.statements {
+                    collected_local_map_ids(statement, ids);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn rust_block(
     statement: &Statement,
     indent: usize,
@@ -3577,6 +3642,7 @@ fn rust_block(
                 // required only when the source allows reassignment *and* the body
                 // reassigns; a `const` binding is never made mutable here.
                 let mutability = if (binding.mutable && assigned.contains(&binding.id))
+                    || names.contains_key(&format!("@localmap:{}", binding.id))
                     || matches!(binding_ty.kind, universal_core::TypeRefKind::Named(_))
                     || matches!(&binding_ty.kind, universal_core::TypeRefKind::Generic { base, .. }
                         if matches!(base.kind, universal_core::TypeRefKind::Named(_)))
@@ -3687,22 +3753,42 @@ fn rust_block(
                 lines.push(format!("{prefix}}}"));
             }
             StatementKind::Assignment { target, value } => {
-                if matches!(target.kind, ExpressionKind::Index { .. }) {
-                    return None; // `Vec` parameters are owned: mutation would not reach the caller
-                }
-                if let ExpressionKind::Identifier { declaration_id } = &target.kind {
-                    if names.contains_key(&format!("@immutable:{declaration_id}")) {
-                        return None; // reassigning a `const`/never-rebound binding
+                if let ExpressionKind::Index {
+                    target: root,
+                    index,
+                } = &target.kind
+                {
+                    // Mutation of a locally created map renders as `insert`;
+                    // parameter maps are owned by value here, so mutating
+                    // them would not reach the caller and stays refused
+                    // (the `Vec` case below is refused for the same reason).
+                    let ExpressionKind::Identifier { declaration_id } = &root.kind else {
+                        return None;
+                    };
+                    if !names.contains_key(&format!("@localmap:{declaration_id}")) {
+                        return None;
                     }
-                    if names.contains_key(&format!("@opt:{declaration_id}")) {
-                        return None; // would need `Some(..)`/`None` wrapping of the value
+                    lines.push(format!(
+                        "{prefix}let _ = {}.insert({}, {});",
+                        rust_expression(root, names)?,
+                        rust_expression(index, names)?,
+                        rust_value_expression(value, names)?
+                    ));
+                } else {
+                    if let ExpressionKind::Identifier { declaration_id } = &target.kind {
+                        if names.contains_key(&format!("@immutable:{declaration_id}")) {
+                            return None; // reassigning a `const`/never-rebound binding
+                        }
+                        if names.contains_key(&format!("@opt:{declaration_id}")) {
+                            return None; // would need `Some(..)`/`None` wrapping of the value
+                        }
                     }
+                    lines.push(format!(
+                        "{prefix}{} = {};",
+                        rust_expression(target, names)?,
+                        rust_value_expression(value, names)?
+                    ))
                 }
-                lines.push(format!(
-                    "{prefix}{} = {};",
-                    rust_expression(target, names)?,
-                    rust_value_expression(value, names)?
-                ))
             }
             StatementKind::For {
                 initializer,
@@ -4060,11 +4146,17 @@ fn rust_function(
         )
     };
     let mut lines = vec![signature];
+    let mut local_names = names.clone();
+    let mut local_maps = std::collections::BTreeSet::new();
+    collected_local_map_ids(body, &mut local_maps);
+    for id in local_maps {
+        local_names.insert(format!("@localmap:{id}"), String::new());
+    }
     rust_block(
         body,
         1,
         &mut lines,
-        names,
+        &local_names,
         &assigned,
         Some(&function.return_type),
     )
@@ -4504,11 +4596,17 @@ fn rust_method(
         .map_err(|message| PluginError::Unsupported(format!("in method `{name}`: {message}")))?;
     let mut assigned = std::collections::BTreeSet::new();
     collected_assigned_ids(body, &mut assigned);
+    let mut local_names = names.clone();
+    let mut local_maps = std::collections::BTreeSet::new();
+    collected_local_map_ids(body, &mut local_maps);
+    for id in local_maps {
+        local_names.insert(format!("@localmap:{id}"), String::new());
+    }
     rust_block(
         body,
         indent + 1,
         &mut lines,
-        names,
+        &local_names,
         &assigned,
         Some(&function.return_type),
     )

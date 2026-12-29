@@ -866,6 +866,61 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// `map.set(key, value)` as a statement lowers to an index assignment,
+    /// the same IR form Python `d[k] = v` uses. Returns `None` when the
+    /// call is not a map mutation so the caller lowers it normally.
+    fn map_set_statement(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+    ) -> Result<Option<StatementKind>, ProjectError> {
+        let callee = node
+            .child_by_field_name("function")
+            .ok_or_else(|| location(self.file, node, "call expression has no function"))?;
+        if callee.kind() != "member_expression" {
+            return Ok(None);
+        }
+        let method = callee
+            .child_by_field_name("property")
+            .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
+        if text(self.file, method).trim() != "set" {
+            return Ok(None);
+        }
+        let target = callee
+            .child_by_field_name("object")
+            .ok_or_else(|| location(self.file, callee, "member expression has no object"))?;
+        let is_map = self
+            .receiver_type(target)
+            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Map { .. }));
+        if !is_map {
+            return Ok(None);
+        }
+        let arguments_node = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| location(self.file, node, "call expression has no arguments"))?;
+        let arguments: Vec<_> = arguments_node
+            .named_children(&mut arguments_node.walk())
+            .collect();
+        if arguments.len() != 2 {
+            return Err(location(
+                self.file,
+                node,
+                "`set` takes exactly two arguments",
+            ));
+        }
+        let span = source_span(&self.file.path, node);
+        Ok(Some(StatementKind::Assignment {
+            target: Expression {
+                id: format!("{span:?}"),
+                span,
+                kind: ExpressionKind::Index {
+                    target: Box::new(self.lower_expression(target)?),
+                    index: Box::new(self.lower_expression(arguments[0])?),
+                },
+            },
+            value: self.lower_expression(arguments[1])?,
+        }))
+    }
+
     fn lower_method_call(
         &mut self,
         node: tree_sitter::Node<'_>,
@@ -943,7 +998,7 @@ impl<'a> FunctionLowering<'a> {
                     self.file,
                     callee,
                     format!(
-                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, and (for maps) `get` are supported (`set`/`add` mutate, and iteration order is not represented)"
+                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set` are supported (`add`/`delete` mutate, and iteration order is not represented)"
                     ),
                 )),
             };
@@ -2155,8 +2210,11 @@ impl<'a> FunctionLowering<'a> {
                         value: self.lower_expression(value)?,
                     }
                 } else if child.kind() == "call_expression" {
-                    StatementKind::Expression {
-                        expression: self.lower_expression(child)?,
+                    match self.map_set_statement(child)? {
+                        Some(kind) => kind,
+                        None => StatementKind::Expression {
+                            expression: self.lower_expression(child)?,
+                        },
                     }
                 } else if matches!(
                     child.kind(),
