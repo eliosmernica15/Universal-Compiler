@@ -195,15 +195,12 @@ fn csharp_source_matches_generated_python_rust_and_go() {
             String::from_utf8_lossy(&build.stdout),
             String::from_utf8_lossy(&build.stderr)
         );
-        let exe_name = if cfg!(windows) {
-            "oracle.exe"
-        } else {
-            "oracle"
-        };
-        // Some runners ship an SDK whose matching runtime is not the
-        // default roll-forward target (notably macOS); allow the apphost
-        // to roll forward to the installed runtime.
-        let run = Command::new(oracle_dir.join("bin").join(exe_name))
+        // Run through the dotnet muxer rather than the apphost: on some
+        // runners (notably macOS) the apphost cannot locate the runtime
+        // even though the SDK/muxer resolves it fine for builds.
+        let run = Command::new("dotnet")
+            .args(["bin/oracle.dll"])
+            .current_dir(&oracle_dir)
             .env("DOTNET_ROLL_FORWARD", "LatestMajor")
             .output()
             .unwrap();

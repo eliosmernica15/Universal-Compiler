@@ -453,7 +453,9 @@ top-level `var`; labeled arguments and default parameter values;
 integer division, float `%`, bitwise/shift operators, string
 comparison, mixed int/float operands, `continue` inside a
 range-for (it would skip the increment in the targets), and calls
-to undefined functions such as `print`. Swift `Int` traps on
+to undefined functions such as `print`. An inclusive range whose
+lower bound exceeds its upper bound traps in Swift; the lowering
+iterates zero times, so such programs differ. Swift `Int` traps on
 overflow like the backends fail loudly; programs that stay in
 range behave identically. Verified against the generated
 Python/Rust/Go drivers (and `swiftc` as oracle where available)

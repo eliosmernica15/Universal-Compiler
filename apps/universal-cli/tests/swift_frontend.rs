@@ -100,7 +100,9 @@ const CALLS: &[(&str, &str)] = &[
     ("classify(0)", "0"),
     ("classify(-5)", "-1"),
     ("sumTo(10)", "55"),
-    ("sumTo(0)", "0"),
+    // No sumTo(0): the inclusive ClosedRange `1...n` traps in Swift when
+    // n == 0, so the oracle cannot produce an expected line for it.
+    ("total(0)", "0"),
     ("total(10)", "55"),
     ("rem(7, 3)", "1"),
     ("rem(-7, 3)", "-1"),
