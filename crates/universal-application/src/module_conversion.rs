@@ -2631,6 +2631,22 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
             python_expression(collection, names)?,
             python_expression(value, names)?
         ),
+        // `discard`/`pop(.., None)` return `None`/the value, so membership
+        // is tested first (short-circuit) to reproduce the boolean result:
+        // absent member -> `False` without touching the collection.
+        ExpressionKind::CollectionDelete {
+            collection,
+            value,
+            set,
+        } => {
+            let collection = python_expression(collection, names)?;
+            let value = python_expression(value, names)?;
+            if *set {
+                format!("({value} in {collection} and not {collection}.discard({value}))")
+            } else {
+                format!("({value} in {collection} and not {collection}.pop({value}, None) is None)")
+            }
+        }
         ExpressionKind::New { callee, arguments } => {
             // `__some` is the Rust frontend's marker for an `Option` value: the
             // IR `New` node carries the payload without inventing a type, and
@@ -3218,6 +3234,31 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             let collection = rust_expression(collection, names)?;
             let value = rust_expression(value, names)?;
             format!("({collection}).insert({value})")
+        }
+        // Only locally created collections render (same rule as inserts).
+        ExpressionKind::CollectionDelete {
+            collection,
+            value,
+            set,
+        } => {
+            let ExpressionKind::Identifier { declaration_id } = &collection.kind else {
+                return None;
+            };
+            let marker = if *set {
+                format!("@localset:{declaration_id}")
+            } else {
+                format!("@localmap:{declaration_id}")
+            };
+            if !names.contains_key(&marker) {
+                return None;
+            }
+            let collection = rust_expression(collection, names)?;
+            let value = rust_expression(value, names)?;
+            if *set {
+                format!("({collection}).remove(&({value}))")
+            } else {
+                format!("({collection}).remove(&({value})).is_some()")
+            }
         }
     })
 }
@@ -5260,6 +5301,12 @@ fn collect_expression_references(
             collect_expression_references(key, references);
         }
         ExpressionKind::SetInsert { collection, value } => {
+            collect_expression_references(collection, references);
+            collect_expression_references(value, references);
+        }
+        ExpressionKind::CollectionDelete {
+            collection, value, ..
+        } => {
             collect_expression_references(collection, references);
             collect_expression_references(value, references);
         }

@@ -1052,11 +1052,42 @@ impl<'a> FunctionLowering<'a> {
                     callee,
                     "`add` returns the set in TypeScript; use it as a statement",
                 )),
+                "delete" => {
+                    let arguments_node = node.child_by_field_name("arguments").ok_or_else(
+                        || location(self.file, node, "call expression has no arguments"),
+                    )?;
+                    let arguments = arguments_node
+                        .named_children(&mut arguments_node.walk())
+                        .collect::<Vec<_>>();
+                    if arguments.len() != 1 {
+                        return Err(location(
+                            self.file,
+                            node,
+                            "`delete` takes exactly one argument",
+                        ));
+                    }
+                    if target.kind() != "identifier" {
+                        return Err(location(
+                            self.file,
+                            target,
+                            "map/set `delete` is supported only on identifier receivers (other backends would evaluate the receiver twice)",
+                        ));
+                    }
+                    Ok(Expression {
+                        id: format!("{span:?}"),
+                        span,
+                        kind: ExpressionKind::CollectionDelete {
+                            collection: Box::new(self.lower_expression(target)?),
+                            value: Box::new(self.lower_expression(arguments[0])?),
+                            set: is_set,
+                        },
+                    })
+                }
                 other => Err(location(
                     self.file,
                     callee,
                     format!(
-                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set`, and (for sets) statement-position `add` are supported (`delete`/`clear` mutate, and iteration order is not represented)"
+                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set`, (for sets) statement-position `add`, and `delete` are supported (`clear` mutates wholesale, and iteration order is not represented)"
                     ),
                 )),
             };
