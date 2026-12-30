@@ -545,6 +545,78 @@ fn python_map_and_set_membership_matches_generated_rust() {
 }
 
 #[test]
+fn python_set_add_matches_generated_python() {
+    let root = temporary_root();
+    let fixture = fixture_dir();
+    let src = root.join("src");
+    std::fs::create_dir(&src).unwrap();
+    let source = "def has_value(s: set[int], v: int) -> bool:\n    return v in s\n\ndef make_set() -> int:\n    s: set[int] = {1}\n    s.add(2)\n    s.add(2)\n    if has_value(s, 2):\n        return 1\n    return 0\n\ndef grow(s: set[int]) -> int:\n    s.add(9)\n    if has_value(s, 9):\n        return 1\n    return 0\n";
+    std::fs::write(src.join("m.py"), source).unwrap();
+
+    // Oracle: the real Python interpreter on the original source.
+    let oracle_file = root.join("oracle.py");
+    std::fs::write(
+        &oracle_file,
+        "exec(open('m.py').read())\nprint(make_set())\nprint(grow({3}))\n",
+    )
+    .unwrap();
+    std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
+    let python = Command::new("python3")
+        .args(["-B"])
+        .arg(&oracle_file)
+        .env_remove("PYTHONPATH")
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        python.status.success(),
+        "python oracle failed: {}",
+        String::from_utf8_lossy(&python.stderr)
+    );
+
+    // Generated Python (identity lowering through the IR).
+    let output = root.join("out");
+    let result = convert(&src, &fixture.join("specs/python.toml"), &output);
+    assert!(
+        result.status.success(),
+        "conversion failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let driver = output.join("backend/driver.py");
+    std::fs::write(
+        &driver,
+        "from m import *\nprint(make_set())\nprint(grow({3}))\n",
+    )
+    .unwrap();
+    let generated = Command::new("python3")
+        .args(["-B"])
+        .arg("driver.py")
+        .env_remove("PYTHONPATH")
+        .current_dir(output.join("backend"))
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "generated python failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    assert_eq!(out_lines(&generated), out_lines(&python));
+
+    // Rust refuses set mutation of parameters (by-value collections) and
+    // non-empty set literals; the conversion must publish nothing.
+    let rust_out = root.join("rust-out");
+    let refused = convert(&src, &fixture.join("specs/rust.toml"), &rust_out);
+    assert!(
+        !refused.status.success(),
+        "Python set mutation must be refused for Rust: {}",
+        String::from_utf8_lossy(&refused.stdout)
+    );
+    assert!(!rust_out.exists());
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn python_integer_overflow_fails_loudly_instead_of_wrapping() {
     let root = temporary_root();
     let fixture = fixture_dir();

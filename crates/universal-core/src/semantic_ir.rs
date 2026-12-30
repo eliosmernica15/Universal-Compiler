@@ -422,6 +422,11 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "collection": expression_json(collection),
             "key": expression_json(key),
         }),
+        ExpressionKind::SetInsert { collection, value } => serde_json::json!({
+            "kind": "set_insert",
+            "collection": expression_json(collection),
+            "value": expression_json(value),
+        }),
         ExpressionKind::New { callee, arguments } => serde_json::json!({
             "kind": "new",
             "callee": expression_json(callee),
@@ -888,6 +893,16 @@ pub enum ExpressionKind {
     MapGet {
         collection: Box<Expression>,
         key: Box<Expression>,
+    },
+    /// Set insertion as an expression statement: `set.add(value)`
+    /// (TypeScript) / `s.add(value)` (Python). Adding a duplicate is a
+    /// no-op in both source languages. The value of the expression is not
+    /// modeled (TypeScript returns the set); frontends only produce it in
+    /// statement position. Backends that take collections by value (Rust)
+    /// only render it for locally created sets.
+    SetInsert {
+        collection: Box<Expression>,
+        value: Box<Expression>,
     },
     New {
         callee: Box<Expression>,
@@ -1530,6 +1545,10 @@ impl<'a> Validator<'a> {
             ExpressionKind::MapGet { collection, key } => {
                 self.collect_expression(collection);
                 self.collect_expression(key);
+            }
+            ExpressionKind::SetInsert { collection, value } => {
+                self.collect_expression(collection);
+                self.collect_expression(value);
             }
             ExpressionKind::New { callee, arguments } => {
                 self.collect_expression(callee);
@@ -2586,6 +2605,19 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                 )?),
             }
         }
+        "set_insert" => {
+            ir_reject_unknown(kind_object, &["kind", "collection", "value"], &kind_path)?;
+            ExpressionKind::SetInsert {
+                collection: Box::new(ir_expression(
+                    ir_required(kind_object, "collection", &kind_path)?,
+                    &format!("{kind_path}.collection"),
+                )?),
+                value: Box::new(ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+            }
+        }
         "new" => {
             ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
             ExpressionKind::New {
@@ -3145,6 +3177,10 @@ fn walk_expression(expression: &Expression, visit: &mut dyn FnMut(Option<&str>, 
             walk_expression(collection, visit);
             walk_expression(key, visit);
         }
+        ExpressionKind::SetInsert { collection, value } => {
+            walk_expression(collection, visit);
+            walk_expression(value, visit);
+        }
         ExpressionKind::New { callee, arguments } => {
             walk_expression(callee, visit);
             for argument in arguments {
@@ -3361,6 +3397,10 @@ pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) 
             ExpressionKind::MapGet { collection, key } => {
                 expr(collection, rename);
                 expr(key, rename);
+            }
+            ExpressionKind::SetInsert { collection, value } => {
+                expr(collection, rename);
+                expr(value, rename);
             }
             ExpressionKind::Conditional {
                 condition,
@@ -4036,6 +4076,23 @@ mod tests {
                 key: Box::new(literal("map-get-key", LiteralValue::String("a".to_owned()))),
             },
         };
+        let set_insert = Expression {
+            id: "expr::set-insert".to_owned(),
+            span: span(12, 13),
+            kind: ExpressionKind::SetInsert {
+                collection: Box::new(Expression {
+                    id: "expr::set-insert-collection".to_owned(),
+                    span: span(12, 13),
+                    kind: ExpressionKind::Identifier {
+                        declaration_id: "binding-set".to_owned(),
+                    },
+                }),
+                value: Box::new(literal(
+                    "set-insert-value",
+                    LiteralValue::Integer("2".to_owned()),
+                )),
+            },
+        };
         let DeclarationKind::Function(function) = &mut ir.modules[0].declarations[1].kind else {
             unreachable!("valid_ir has a function second");
         };
@@ -4087,6 +4144,13 @@ mod tests {
                             expression: map_get,
                         },
                     },
+                    Statement {
+                        id: "insert-set".to_owned(),
+                        span: span(12, 13),
+                        kind: StatementKind::Expression {
+                            expression: set_insert,
+                        },
+                    },
                     body,
                 ],
             },
@@ -4129,6 +4193,14 @@ mod tests {
         assert_eq!(
             statements[3]["kind"]["expression"]["kind"]["key"]["kind"]["value"]["value"],
             "a"
+        );
+        assert_eq!(
+            statements[4]["kind"]["expression"]["kind"]["kind"],
+            "set_insert"
+        );
+        assert_eq!(
+            statements[4]["kind"]["expression"]["kind"]["value"]["kind"]["value"]["value"],
+            "2"
         );
 
         let restored = SemanticIr::from_json_value(&value).unwrap();
