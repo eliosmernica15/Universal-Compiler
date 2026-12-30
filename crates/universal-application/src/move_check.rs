@@ -266,6 +266,10 @@ impl Checker<'_> {
                 self.expression(collection)?;
                 self.expression(key)?;
             }
+            ExpressionKind::SetInsert { collection, value } => {
+                self.expression(collection)?;
+                self.expression(value)?;
+            }
             ExpressionKind::Conditional {
                 condition,
                 then_value,

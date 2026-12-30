@@ -9,7 +9,9 @@
   Statement-position TypeScript `map.set(k, v)` lowers to an index
   assignment (Python `m[k] = v`; Rust `insert` for locally created maps
   only — parameter maps stay refused because Rust takes them by value).
-  `add`/`delete`/`clear` mutation and map/set iteration remain refused.
+  Statement-position `set.add(v)` (TypeScript and Python) lowers to a new
+  IR `SetInsert` node with the same local-only Rust rule.
+  `delete`/`clear` mutation and map/set iteration remain refused.
 
 ## v0.2.0 (2026-12-23)
 

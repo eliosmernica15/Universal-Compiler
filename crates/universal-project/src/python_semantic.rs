@@ -775,6 +775,47 @@ impl<'a> PythonLowering<'a> {
                 },
             });
         }
+        // `set.add(value)`: duplicate insertion is a no-op in both languages.
+        let receiver_is_set = self
+            .receiver_type(object)
+            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Set(_)));
+        if receiver_is_set && attribute_name == "add" {
+            let arguments_node = node
+                .child_by_field_name("arguments")
+                .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+            let mut cursor = arguments_node.walk();
+            let arguments = arguments_node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect::<Vec<_>>();
+            if arguments.iter().any(|argument| {
+                matches!(
+                    argument.kind(),
+                    "keyword_argument" | "list_splat" | "dictionary_splat"
+                )
+            }) {
+                return Err(python_location(
+                    self.file,
+                    function,
+                    "keyword and splat arguments are unsupported",
+                ));
+            }
+            let [argument] = arguments.as_slice() else {
+                return Err(python_location(
+                    self.file,
+                    node,
+                    "`add` takes exactly one argument",
+                ));
+            };
+            return Ok(Expression {
+                id: format!("{span:?}::set-insert"),
+                span,
+                kind: ExpressionKind::SetInsert {
+                    collection: Box::new(self.lower_expression(object)?),
+                    value: Box::new(self.lower_expression(*argument)?),
+                },
+            });
+        }
         if !receiver_is_user_class {
             return Err(python_location(
                 self.file,

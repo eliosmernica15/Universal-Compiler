@@ -866,6 +866,59 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// `set.add(value)` as a statement lowers to `SetInsert`. Returns
+    /// `None` when the call is not a set insertion.
+    fn set_add_statement(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+    ) -> Result<Option<StatementKind>, ProjectError> {
+        let callee = node
+            .child_by_field_name("function")
+            .ok_or_else(|| location(self.file, node, "call expression has no function"))?;
+        if callee.kind() != "member_expression" {
+            return Ok(None);
+        }
+        let method = callee
+            .child_by_field_name("property")
+            .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
+        if text(self.file, method).trim() != "add" {
+            return Ok(None);
+        }
+        let target = callee
+            .child_by_field_name("object")
+            .ok_or_else(|| location(self.file, callee, "member expression has no object"))?;
+        let is_set = self
+            .receiver_type(target)
+            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Set(_)));
+        if !is_set {
+            return Ok(None);
+        }
+        let arguments_node = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| location(self.file, node, "call expression has no arguments"))?;
+        let arguments: Vec<_> = arguments_node
+            .named_children(&mut arguments_node.walk())
+            .collect();
+        if arguments.len() != 1 {
+            return Err(location(
+                self.file,
+                node,
+                "`add` takes exactly one argument",
+            ));
+        }
+        let span = source_span(&self.file.path, node);
+        Ok(Some(StatementKind::Expression {
+            expression: Expression {
+                id: format!("{span:?}"),
+                span,
+                kind: ExpressionKind::SetInsert {
+                    collection: Box::new(self.lower_expression(target)?),
+                    value: Box::new(self.lower_expression(arguments[0])?),
+                },
+            },
+        }))
+    }
+
     /// `map.set(key, value)` as a statement lowers to an index assignment,
     /// the same IR form Python `d[k] = v` uses. Returns `None` when the
     /// call is not a map mutation so the caller lowers it normally.
@@ -994,11 +1047,16 @@ impl<'a> FunctionLowering<'a> {
                     callee,
                     "`get` is only supported on maps, not sets",
                 )),
+                "add" if is_set => Err(location(
+                    self.file,
+                    callee,
+                    "`add` returns the set in TypeScript; use it as a statement",
+                )),
                 other => Err(location(
                     self.file,
                     callee,
                     format!(
-                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set` are supported (`add`/`delete` mutate, and iteration order is not represented)"
+                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set`, and (for sets) statement-position `add` are supported (`delete`/`clear` mutate, and iteration order is not represented)"
                     ),
                 )),
             };
@@ -2212,8 +2270,11 @@ impl<'a> FunctionLowering<'a> {
                 } else if child.kind() == "call_expression" {
                     match self.map_set_statement(child)? {
                         Some(kind) => kind,
-                        None => StatementKind::Expression {
-                            expression: self.lower_expression(child)?,
+                        None => match self.set_add_statement(child)? {
+                            Some(kind) => kind,
+                            None => StatementKind::Expression {
+                                expression: self.lower_expression(child)?,
+                            },
                         },
                     }
                 } else if matches!(
