@@ -427,6 +427,16 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "collection": expression_json(collection),
             "value": expression_json(value),
         }),
+        ExpressionKind::CollectionDelete {
+            collection,
+            value,
+            set,
+        } => serde_json::json!({
+            "kind": "collection_delete",
+            "collection": expression_json(collection),
+            "value": expression_json(value),
+            "set": set,
+        }),
         ExpressionKind::New { callee, arguments } => serde_json::json!({
             "kind": "new",
             "callee": expression_json(callee),
@@ -903,6 +913,17 @@ pub enum ExpressionKind {
     SetInsert {
         collection: Box<Expression>,
         value: Box<Expression>,
+    },
+    /// Removal with a boolean result: `collection.delete(value)` /
+    /// `collection.delete(key)` (TypeScript). `set` selects a set
+    /// (`HashSet::remove`) instead of a map (`HashMap::remove`); removing
+    /// an absent member yields `false`, never an error. Backends that take
+    /// collections by value (Rust) only render it for locally created
+    /// collections.
+    CollectionDelete {
+        collection: Box<Expression>,
+        value: Box<Expression>,
+        set: bool,
     },
     New {
         callee: Box<Expression>,
@@ -1547,6 +1568,12 @@ impl<'a> Validator<'a> {
                 self.collect_expression(key);
             }
             ExpressionKind::SetInsert { collection, value } => {
+                self.collect_expression(collection);
+                self.collect_expression(value);
+            }
+            ExpressionKind::CollectionDelete {
+                collection, value, ..
+            } => {
                 self.collect_expression(collection);
                 self.collect_expression(value);
             }
@@ -2618,6 +2645,26 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                 )?),
             }
         }
+        "collection_delete" => {
+            ir_reject_unknown(
+                kind_object,
+                &["kind", "collection", "value", "set"],
+                &kind_path,
+            )?;
+            ExpressionKind::CollectionDelete {
+                collection: Box::new(ir_expression(
+                    ir_required(kind_object, "collection", &kind_path)?,
+                    &format!("{kind_path}.collection"),
+                )?),
+                value: Box::new(ir_expression(
+                    ir_required(kind_object, "value", &kind_path)?,
+                    &format!("{kind_path}.value"),
+                )?),
+                set: ir_required(kind_object, "set", &kind_path)?
+                    .as_bool()
+                    .ok_or_else(|| format!("{kind_path}.set must be a boolean"))?,
+            }
+        }
         "new" => {
             ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
             ExpressionKind::New {
@@ -3181,6 +3228,12 @@ fn walk_expression(expression: &Expression, visit: &mut dyn FnMut(Option<&str>, 
             walk_expression(collection, visit);
             walk_expression(value, visit);
         }
+        ExpressionKind::CollectionDelete {
+            collection, value, ..
+        } => {
+            walk_expression(collection, visit);
+            walk_expression(value, visit);
+        }
         ExpressionKind::New { callee, arguments } => {
             walk_expression(callee, visit);
             for argument in arguments {
@@ -3399,6 +3452,12 @@ pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) 
                 expr(key, rename);
             }
             ExpressionKind::SetInsert { collection, value } => {
+                expr(collection, rename);
+                expr(value, rename);
+            }
+            ExpressionKind::CollectionDelete {
+                collection, value, ..
+            } => {
                 expr(collection, rename);
                 expr(value, rename);
             }
@@ -4093,6 +4152,24 @@ mod tests {
                 )),
             },
         };
+        let collection_delete = Expression {
+            id: "expr::collection-delete".to_owned(),
+            span: span(13, 14),
+            kind: ExpressionKind::CollectionDelete {
+                collection: Box::new(Expression {
+                    id: "expr::collection-delete-collection".to_owned(),
+                    span: span(13, 14),
+                    kind: ExpressionKind::Identifier {
+                        declaration_id: "binding-map".to_owned(),
+                    },
+                }),
+                value: Box::new(literal(
+                    "collection-delete-value",
+                    LiteralValue::String("a".to_owned()),
+                )),
+                set: false,
+            },
+        };
         let DeclarationKind::Function(function) = &mut ir.modules[0].declarations[1].kind else {
             unreachable!("valid_ir has a function second");
         };
@@ -4151,6 +4228,13 @@ mod tests {
                             expression: set_insert,
                         },
                     },
+                    Statement {
+                        id: "delete-map".to_owned(),
+                        span: span(13, 14),
+                        kind: StatementKind::Expression {
+                            expression: collection_delete,
+                        },
+                    },
                     body,
                 ],
             },
@@ -4201,6 +4285,14 @@ mod tests {
         assert_eq!(
             statements[4]["kind"]["expression"]["kind"]["value"]["kind"]["value"]["value"],
             "2"
+        );
+        assert_eq!(
+            statements[5]["kind"]["expression"]["kind"]["kind"],
+            "collection_delete"
+        );
+        assert_eq!(
+            statements[5]["kind"]["expression"]["kind"]["set"],
+            serde_json::json!(false)
         );
 
         let restored = SemanticIr::from_json_value(&value).unwrap();

@@ -11,7 +11,9 @@
   only — parameter maps stay refused because Rust takes them by value).
   Statement-position `set.add(v)` (TypeScript and Python) lowers to a new
   IR `SetInsert` node with the same local-only Rust rule.
-  `delete`/`clear` mutation and map/set iteration remain refused.
+  TypeScript `map.delete(k)`/`set.delete(v)` on identifier receivers lowers
+  to a new IR `CollectionDelete` node (boolean result preserved).
+  `clear` and map/set iteration remain refused.
 
 ## v0.2.0 (2026-12-23)
 
