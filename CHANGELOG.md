@@ -6,7 +6,10 @@
   Python `dict.get(k)` (single argument) lower to it; Python renders
   `dict.get` and Rust `HashMap::get(..).cloned()` (`Option`), Go refuses
   map/set types as before. Missing keys yield the optional absent value.
-  `set`/`add` mutation and map/set iteration remain refused.
+  Statement-position TypeScript `map.set(k, v)` lowers to an index
+  assignment (Python `m[k] = v`; Rust `insert` for locally created maps
+  only — parameter maps stay refused because Rust takes them by value).
+  `add`/`delete`/`clear` mutation and map/set iteration remain refused.
 
 ## v0.2.0 (2026-12-23)
 
