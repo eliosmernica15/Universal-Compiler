@@ -2801,6 +2801,18 @@ impl UniversalApplication {
                             universal_project::SourceLanguage::Scala => {
                                 universal_project::extract_scala_semantic_ir(&sources)
                             }
+                            universal_project::SourceLanguage::Zig => {
+                                universal_project::extract_zig_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::Php => {
+                                universal_project::extract_php_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::VBNet => {
+                                universal_project::extract_vbnet_semantic_ir(&sources)
+                            }
+                            universal_project::SourceLanguage::ObjectiveC => {
+                                universal_project::extract_objc_semantic_ir(&sources)
+                            }
                         };
                         match extracted {
                             Ok(ir) => (Some(ir), None),

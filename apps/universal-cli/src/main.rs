@@ -81,6 +81,10 @@ enum SourceLanguageSelection {
     Dart,
     Swift,
     Scala,
+    Zig,
+    Php,
+    VBNet,
+    ObjectiveC,
 }
 
 impl SourceLanguageSelection {
@@ -99,8 +103,12 @@ impl SourceLanguageSelection {
             "dart" => Ok(Self::Dart),
             "swift" => Ok(Self::Swift),
             "scala" => Ok(Self::Scala),
+            "zig" => Ok(Self::Zig),
+            "php" => Ok(Self::Php),
+            "vbnet" => Ok(Self::VBNet),
+            "objective-c" => Ok(Self::ObjectiveC),
             other => Err(format!(
-                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c, cpp, csharp, kotlin, dart, swift, scala"
+                "unsupported source language `{other}`; expected one of typescript, javascript, python, go, java, rust, c, cpp, csharp, kotlin, dart, swift, scala, zig, php, vbnet, objective-c"
             )),
         }
     }
@@ -120,6 +128,10 @@ impl SourceLanguageSelection {
             Self::Dart => "dart",
             Self::Swift => "swift",
             Self::Scala => "scala",
+            Self::Zig => "zig",
+            Self::Php => "php",
+            Self::VBNet => "vbnet",
+            Self::ObjectiveC => "objective-c",
         }
     }
 
@@ -143,6 +155,10 @@ impl SourceLanguageSelection {
             Self::Dart => extension == "dart",
             Self::Swift => extension == "swift",
             Self::Scala => matches!(extension, "scala" | "sc"),
+            Self::Zig => extension == "zig",
+            Self::Php => extension == "php",
+            Self::VBNet => extension == "vb",
+            Self::ObjectiveC => matches!(extension, "m" | "mm"),
         }
     }
 }
@@ -163,6 +179,10 @@ fn source_language_for_component(name: &str) -> Option<SourceLanguageSelection> 
         "Dart" => Some(SourceLanguageSelection::Dart),
         "Swift" => Some(SourceLanguageSelection::Swift),
         "Scala" => Some(SourceLanguageSelection::Scala),
+        "Zig" => Some(SourceLanguageSelection::Zig),
+        "PHP" => Some(SourceLanguageSelection::Php),
+        "VB.NET" => Some(SourceLanguageSelection::VBNet),
+        "Objective-C" => Some(SourceLanguageSelection::ObjectiveC),
         _ => None,
     }
 }
@@ -294,7 +314,7 @@ fn print_help() {
            plan [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            preview [path] --spec <file> [--output <path>] [--dependency-plugin <id>] [--json]\n\
            watch [path] --spec <file> [--once] [--json]\n\
-           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin|dart|swift|scala>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
+           convert [path] --spec <file> [--output <path>] [--source-language <typescript|javascript|python|go|java|rust|c|cpp|csharp|kotlin|dart|swift|scala|zig|php|vbnet|objective-c>] [--frontend-plugin <id>] [--dependency-plugin <id>] [--validator-plugin <id>] [--json]\n\
            convert [path] --target <python|rust|go> [--target ...] [--source all-supported] [--output <path>] [--json]\n\
            validate <output-path> [--json]\n\
            validate <output-path> --run --allow-execution --confirm UNIVERSAL-VALIDATE-CONFIRMED\n\
@@ -982,7 +1002,19 @@ fn partial_conversion_pairs() -> serde_json::Value {
         {"source":"swift-modules","target":"go-module","status":"partial"},
         {"source":"scala-modules","target":"python-dataclasses","status":"partial"},
         {"source":"scala-modules","target":"rust-module","status":"partial"},
-        {"source":"scala-modules","target":"go-module","status":"partial"}
+        {"source":"scala-modules","target":"go-module","status":"partial"},
+        {"source":"zig-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"zig-modules","target":"rust-module","status":"partial"},
+        {"source":"zig-modules","target":"go-module","status":"partial"},
+        {"source":"php-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"php-modules","target":"rust-module","status":"partial"},
+        {"source":"php-modules","target":"go-module","status":"partial"},
+        {"source":"vbnet-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"vbnet-modules","target":"rust-module","status":"partial"},
+        {"source":"vbnet-modules","target":"go-module","status":"partial"},
+        {"source":"objective-c-modules","target":"python-dataclasses","status":"partial"},
+        {"source":"objective-c-modules","target":"rust-module","status":"partial"},
+        {"source":"objective-c-modules","target":"go-module","status":"partial"}
     ])
 }
 
@@ -1016,7 +1048,11 @@ fn implemented_frontends() -> serde_json::Value {
         {"id":"kotlin","status":"partial","notes":"Typed Kotlin subset through the builtin-kotlin frontend (top-level functions, const val constants, primitives, String and nullable types, integer ranges); packages, imports, classes, lambdas, generics, string templates and other unmodeled constructs are refused with location diagnostics."},
         {"id":"dart","status":"partial","notes":"Typed Dart subset through the builtin-dart frontend (top-level functions, const constants, primitives, String and nullable types, arrow bodies); libraries, imports, classes, lambdas, generics, string interpolation and other unmodeled constructs are refused with location diagnostics."},
         {"id":"swift","status":"partial","notes":"Typed Swift subset through the builtin-swift frontend (top-level functions, let constants, primitives, String and optional types, integer ranges); imports, types, closures, generics, optional binding, string interpolation and other unmodeled constructs are refused with location diagnostics."},
-        {"id":"scala","status":"partial","notes":"Typed Scala subset through the builtin-scala frontend (single-object functions, val constants, primitives and String, integer ranges, block tails); packages, classes, generics, lambdas, pattern matching, string interpolation and other unmodeled constructs are refused with location diagnostics."}
+        {"id":"scala","status":"partial","notes":"Typed Scala subset through the builtin-scala frontend (single-object functions, val constants, primitives and String, integer ranges, block tails); packages, classes, generics, lambdas, pattern matching, string interpolation and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"zig","status":"partial","notes":"Typed Zig subset through the builtin-zig frontend (top-level functions, const constants, primitives, bool and []const u8 strings, integer ranges, @rem); structs, comptime, pointers, other @builtins and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"php","status":"partial","notes":"Typed PHP subset through the builtin-php frontend (typed functions, const constants, primitives and string, inferred locals, ternary); classes, closures, arrays, interpolation, echo and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"vbnet","status":"partial","notes":"Typed VB.NET subset through the builtin-vbnet frontend (single-Module Functions, Const fields, primitives and String, inclusive For loops, Mod); classes, Subs in the subset, generics, lambdas, Select Case, Try and other unmodeled constructs are refused with location diagnostics."},
+        {"id":"objective-c","status":"partial","notes":"Typed Objective-C subset through the builtin-objective-c frontend (file-scope functions, static const constants, primitives, BOOL and NSString strings); classes, message sends, blocks, literals, pointers other than string pointers and other unmodeled constructs are refused with location diagnostics."}
     ])
 }
 
@@ -9658,6 +9694,10 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             SourceLanguageSelection::Dart => "builtin-dart",
             SourceLanguageSelection::Swift => "builtin-swift",
             SourceLanguageSelection::Scala => "builtin-scala",
+            SourceLanguageSelection::Zig => "builtin-zig",
+            SourceLanguageSelection::Php => "builtin-php",
+            SourceLanguageSelection::VBNet => "builtin-vbnet",
+            SourceLanguageSelection::ObjectiveC => "builtin-objective-c",
         }
     }
 
@@ -9701,6 +9741,14 @@ impl universal_application::ExternalFrontend for SourceLanguageFrontend {
             }
             SourceLanguageSelection::Scala => {
                 universal_project::extract_scala_semantic_ir(&selected)
+            }
+            SourceLanguageSelection::Zig => universal_project::extract_zig_semantic_ir(&selected),
+            SourceLanguageSelection::Php => universal_project::extract_php_semantic_ir(&selected),
+            SourceLanguageSelection::VBNet => {
+                universal_project::extract_vbnet_semantic_ir(&selected)
+            }
+            SourceLanguageSelection::ObjectiveC => {
+                universal_project::extract_objc_semantic_ir(&selected)
             }
         };
         extracted.map_err(|error| error.to_string())
@@ -10334,7 +10382,7 @@ fn mcp_tools() -> serde_json::Value {
         {
             "name":"universal_start_conversion",
             "description":"Start a bounded background conversion into a new directory under the MCP startup root. Version-1 form: DTO and semantic module specs (toml), with optional source_language and installed plugin selectors for module jobs. Version-2 form: outputs (1-32 {id, language, framework?, directory} entries, unique ids, safe relative directories) plus optional sources language IDs instead of toml; generated atomically via the multi-output service. Version-2 jobs reject source_language/plugin selectors. When the client declares the tasks extension the call returns a SEP-2663 task; when toml or output is missing and the client supports elicitation, the server requests them.",
-            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift","scala"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift","scala"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
+            "inputSchema":{"type":"object","properties":{"source":{"type":"string"},"output":{"type":"string"},"toml":{"type":"string","maxLength":1048576},"outputs":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}},"sources":{"type":"array","items":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift","scala","zig","php","vbnet","objective-c"]}},"source_language":{"type":"string","enum":["typescript","javascript","python","go","java","rust","c","cpp","csharp","kotlin","dart","swift","scala","zig","php","vbnet","objective-c"]},"frontend_plugin":{"type":"string"},"backend_plugin":{"type":"string"},"dependency_plugin":{"type":"string"},"validator_plugin":{"type":"string"}},"additionalProperties":false}
         },
         {
             "name":"universal_list_jobs",
@@ -10693,6 +10741,11 @@ fn read_mcp_resource(server: &McpServer, uri: &str) -> Option<(&'static str, Str
                     {"id":"swift","extensions":[".swift"],"syntax_parser":false,"semantic_frontend":"partial"},
                     {"id":"kotlin","extensions":[".kt",".kts"],"syntax_parser":false,"semantic_frontend":"partial"},
                     {"id":"dart","extensions":[".dart"],"syntax_parser":false,"semantic_frontend":"partial"},
+                    {"id":"scala","extensions":[".scala",".sc"],"syntax_parser":false,"semantic_frontend":"partial"},
+                    {"id":"zig","extensions":[".zig"],"syntax_parser":false,"semantic_frontend":"partial"},
+                    {"id":"php","extensions":[".php"],"syntax_parser":false,"semantic_frontend":"partial"},
+                    {"id":"vbnet","extensions":[".vb"],"syntax_parser":false,"semantic_frontend":"partial"},
+                    {"id":"objective-c","extensions":[".m",".mm"],"syntax_parser":false,"semantic_frontend":"partial"},
                     {"id":"csharp","extensions":[".cs"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"c","extensions":[".c",".h"],"syntax_parser":false,"semantic_frontend":false},
                     {"id":"cpp","extensions":[".cpp",".cc",".cxx",".hpp"],"syntax_parser":false,"semantic_frontend":false}

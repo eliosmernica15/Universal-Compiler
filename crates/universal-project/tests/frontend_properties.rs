@@ -8,8 +8,10 @@ use proptest::prelude::*;
 use universal_core::{SemanticIr, StoredIrError, SEMANTIC_IR_SCHEMA_VERSION};
 use universal_project::{
     extract_dart_semantic_ir, extract_go_semantic_ir, extract_java_semantic_ir,
-    extract_kotlin_semantic_ir, extract_python_semantic_ir, extract_rust_semantic_ir,
-    extract_scala_semantic_ir, extract_swift_semantic_ir, extract_typescript_semantic_ir,
+    extract_kotlin_semantic_ir, extract_objc_semantic_ir, extract_php_semantic_ir,
+    extract_python_semantic_ir, extract_rust_semantic_ir, extract_scala_semantic_ir,
+    extract_swift_semantic_ir, extract_typescript_semantic_ir, extract_vbnet_semantic_ir,
+    extract_zig_semantic_ir,
 };
 
 const TS_SEED: &str = "export interface User { id: string; age: number; }\n\
@@ -57,6 +59,26 @@ func sumTo(_ n: Int) -> Int {\n    var t = 0\n    for i in 1...n {\n        t +=
 func greet(_ name: String) -> String {\n    return name + \"!\"\n}\n";
 
 const SCALA_SEED: &str = "object Calc {\n  val Scale: Double = 2.5\n\n  def fib(n: Int): Int = {\n    var a = 0\n    var b = 1\n    var i = 0\n    while (i < n) {\n      val next = a + b\n      a = b\n      b = next\n      i += 1\n    }\n    a\n  }\n\n  def area(w: Double, h: Double): Double = w * h * Scale\n\n  def sumTo(n: Int): Int = {\n    var t = 0\n    for (i <- 1 to n) {\n      t += i\n    }\n    t\n  }\n\n  def greet(name: String): String = name + \"!\"\n}\n";
+
+const ZIG_SEED: &str = "const scale: f64 = 2.5;\n\n\
+fn fib(n: i64) i64 {\n    var a: i64 = 0;\n    var b: i64 = 1;\n    var i: i64 = 0;\n    while (i < n) {\n        const next = a + b;\n        a = b;\n        b = next;\n        i += 1;\n    }\n    return a;\n}\n\n\
+fn area(w: f64, h: f64) f64 {\n    return w * h * scale;\n}\n\n\
+fn sumTo(n: i64) i64 {\n    var t: i64 = 0;\n    for (1..n + 1) |i| {\n        t += i;\n    }\n    return t;\n}\n\n\
+fn greet(name: []const u8) []const u8 {\n    return name ++ \"!\";\n}\n";
+
+const PHP_SEED: &str = "<?php\nconst SCALE = 2.5;\n\n\
+function fib(int $n): int {\n    $a = 0;\n    $b = 1;\n    $i = 0;\n    while ($i < $n) {\n        $next = $a + $b;\n        $a = $b;\n        $b = $next;\n        $i++;\n    }\n    return $a;\n}\n\n\
+function area(float $w, float $h): float {\n    return $w * $h * SCALE;\n}\n\n\
+function sumTo(int $n): int {\n    $t = 0;\n    for ($i = 1; $i <= $n; $i++) {\n        $t += $i;\n    }\n    return $t;\n}\n\n\
+function greet(string $name): string {\n    return $name . \"!\";\n}\n";
+
+const VBNET_SEED: &str = "Module Calc\n    Const Scale As Double = 2.5\n\n    Function Fib(n As Integer) As Integer\n        Dim a As Integer = 0\n        Dim b As Integer = 1\n        Dim i As Integer = 0\n        While i < n\n            Dim following = a + b\n            a = b\n            b = following\n            i += 1\n        End While\n        Return a\n    End Function\n\n    Function Area(w As Double, h As Double) As Double\n        Return w * h * Scale\n    End Function\n\n    Function SumTo(n As Integer) As Integer\n        Dim t As Integer = 0\n        Dim i As Integer = 0\n        For i = 1 To n\n            t += i\n        Next\n        Return t\n    End Function\n\n    Function Greet(name As String) As String\n        Return name & \"!\"\n    End Function\nEnd Module\n";
+
+const OBJC_SEED: &str = "static const double Scale = 2.5;\n\n\
+static long fib(long n) {\n    long a = 0;\n    long b = 1;\n    long i = 0;\n    while (i < n) {\n        long next = a + b;\n        a = b;\n        b = next;\n        i++;\n    }\n    return a;\n}\n\n\
+static double area(double w, double h) {\n    return w * h * Scale;\n}\n\n\
+static long sumTo(long n) {\n    long t = 0;\n    for (long i = 1; i <= n; i++) {\n        t += i;\n    }\n    return t;\n}\n\n\
+static NSString *greet(NSString *name) {\n    return name;\n}\n";
 
 fn check_ir(ir: &SemanticIr) {
     assert!(ir.validate().is_valid(), "frontend produced an invalid IR");
@@ -1582,6 +1604,193 @@ fn scala_support_profile_is_explicit() {
     ] {
         let result =
             extract_scala_semantic_ir(&[("m.scala".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn zig_support_profile_is_explicit() {
+    let ir = extract_zig_semantic_ir(&[("m.zig".to_string(), ZIG_SEED.as_bytes().to_vec())])
+        .expect("the Zig seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("struct", "const P = struct { x: i64 };\n"),
+        ("undefined call", "fn f() i64 { return missing(); }\n"),
+        (
+            "integer division",
+            "fn f(a: i64, b: i64) i64 { return a / b; }\n",
+        ),
+        ("std call", "fn f() void { std.debug.print(\"x\", .{}); }\n"),
+        (
+            "string equality",
+            "fn f(a: []const u8, b: []const u8) bool { return a.len == b.len; }\n",
+        ),
+        (
+            "@mod builtin",
+            "fn f(a: i64, b: i64) i64 { return @mod(a, b); }\n",
+        ),
+        (
+            "mutable top-level var",
+            "var x: i64 = 1;\nfn f() i64 { return x; }\n",
+        ),
+        (
+            "comptime parameter",
+            "fn f(comptime T: type, x: i64) i64 { return x; }\n",
+        ),
+        ("pointer parameter", "fn f(p: *i64) i64 { return p.*; }\n"),
+        ("println call", "fn main() void { print(1); }\n"),
+    ] {
+        let result = extract_zig_semantic_ir(&[("m.zig".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn php_support_profile_is_explicit() {
+    let ir = extract_php_semantic_ir(&[("m.php".to_string(), PHP_SEED.as_bytes().to_vec())])
+        .expect("the PHP seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("class", "<?php\nclass Foo {}\n"),
+        (
+            "closure",
+            "<?php\nfunction f(): int { $g = function(int $x): int { return $x + 1; }; return $g(1); }\n",
+        ),
+        (
+            "interpolation",
+            "<?php\nfunction f(int $x): string { return \"v=$x\"; }\n",
+        ),
+        (
+            "integer division",
+            "<?php\nfunction f(int $a, int $b): int { return $a / $b; }\n",
+        ),
+        (
+            "undefined call",
+            "<?php\nfunction f(): int { return missing(); }\n",
+        ),
+        (
+            "untyped parameter",
+            "<?php\nfunction f($a): int { return $a; }\n",
+        ),
+        (
+            "array literal",
+            "<?php\nfunction f(): array { return [1, 2]; }\n",
+        ),
+        (
+            "echo statement",
+            "<?php\nfunction f(): void { echo 1; }\n",
+        ),
+        (
+            "string equality",
+            "<?php\nfunction f(string $a, string $b): bool { return $a === $b; }\n",
+        ),
+        (
+            "null return",
+            "<?php\nfunction f(): ?string { return null; }\n",
+        ),
+    ] {
+        let result =
+            extract_php_semantic_ir(&[("m.php".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn vbnet_support_profile_is_explicit() {
+    let ir = extract_vbnet_semantic_ir(&[("m.vb".to_string(), VBNET_SEED.as_bytes().to_vec())])
+        .expect("the VB.NET seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        (
+            "sub procedure",
+            "Module Calc\n    Sub DoIt()\n    End Sub\nEnd Module\n",
+        ),
+        ("class", "Class Foo\nEnd Class\n"),
+        (
+            "lambda",
+            "Module Calc\n    Function F() As Integer\n        Dim g = Function(x As Integer) x + 1\n        Return g(1)\n    End Function\nEnd Module\n",
+        ),
+        (
+            "integer division",
+            "Module Calc\n    Function F(a As Integer, b As Integer) As Integer\n        Return a \\ b\n    End Function\nEnd Module\n",
+        ),
+        (
+            "undefined call",
+            "Module Calc\n    Function F() As Integer\n        Return Missing()\n    End Function\nEnd Module\n",
+        ),
+        (
+            "string comparison",
+            "Module Calc\n    Function F(a As String, b As String) As Boolean\n        Return a = b\n    End Function\nEnd Module\n",
+        ),
+        (
+            "non-short-circuit And",
+            "Module Calc\n    Function F(a As Boolean, b As Boolean) As Boolean\n        Return a And b\n    End Function\nEnd Module\n",
+        ),
+        (
+            "select case",
+            "Module Calc\n    Function F(x As Integer) As Integer\n        Select Case x\n            Case 1\n                Return 1\n        End Select\n        Return 0\n    End Function\nEnd Module\n",
+        ),
+        (
+            "uninitialized local",
+            "Module Calc\n    Function F() As Integer\n        Dim x As Integer\n        Return x\n    End Function\nEnd Module\n",
+        ),
+        (
+            "console write",
+            "Module Calc\n    Sub Main()\n        Console.WriteLine(1)\n    End Sub\nEnd Module\n",
+        ),
+    ] {
+        let result =
+            extract_vbnet_semantic_ir(&[("m.vb".to_string(), source.as_bytes().to_vec())]);
+        assert!(result.is_err(), "{label} should be refused: {source}");
+    }
+}
+
+#[test]
+fn objc_support_profile_is_explicit() {
+    let ir = extract_objc_semantic_ir(&[("m.m".to_string(), OBJC_SEED.as_bytes().to_vec())])
+        .expect("the Objective-C seed is supported");
+    check_ir(&ir);
+
+    for (label, source) in [
+        ("interface", "@interface Foo\n@end\n"),
+        (
+            "message send",
+            "static NSString *f(NSString *n) { return [n uppercaseString]; }\n",
+        ),
+        (
+            "float parameter",
+            "static double f(float x) { return x; }\n",
+        ),
+        (
+            "integer division",
+            "static long f(long a, long b) { return a / b; }\n",
+        ),
+        (
+            "undefined call",
+            "static long f(void) { return missing(); }\n",
+        ),
+        (
+            "string equality",
+            "static BOOL f(NSString *a, NSString *b) { return a == b; }\n",
+        ),
+        (
+            "pointer parameter",
+            "static long f(long *p) { return *p; }\n",
+        ),
+        (
+            "nslog call",
+            "int main(void) { NSLog(@\"x\"); return 0; }\n",
+        ),
+        ("nil return", "static NSString *f(void) { return nil; }\n"),
+        (
+            "preprocessor",
+            "#import <Foundation/Foundation.h>\nstatic long f(void) { return 1; }\n",
+        ),
+    ] {
+        let result = extract_objc_semantic_ir(&[("m.m".to_string(), source.as_bytes().to_vec())]);
         assert!(result.is_err(), "{label} should be refused: {source}");
     }
 }

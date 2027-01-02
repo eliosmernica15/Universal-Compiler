@@ -363,6 +363,10 @@ impl ExternalFrontend for RestrictedFilesFrontend {
             "dart" => universal_project::extract_dart_semantic_ir(&selected),
             "swift" => universal_project::extract_swift_semantic_ir(&selected),
             "scala" => universal_project::extract_scala_semantic_ir(&selected),
+            "zig" => universal_project::extract_zig_semantic_ir(&selected),
+            "php" => universal_project::extract_php_semantic_ir(&selected),
+            "vbnet" => universal_project::extract_vbnet_semantic_ir(&selected),
+            "objective-c" => universal_project::extract_objc_semantic_ir(&selected),
             other => {
                 return Err(format!(
                     "no built-in semantic frontend for restricted selection `{other}`"
@@ -423,6 +427,10 @@ fn extract_module_ir_cached(
         "dart" => universal_project::extract_dart_semantic_ir(sources)?,
         "swift" => universal_project::extract_swift_semantic_ir(sources)?,
         "scala" => universal_project::extract_scala_semantic_ir(sources)?,
+        "zig" => universal_project::extract_zig_semantic_ir(sources)?,
+        "php" => universal_project::extract_php_semantic_ir(sources)?,
+        "vbnet" => universal_project::extract_vbnet_semantic_ir(sources)?,
+        "objective-c" => universal_project::extract_objc_semantic_ir(sources)?,
         _ => extract_typescript_semantic_ir(sources)?,
     };
     let digest = ir_digest(&ir).map_err(|error| {

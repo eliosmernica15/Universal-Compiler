@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New bounded semantic frontends for Zig, PHP, VB.NET and Objective-C
+  (17 source languages total), each with oracle-backed behavior tests
+  against generated Python/Rust/Go and explicit refusals outside the
+  documented subsets. `convert --source-language` and the MCP schemas
+  accept `zig`, `php`, `vbnet` and `objective-c`.
 - New IR `MapGet` node for absent-key map lookup: TypeScript `map.get(k)` and
   Python `dict.get(k)` (single argument) lower to it; Python renders
   `dict.get` and Rust `HashMap::get(..).cloned()` (`Option`), Go refuses

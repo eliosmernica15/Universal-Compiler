@@ -25,6 +25,10 @@ tree-sitter-kotlin-ng.workspace = true
 tree-sitter-dart.workspace = true
 tree-sitter-swift.workspace = true
 tree-sitter-scala.workspace = true
+tree-sitter-objc.workspace = true
+tree-sitter-php.workspace = true
+tree-sitter-vbnet.workspace = true
+tree-sitter-zig.workspace = true
 
 [dev-dependencies]
 proptest = "1"

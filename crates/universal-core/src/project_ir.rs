@@ -37,6 +37,10 @@ pub const PROJECT_IR_LANGUAGE_PROFILES: &[(&str, &str)] = &[
     ("dart", "dart-semantic-v1"),
     ("swift", "swift-semantic-v1"),
     ("scala", "scala-semantic-v1"),
+    ("zig", "zig-semantic-v1"),
+    ("php", "php-semantic-v1"),
+    ("vbnet", "vbnet-semantic-v1"),
+    ("objective-c", "objective-c-semantic-v1"),
 ];
 
 pub const SYMBOL_RESOLUTIONS: &[&str] = &["resolved", "ambiguous", "unresolved"];
