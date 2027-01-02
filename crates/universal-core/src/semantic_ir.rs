@@ -437,6 +437,10 @@ fn expression_json(expression: &Expression) -> serde_json::Value {
             "value": expression_json(value),
             "set": set,
         }),
+        ExpressionKind::CollectionClear { collection } => serde_json::json!({
+            "kind": "collection_clear",
+            "collection": expression_json(collection),
+        }),
         ExpressionKind::New { callee, arguments } => serde_json::json!({
             "kind": "new",
             "callee": expression_json(callee),
@@ -924,6 +928,13 @@ pub enum ExpressionKind {
         collection: Box<Expression>,
         value: Box<Expression>,
         set: bool,
+    },
+    /// Wholesale removal: `collection.clear()` (TypeScript / Python).
+    /// Frontends only produce it in statement position (both source
+    /// languages return no value). Backends that take collections by value
+    /// (Rust) only render it for locally created collections.
+    CollectionClear {
+        collection: Box<Expression>,
     },
     New {
         callee: Box<Expression>,
@@ -1576,6 +1587,9 @@ impl<'a> Validator<'a> {
             } => {
                 self.collect_expression(collection);
                 self.collect_expression(value);
+            }
+            ExpressionKind::CollectionClear { collection } => {
+                self.collect_expression(collection);
             }
             ExpressionKind::New { callee, arguments } => {
                 self.collect_expression(callee);
@@ -2665,6 +2679,15 @@ fn ir_expression(value: &serde_json::Value, path: &str) -> Result<Expression, St
                     .ok_or_else(|| format!("{kind_path}.set must be a boolean"))?,
             }
         }
+        "collection_clear" => {
+            ir_reject_unknown(kind_object, &["kind", "collection"], &kind_path)?;
+            ExpressionKind::CollectionClear {
+                collection: Box::new(ir_expression(
+                    ir_required(kind_object, "collection", &kind_path)?,
+                    &format!("{kind_path}.collection"),
+                )?),
+            }
+        }
         "new" => {
             ir_reject_unknown(kind_object, &["kind", "callee", "arguments"], &kind_path)?;
             ExpressionKind::New {
@@ -3234,6 +3257,9 @@ fn walk_expression(expression: &Expression, visit: &mut dyn FnMut(Option<&str>, 
             walk_expression(collection, visit);
             walk_expression(value, visit);
         }
+        ExpressionKind::CollectionClear { collection } => {
+            walk_expression(collection, visit);
+        }
         ExpressionKind::New { callee, arguments } => {
             walk_expression(callee, visit);
             for argument in arguments {
@@ -3460,6 +3486,9 @@ pub fn rename_identifiers(ir: &mut SemanticIr, rename: &dyn Fn(&str) -> String) 
             } => {
                 expr(collection, rename);
                 expr(value, rename);
+            }
+            ExpressionKind::CollectionClear { collection } => {
+                expr(collection, rename);
             }
             ExpressionKind::Conditional {
                 condition,
@@ -4170,6 +4199,19 @@ mod tests {
                 set: false,
             },
         };
+        let collection_clear = Expression {
+            id: "expr::collection-clear".to_owned(),
+            span: span(14, 15),
+            kind: ExpressionKind::CollectionClear {
+                collection: Box::new(Expression {
+                    id: "expr::collection-clear-collection".to_owned(),
+                    span: span(14, 15),
+                    kind: ExpressionKind::Identifier {
+                        declaration_id: "binding-set".to_owned(),
+                    },
+                }),
+            },
+        };
         let DeclarationKind::Function(function) = &mut ir.modules[0].declarations[1].kind else {
             unreachable!("valid_ir has a function second");
         };
@@ -4235,6 +4277,13 @@ mod tests {
                             expression: collection_delete,
                         },
                     },
+                    Statement {
+                        id: "clear-set".to_owned(),
+                        span: span(14, 15),
+                        kind: StatementKind::Expression {
+                            expression: collection_clear,
+                        },
+                    },
                     body,
                 ],
             },
@@ -4293,6 +4342,10 @@ mod tests {
         assert_eq!(
             statements[5]["kind"]["expression"]["kind"]["set"],
             serde_json::json!(false)
+        );
+        assert_eq!(
+            statements[6]["kind"]["expression"]["kind"]["kind"],
+            "collection_clear"
         );
 
         let restored = SemanticIr::from_json_value(&value).unwrap();

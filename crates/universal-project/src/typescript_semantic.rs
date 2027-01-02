@@ -919,6 +919,61 @@ impl<'a> FunctionLowering<'a> {
         }))
     }
 
+    /// `collection.clear()` as a statement lowers to `CollectionClear`.
+    /// Returns `None` when the call is not a clear.
+    fn collection_clear_statement(
+        &mut self,
+        node: tree_sitter::Node<'_>,
+    ) -> Result<Option<StatementKind>, ProjectError> {
+        let callee = node
+            .child_by_field_name("function")
+            .ok_or_else(|| location(self.file, node, "call expression has no function"))?;
+        if callee.kind() != "member_expression" {
+            return Ok(None);
+        }
+        let method = callee
+            .child_by_field_name("property")
+            .ok_or_else(|| location(self.file, callee, "member expression has no property"))?;
+        if text(self.file, method).trim() != "clear" {
+            return Ok(None);
+        }
+        let target = callee
+            .child_by_field_name("object")
+            .ok_or_else(|| location(self.file, callee, "member expression has no object"))?;
+        let is_collection = self
+            .receiver_type(target)
+            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Map { .. } | TypeRefKind::Set(_)));
+        if !is_collection {
+            return Ok(None);
+        }
+        if target.kind() != "identifier" {
+            return Err(location(
+                self.file,
+                target,
+                "map/set `clear` is supported only on identifier receivers (other backends would evaluate the receiver twice)",
+            ));
+        }
+        let arguments_node = node
+            .child_by_field_name("arguments")
+            .ok_or_else(|| location(self.file, node, "call expression has no arguments"))?;
+        let arguments: Vec<_> = arguments_node
+            .named_children(&mut arguments_node.walk())
+            .collect();
+        if !arguments.is_empty() {
+            return Err(location(self.file, node, "`clear` takes no arguments"));
+        }
+        let span = source_span(&self.file.path, node);
+        Ok(Some(StatementKind::Expression {
+            expression: Expression {
+                id: format!("{span:?}"),
+                span,
+                kind: ExpressionKind::CollectionClear {
+                    collection: Box::new(self.lower_expression(target)?),
+                },
+            },
+        }))
+    }
+
     /// `map.set(key, value)` as a statement lowers to an index assignment,
     /// the same IR form Python `d[k] = v` uses. Returns `None` when the
     /// call is not a map mutation so the caller lowers it normally.
@@ -1052,6 +1107,11 @@ impl<'a> FunctionLowering<'a> {
                     callee,
                     "`add` returns the set in TypeScript; use it as a statement",
                 )),
+                "clear" => Err(location(
+                    self.file,
+                    callee,
+                    "`clear` has no value in TypeScript; use it as a statement",
+                )),
                 "delete" => {
                     let arguments_node = node.child_by_field_name("arguments").ok_or_else(
                         || location(self.file, node, "call expression has no arguments"),
@@ -1087,7 +1147,7 @@ impl<'a> FunctionLowering<'a> {
                     self.file,
                     callee,
                     format!(
-                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set`, (for sets) statement-position `add`, and `delete` are supported (`clear` mutates wholesale, and iteration order is not represented)"
+                        "`{other}` on a Map/Set is not modeled: only `has`, `size`, (for maps) `get` and statement-position `set`, (for sets) statement-position `add`, `delete`, and statement-position `clear` are supported (iteration order is not represented)"
                     ),
                 )),
             };
@@ -2303,8 +2363,11 @@ impl<'a> FunctionLowering<'a> {
                         Some(kind) => kind,
                         None => match self.set_add_statement(child)? {
                             Some(kind) => kind,
-                            None => StatementKind::Expression {
-                                expression: self.lower_expression(child)?,
+                            None => match self.collection_clear_statement(child)? {
+                                Some(kind) => kind,
+                                None => StatementKind::Expression {
+                                    expression: self.lower_expression(child)?,
+                                },
                             },
                         },
                     }

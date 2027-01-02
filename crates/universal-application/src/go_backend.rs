@@ -852,6 +852,11 @@ fn expression(expression: &Expression, ctx: &Ctx) -> Result<String, PluginError>
                 "collection delete: Go map and set types are not represented by this backend",
             )
         }
+        ExpressionKind::CollectionClear { .. } => {
+            return unsupported(
+                "collection clear: Go map and set types are not represented by this backend",
+            )
+        }
         ExpressionKind::Await { .. }
         | ExpressionKind::Object { .. }
         | ExpressionKind::Map { .. }

@@ -2647,6 +2647,9 @@ fn python_expression(expression: &Expression, names: &BTreeMap<String, String>) 
                 format!("({value} in {collection} and not {collection}.pop({value}, None) is None)")
             }
         }
+        ExpressionKind::CollectionClear { collection } => {
+            format!("({}.clear())", python_expression(collection, names)?)
+        }
         ExpressionKind::New { callee, arguments } => {
             // `__some` is the Rust frontend's marker for an `Option` value: the
             // IR `New` node carries the payload without inventing a type, and
@@ -3259,6 +3262,19 @@ fn rust_expression(expression: &Expression, names: &BTreeMap<String, String>) ->
             } else {
                 format!("({collection}).remove(&({value})).is_some()")
             }
+        }
+        // Only locally created collections render (same rule as inserts).
+        ExpressionKind::CollectionClear { collection } => {
+            let ExpressionKind::Identifier { declaration_id } = &collection.kind else {
+                return None;
+            };
+            if !names.contains_key(&format!("@localmap:{declaration_id}"))
+                && !names.contains_key(&format!("@localset:{declaration_id}"))
+            {
+                return None;
+            }
+            let collection = rust_expression(collection, names)?;
+            format!("({collection}).clear()")
         }
     })
 }
@@ -5309,6 +5325,9 @@ fn collect_expression_references(
         } => {
             collect_expression_references(collection, references);
             collect_expression_references(value, references);
+        }
+        ExpressionKind::CollectionClear { collection } => {
+            collect_expression_references(collection, references);
         }
         ExpressionKind::New { callee, arguments } => {
             collect_expression_references(callee, references);
