@@ -157,7 +157,19 @@ fn objc_source_matches_generated_python_rust_and_go() {
             String::from_utf8_lossy(&build.stderr)
         );
         let run = Command::new(oracle_dir.join("oracle")).output().unwrap();
-        assert_eq!(expected, lines(run, "clang oracle"));
+        assert!(
+            run.status.success(),
+            "clang oracle failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        // NSLog writes to stderr with a timestamp/process prefix; the
+        // logged value is the last whitespace-separated token per line.
+        let got: Vec<String> = String::from_utf8_lossy(&run.stderr)
+            .lines()
+            .filter_map(|line| line.rsplit_whitespace().next())
+            .map(|token| token.trim_end_matches(".0").to_string())
+            .collect();
+        assert_eq!(expected, got);
     }
 
     // Python.
