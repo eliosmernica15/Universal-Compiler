@@ -775,6 +775,34 @@ impl<'a> PythonLowering<'a> {
                 },
             });
         }
+        // `collection.clear()`: no arguments in either language.
+        let receiver_is_collection = self
+            .receiver_type(object)
+            .is_some_and(|ty| matches!(ty.kind, TypeRefKind::Map { .. } | TypeRefKind::Set(_)));
+        if receiver_is_collection && attribute_name == "clear" {
+            let arguments_node = node
+                .child_by_field_name("arguments")
+                .ok_or_else(|| python_location(self.file, node, "call has no arguments"))?;
+            let mut cursor = arguments_node.walk();
+            let arguments = arguments_node
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() != "comment")
+                .collect::<Vec<_>>();
+            if !arguments.is_empty() {
+                return Err(python_location(
+                    self.file,
+                    node,
+                    "`clear` takes no arguments",
+                ));
+            }
+            return Ok(Expression {
+                id: format!("{span:?}::collection-clear"),
+                span,
+                kind: ExpressionKind::CollectionClear {
+                    collection: Box::new(self.lower_expression(object)?),
+                },
+            });
+        }
         // `set.add(value)`: duplicate insertion is a no-op in both languages.
         let receiver_is_set = self
             .receiver_type(object)

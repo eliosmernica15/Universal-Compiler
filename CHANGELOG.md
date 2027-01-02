@@ -13,7 +13,9 @@
   IR `SetInsert` node with the same local-only Rust rule.
   TypeScript `map.delete(k)`/`set.delete(v)` on identifier receivers lowers
   to a new IR `CollectionDelete` node (boolean result preserved).
-  `clear` and map/set iteration remain refused.
+  Statement-position `clear()` (TypeScript and Python) lowers to a new IR
+  `CollectionClear` node with the same local-only Rust rule.
+  Map/set iteration remains refused.
 
 ## v0.2.0 (2026-12-23)
 

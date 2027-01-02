@@ -276,6 +276,9 @@ impl Checker<'_> {
                 self.expression(collection)?;
                 self.expression(value)?;
             }
+            ExpressionKind::CollectionClear { collection } => {
+                self.expression(collection)?;
+            }
             ExpressionKind::Conditional {
                 condition,
                 then_value,

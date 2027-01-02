@@ -550,14 +550,14 @@ fn python_set_add_matches_generated_python() {
     let fixture = fixture_dir();
     let src = root.join("src");
     std::fs::create_dir(&src).unwrap();
-    let source = "def has_value(s: set[int], v: int) -> bool:\n    return v in s\n\ndef make_set() -> int:\n    s: set[int] = {1}\n    s.add(2)\n    s.add(2)\n    if has_value(s, 2):\n        return 1\n    return 0\n\ndef grow(s: set[int]) -> int:\n    s.add(9)\n    if has_value(s, 9):\n        return 1\n    return 0\n";
+    let source = "def has_value(s: set[int], v: int) -> bool:\n    return v in s\n\ndef make_set() -> int:\n    s: set[int] = {1}\n    s.add(2)\n    s.add(2)\n    if has_value(s, 2):\n        return 1\n    return 0\n\ndef grow(s: set[int]) -> int:\n    s.add(9)\n    if has_value(s, 9):\n        return 1\n    return 0\n\ndef clear_local() -> int:\n    s: set[int] = {1}\n    s.add(2)\n    s.clear()\n    if has_value(s, 2):\n        return 1\n    return 0\n";
     std::fs::write(src.join("m.py"), source).unwrap();
 
     // Oracle: the real Python interpreter on the original source.
     let oracle_file = root.join("oracle.py");
     std::fs::write(
         &oracle_file,
-        "exec(open('m.py').read())\nprint(make_set())\nprint(grow({3}))\n",
+        "exec(open('m.py').read())\nprint(make_set())\nprint(grow({3}))\nprint(clear_local())\n",
     )
     .unwrap();
     std::fs::copy(src.join("m.py"), root.join("m.py")).unwrap();
@@ -585,7 +585,7 @@ fn python_set_add_matches_generated_python() {
     let driver = output.join("backend/driver.py");
     std::fs::write(
         &driver,
-        "from m import *\nprint(make_set())\nprint(grow({3}))\n",
+        "from m import *\nprint(make_set())\nprint(grow({3}))\nprint(clear_local())\n",
     )
     .unwrap();
     let generated = Command::new("python3")
