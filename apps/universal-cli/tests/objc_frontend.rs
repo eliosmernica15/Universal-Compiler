@@ -166,7 +166,7 @@ fn objc_source_matches_generated_python_rust_and_go() {
         // logged value is the last whitespace-separated token per line.
         let got: Vec<String> = String::from_utf8_lossy(&run.stderr)
             .lines()
-            .filter_map(|line| line.rsplit_whitespace().next())
+            .filter_map(|line| line.split_whitespace().next_back())
             .map(|token| token.trim_end_matches(".0").to_string())
             .collect();
         assert_eq!(expected, got);
