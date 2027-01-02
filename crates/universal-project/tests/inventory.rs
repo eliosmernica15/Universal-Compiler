@@ -791,6 +791,10 @@ fn language_ids_are_canonical_and_case_insensitive() {
     assert_eq!(frontend_status("dart"), "SEMANTIC");
     assert_eq!(frontend_status("swift"), "SEMANTIC");
     assert_eq!(frontend_status("scala"), "SEMANTIC");
-    assert_eq!(frontend_status("zig"), "IDENTIFIED");
+    assert_eq!(frontend_status("zig"), "SEMANTIC");
+    assert_eq!(frontend_status("php"), "SEMANTIC");
+    assert_eq!(frontend_status("vbnet"), "SEMANTIC");
+    assert_eq!(frontend_status("objective-c"), "SEMANTIC");
+    assert_eq!(frontend_status("css"), "IDENTIFIED");
     assert_eq!(frontend_status("unknown-language"), "UNSUPPORTED");
 }

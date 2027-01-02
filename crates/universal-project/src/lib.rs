@@ -22,8 +22,12 @@ mod inventory;
 mod java_semantic;
 mod javascript_jsdoc;
 mod kotlin_semantic;
+mod objc_semantic;
+mod php_semantic;
 mod scala_semantic;
 mod swift_semantic;
+mod vbnet_semantic;
+mod zig_semantic;
 pub use c_semantic::{extract_c_semantic_ir, read_c_sources};
 pub use cpp_semantic::{extract_cpp_semantic_ir, read_cpp_sources};
 pub use csharp_semantic::{extract_csharp_semantic_ir, read_csharp_sources};
@@ -34,8 +38,12 @@ pub use frontend_registry::{
 };
 pub use go_semantic::{extract_go_semantic_ir, read_go_sources};
 pub use kotlin_semantic::{extract_kotlin_semantic_ir, read_kotlin_sources};
+pub use objc_semantic::{extract_objc_semantic_ir, read_objc_sources};
+pub use php_semantic::{extract_php_semantic_ir, read_php_sources};
 pub use scala_semantic::{extract_scala_semantic_ir, read_scala_sources};
 pub use swift_semantic::{extract_swift_semantic_ir, read_swift_sources};
+pub use vbnet_semantic::{extract_vbnet_semantic_ir, read_vbnet_sources};
+pub use zig_semantic::{extract_zig_semantic_ir, read_zig_sources};
 mod rust_semantic;
 pub use inventory::{
     canonical_language_id, frontend_status, read_module_sources_for_selection,
@@ -154,6 +162,10 @@ pub enum SourceLanguage {
     Dart,
     Swift,
     Scala,
+    Zig,
+    Php,
+    VBNet,
+    ObjectiveC,
 }
 
 impl SourceLanguage {
@@ -171,6 +183,10 @@ impl SourceLanguage {
             Self::Dart => "dart",
             Self::Swift => "swift",
             Self::Scala => "scala",
+            Self::Zig => "zig",
+            Self::Php => "php",
+            Self::VBNet => "vbnet",
+            Self::ObjectiveC => "objective-c",
         }
     }
 
@@ -189,6 +205,10 @@ impl SourceLanguage {
             "dart" => Some(Self::Dart),
             "swift" => Some(Self::Swift),
             "scala" => Some(Self::Scala),
+            "zig" => Some(Self::Zig),
+            "php" => Some(Self::Php),
+            "vbnet" => Some(Self::VBNet),
+            "objective-c" => Some(Self::ObjectiveC),
             _ => None,
         }
     }
@@ -211,6 +231,10 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let dart = read_dart_sources(path)?;
     let swift = read_swift_sources(path)?;
     let scala = read_scala_sources(path)?;
+    let zig = read_zig_sources(path)?;
+    let php = read_php_sources(path)?;
+    let vbnet = read_vbnet_sources(path)?;
+    let objc = read_objc_sources(path)?;
     let present = [
         (SourceLanguage::TypeScript, typescript),
         (SourceLanguage::Python, python),
@@ -224,6 +248,10 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
         (SourceLanguage::Dart, dart),
         (SourceLanguage::Swift, swift),
         (SourceLanguage::Scala, scala),
+        (SourceLanguage::Zig, zig),
+        (SourceLanguage::Php, php),
+        (SourceLanguage::VBNet, vbnet),
+        (SourceLanguage::ObjectiveC, objc),
     ]
     .into_iter()
     .filter(|(_, sources)| !sources.is_empty())
@@ -231,7 +259,7 @@ pub fn read_module_sources(path: &std::path::Path) -> Result<ProjectSources, Pro
     let mut present = present;
     match present.len() {
         0 => Err(ProjectError::Scan(
-            "no TypeScript, Python, Go, Java, Rust, C, C++, C#, Kotlin, Dart, Swift or Scala source files were found"
+            "no TypeScript, Python, Go, Java, Rust, C, C++, C#, Kotlin, Dart, Swift, Scala, Zig, PHP, VB.NET or Objective-C source files were found"
                 .to_string(),
         )),
         1 => Ok(present.remove(0)),

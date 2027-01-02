@@ -503,6 +503,160 @@ the generated Python/Rust/Go drivers (and `scalac` as oracle where
 available) in `apps/universal-cli/tests/scala_frontend.rs`;
 refusals publish nothing.
 
+## Zig source language
+
+Zig is parsed with Tree-sitter Zig (the MIT-licensed
+`tree-sitter-zig` 2.0 grammar) in-process; no Zig toolchain is
+invoked by the compiler, and `zig run` acts only as the test oracle
+when present. Accepted: top-level functions and file-scope `const`
+constants with literal initializers; `void`, `bool`, signed/unsigned
+integers, `f16`/`f32`/`f64`, and `[]const u8` strings; `const`
+immutable and `var` mutable locals with initializers, including
+inferred types; `=`, `+=`, `-=`, `*=`, `/=`, `%=` assignments (the
+`%=` form is refused; use `@rem`); `if`/`else` as statements and as
+expressions; `while`; integer range loops `for (a..b) |i|`
+(half-open) and `for (a..=b) |i|` (inclusive), desugared to a
+`while` with the increment appended; `return`, `break`, `continue`;
+arithmetic, comparison, `and`/`or`/`!` over matching operand
+types, string concatenation with `++`, `@rem` on integers, calls
+to defined top-level functions by bare name, and `const` reads.
+Function parameters are mutable variables, as in Zig.
+
+Refused with file:line:column (nothing is published): structs,
+enums and unions; comptime blocks and comptime parameters;
+error-valued functions and `try`; pointers and arrays; slices
+other than `[]const u8`; `defer`/`errdefer`; `@mod` and every
+other `@builtin`; labeled blocks and loops; capturing a loop index
+alongside the value; locals without initializers; non-`const`
+top-level variables; `pub` is accepted and ignored, other function
+modifiers (`inline`, `extern`, ...) are refused; `%` and `%=` (use
+`@rem`); integer division, float remainder via `%`, bitwise/shift
+operators, string comparison, mixed int/float operands, `null`/
+`undefined` literals, `continue` inside a range-for (it would skip
+the increment in the targets), and calls to undefined functions
+such as `std.debug.print`. Zig integers are explicitly sized and
+checked in safe builds; programs that stay in range behave
+identically. Verified against the generated Python/Rust/Go
+drivers (and `zig run` as oracle where available) in
+`apps/universal-cli/tests/zig_frontend.rs`; refusals publish
+nothing.
+
+## PHP source language
+
+PHP is parsed with Tree-sitter PHP (the MIT-licensed
+`tree-sitter-php` 0.26 pure-PHP grammar) in-process; no PHP
+runtime is invoked by the compiler, and the PHP interpreter acts
+only as the test oracle when present. Accepted: top-level typed
+functions with an explicit return type and file-scope `const`
+constants with literal initializers; `int`, `float`, `string`,
+`bool`, `void`; locals declared by first assignment (type inferred
+from the value, as in PHP) and reassignments, `+=`, `-=`, `*=`,
+`/=`, `%=`; `++`/`--` as statements; `if`/`elseif`/`else`,
+`while`, three-clause `for` (lowered to a `while` with the update
+appended, like the Java/C/C++/C# frontends), `return`, `break`,
+`continue`; arithmetic, comparison, `==`/`!=`/`===`/`!==`,
+`&&`, `||` and `!` over matching operand types, string
+concatenation with `.`, ternary expressions, calls to defined
+top-level functions by bare name, and `const` reads. Parameters
+and locals are reassignable, as in PHP.
+
+Refused with file:line:column (nothing is published): classes,
+interfaces, traits and namespaces; `use` imports; closures and
+arrow functions; arrays and objects; references, variadics and
+default parameter values; untyped parameters and untyped (missing)
+return types; nullable and union types; string interpolation
+(including variable variables); heredocs; `echo`/`print` output
+statements; locals read before assignment; integer division (PHP
+`/` always yields float, which the targets do not reproduce on
+integers), float `%`, bitwise/shift operators, string comparison,
+loose equality on strings, mixed int/float operands, `null`
+literals, `continue` inside a `for` with an update, and calls to
+undefined functions. PHP integers overflow to float while the
+backends use fixed-width integers; programs that stay in range
+behave identically. Verified against the generated
+Python/Rust/Go drivers (and the PHP interpreter as oracle where
+available) in `apps/universal-cli/tests/php_frontend.rs`;
+refusals publish nothing.
+
+## VB.NET source language
+
+VB.NET is parsed with Tree-sitter VB.NET (the MIT-licensed
+`tree-sitter-vbnet` 1.1 grammar) in-process; no .NET runtime is
+invoked by the compiler, and the .NET SDK acts only as the test
+oracle when present. Accepted: a single top-level `Module` holding
+`Function` procedures and `Const` fields with literal
+initializers; `Integer`/`Long` and narrower/unsigned spellings,
+`Double`, `Boolean`, `String` (including `Dim` locals inferred
+from their initializer); `Dim` locals with initializers, `=`,
+`+=`, `-=`, `*=`, `/=`, `Mod=` assignments; `If`/`ElseIf`/`Else`,
+`While`, inclusive `For i = a To b` (desugared to a `while` with
+the increment appended), `Return`, `Exit For`/`Exit While`,
+`Continue For`/`Continue While`; arithmetic, comparison,
+`=`/`<>` equality, `AndAlso`/`OrElse`/`Not` over matching operand
+types, string concatenation with `&`, the `If(...)` ternary form,
+`Mod` remainder, calls to defined functions by bare name, and
+`Const` reads. VB identifiers are case-insensitive; names are
+preserved as written.
+
+Refused with file:line:column (nothing is published): classes and
+namespaces; `Sub` procedures in the subset (no return type);
+properties and events; generics and lambdas; arrays and
+collections; `Single`/`Decimal`/`Char`/`Object`/`Date` and named
+types; casts; `Select Case`; `Try`; `With`; string interpolation;
+non-short-circuit `And`/`Or`/`Xor` (use `AndAlso`/`OrElse`);
+integer division (`\` operator — VB `/` on integers yields
+`Double`, which the targets do not reproduce); float `Mod`;
+bitwise/shift operators; string comparison; mixed int/float
+operands; `Nothing` literals; uninitialized locals; `Static`
+locals; `ByRef`/`ParamArray`/optional parameters; `Continue For`
+inside a `For` loop (it would skip the increment in the targets);
+and calls to undefined functions such as `Console.WriteLine`.
+Named `Rem` is a VB comment keyword and cannot name a function.
+VB integers wrap on overflow in unchecked contexts while the
+backends fail loudly; programs that stay in range behave
+identically. Verified against the generated Python/Rust/Go
+drivers (and the .NET SDK as oracle where available) in
+`apps/universal-cli/tests/vbnet_frontend.rs`; refusals publish
+nothing.
+
+## Objective-C source language
+
+Objective-C is parsed with Tree-sitter Objective-C (the
+MIT-licensed `tree-sitter-objc` 3.0 grammar) in-process; no
+clang/Foundation runtime is invoked by the compiler, and clang
+acts only as the test oracle on macOS when present. Accepted:
+file-scope functions and `static const` constants with literal
+initializers; `void`, integer spellings, `double`, `BOOL`, and
+`NSString *`/`const char *` strings; typed locals with
+initializers (`const` locals are immutable); `=`, `+=`, `-=`,
+`*=` , `/=`, `%=` assignments, `++`/`--` as statements;
+`if`/`else`, `while`, three-clause `for` (lowered to a `while`
+with the update appended, like the C frontend), `return`,
+`break`, `continue`; arithmetic, comparison, `==`/`!=`, `&&`,
+`||` and `!` over matching operand types, ternary expressions,
+calls to defined functions by bare name, and file-scope `const`
+reads.
+
+Refused with file:line:column (nothing is published): classes,
+interfaces, protocols and implementations; message sends
+(`[obj msg]` form, including `NSLog` calls); properties and
+blocks (`^{...}`); collection and number literals (`@[]`, `@{}`,
+`@(...)`); generics/lightweight generics; `float` and plain
+`char`; pointers other than string pointers; casts; fixed
+arrays; preprocessor directives (including `#import`/`#include`);
+locals without initializers; multiple declarators; integer
+division, float `%`, bitwise/shift operators, string comparison,
+mixed int/float operands, `nil`/`NULL` literals, `continue`
+inside a `for` with an update, and calls to undefined functions.
+The `.mm` (Objective-C++) files are accepted by the same grammar
+subset; C++-only constructs are refused by the same rules. C
+integers wrap on overflow while the backends fail loudly;
+programs that stay in range behave identically. Verified against
+the generated Python/Rust/Go drivers (and clang/Foundation as
+oracle on macOS where available) in
+`apps/universal-cli/tests/objc_frontend.rs`; refusals publish
+nothing.
+
 ## Nullable values (TypeScript `T | null`)
 
 `null` lowers to the IR unit literal and `T | null` to an optional type. Python emits

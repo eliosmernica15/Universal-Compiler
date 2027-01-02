@@ -57,6 +57,18 @@ const VERIFIED_PAIRS: &[(&str, &str)] = &[
     ("scala", "python-dataclasses-module"),
     ("scala", "rust-module"),
     ("scala", "go-module"),
+    ("zig", "python-dataclasses-module"),
+    ("zig", "rust-module"),
+    ("zig", "go-module"),
+    ("php", "python-dataclasses-module"),
+    ("php", "rust-module"),
+    ("php", "go-module"),
+    ("vbnet", "python-dataclasses-module"),
+    ("vbnet", "rust-module"),
+    ("vbnet", "go-module"),
+    ("objective-c", "python-dataclasses-module"),
+    ("objective-c", "rust-module"),
+    ("objective-c", "go-module"),
 ];
 
 pub fn pair_is_tested(language: &str, target_id: &str) -> bool {
@@ -255,7 +267,7 @@ mod tests {
                 language_groups: vec![
                     "group:typescript".into(),
                     "group:python".into(),
-                    "group:zig".into(),
+                    "group:css".into(),
                 ],
                 manifest_evidence: Vec::new(),
                 dependencies: Vec::new(),
@@ -263,7 +275,7 @@ mod tests {
             language_groups: vec![
                 ("typescript", "group:typescript"),
                 ("python", "group:python"),
-                ("zig", "group:zig"),
+                ("css", "group:css"),
             ]
             .into_iter()
             .map(|(language, id)| LanguageGroup {
@@ -279,7 +291,7 @@ mod tests {
             files: vec![
                 file("file:src/app.ts", "src/app.ts", "typescript"),
                 file("file:src/models.py", "src/models.py", "python"),
-                file("file:src/Legacy.zig", "src/Legacy.zig", "zig"),
+                file("file:src/Legacy.css", "src/Legacy.css", "css"),
             ],
             project_graph: ProjectGraph::default(),
             dependencies: Vec::new(),
@@ -309,9 +321,9 @@ mod tests {
             &[
                 "file:src/app.ts",
                 "file:src/models.py",
-                "file:src/Legacy.zig",
+                "file:src/Legacy.css",
             ],
-            &["typescript", "python", "zig"],
+            &["typescript", "python", "css"],
         );
         let outputs = vec![
             output("python", "python", "dataclasses", "python"),
@@ -323,7 +335,7 @@ mod tests {
             &outputs,
             UnsupportedSourcePolicy::Fail,
         );
-        assert_eq!(matrix["blocked_cells"], 2); // zig x2 (no wired frontend)
+        assert_eq!(matrix["blocked_cells"], 2); // css x2 (no wired frontend)
         assert_eq!(matrix["allows_full_conversion"], false);
         let cells = matrix["cells"].as_array().unwrap();
         assert_eq!(cells.len(), 6);
@@ -333,7 +345,7 @@ mod tests {
                 && cell["target_id"] == "rust-module"
                 && cell["status"] == "PARTIAL"
                 && cell["tested_pair"] == true));
-        assert!(cells.iter().any(|cell| cell["source_language"] == "zig"
+        assert!(cells.iter().any(|cell| cell["source_language"] == "css"
             && cell["status"] == "BLOCKED"
             && cell["tested_pair"] == false));
         assert!(preflight_decision(&matrix, UnsupportedSourcePolicy::Fail).is_err());
@@ -361,6 +373,10 @@ mod tests {
         assert!(pair_is_tested("dart", "rust-module"));
         assert!(pair_is_tested("swift", "rust-module"));
         assert!(pair_is_tested("scala", "rust-module"));
+        assert!(pair_is_tested("zig", "rust-module"));
+        assert!(pair_is_tested("php", "rust-module"));
+        assert!(pair_is_tested("vbnet", "rust-module"));
+        assert!(pair_is_tested("objective-c", "rust-module"));
         // Exercised end to end by apps/universal-cli/tests/rust_frontend.rs
         // against rustc (oracle), Python, Rust and Go on this toolchain.
         assert!(pair_is_tested("rust", "python-dataclasses-module"));

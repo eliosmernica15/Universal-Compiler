@@ -83,6 +83,10 @@ pub const SUPPORTED_SOURCE_LANGUAGES: &[&str] = &[
     "dart",
     "swift",
     "scala",
+    "zig",
+    "php",
+    "vbnet",
+    "objective-c",
 ];
 
 /// Every canonical language ID the detector can emit.
@@ -152,7 +156,7 @@ pub fn frontend_status(language: &str) -> &'static str {
     match canonical_language_id(language) {
         Some(
             "typescript" | "python" | "go" | "java" | "rust" | "c" | "cpp" | "csharp" | "kotlin"
-            | "dart" | "swift" | "scala",
+            | "dart" | "swift" | "scala" | "zig" | "php" | "vbnet" | "objective-c",
         ) => STATUS_SEMANTIC,
         Some("javascript") => STATUS_PARTIAL,
         Some(_) => STATUS_IDENTIFIED,
@@ -176,6 +180,10 @@ fn semantic_profile(language: &str) -> &'static str {
         "dart" => "dart-semantic-v1",
         "swift" => "swift-semantic-v1",
         "scala" => "scala-semantic-v1",
+        "zig" => "zig-semantic-v1",
+        "php" => "php-semantic-v1",
+        "vbnet" => "vbnet-semantic-v1",
+        "objective-c" => "objective-c-semantic-v1",
         _ => "identified-v1",
     }
 }
@@ -253,6 +261,10 @@ fn frontend_accepts(language: &str, relative: &str) -> bool {
         "dart" => extension == "dart",
         "swift" => extension == "swift",
         "scala" => matches!(extension, "scala" | "sc"),
+        "zig" => extension == "zig",
+        "php" => extension == "php",
+        "vbnet" => extension == "vb",
+        "objective-c" => matches!(extension, "m" | "mm"),
         _ => true,
     }
 }
@@ -1066,6 +1078,10 @@ pub fn read_module_sources_for_selection(
         crate::SourceLanguage::Dart => crate::read_dart_sources(path)?,
         crate::SourceLanguage::Swift => crate::read_swift_sources(path)?,
         crate::SourceLanguage::Scala => crate::read_scala_sources(path)?,
+        crate::SourceLanguage::Zig => crate::read_zig_sources(path)?,
+        crate::SourceLanguage::Php => crate::read_php_sources(path)?,
+        crate::SourceLanguage::VBNet => crate::read_vbnet_sources(path)?,
+        crate::SourceLanguage::ObjectiveC => crate::read_objc_sources(path)?,
     };
     let selected = resolution
         .selected_paths
